@@ -42,6 +42,10 @@ pub fn deinit(self: *SessionStorage) void {
 pub const SessionInitArgs = std.meta.ArgsTuple(@TypeOf(agent.Session.init));
 
 /// Creates and stores a new `SessionState` with an auto-generated session ID.
+///
+/// `agent.Session.init` deep-copies all `SessionConfig` value and string data;
+/// borrowed interface references (`provider` and each `*const Tool` target) must
+/// outlive the stored session.
 pub fn createSession(self: *SessionStorage, args: SessionInitArgs) !*SessionState {
     const session_id = try std.fmt.allocPrint(self.allocator, "session_{}", .{self.session_counter});
     errdefer self.allocator.free(session_id);
