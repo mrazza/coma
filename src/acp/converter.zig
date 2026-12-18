@@ -1,6 +1,7 @@
 //! Methods to convert between internal COMA data types and ACP API types.
 
 const std = @import("std");
+const common = @import("common");
 const agent = @import("agent");
 const llm = @import("llm");
 const agent_api = @import("agent_api.zig");
@@ -78,13 +79,6 @@ fn agentThoughtChunk(session_id: shared_api.SessionId, thought: llm.types.Though
 /// - `session_id`: The ID of the active session receiving the update.
 /// - `tool_call_delta`: The tool call delta payload containing tool ID, name, and arguments.
 fn agentToolCallUpdate(allocator: Allocator, session_id: shared_api.SessionId, tool_call_delta: llm.types.ToolCallDelta) !agent_api.AgentNotification {
-    var write_buffer: std.Io.Writer.Allocating = .init(allocator);
-    defer write_buffer.deinit();
-    var stringifier = std.json.Stringify{
-        .writer = &write_buffer.writer,
-        .options = .{},
-    };
-    try stringifier.write(tool_call_delta.arguments);
     return .{
         .method = .session_update,
         .params = .{
@@ -96,7 +90,7 @@ fn agentToolCallUpdate(allocator: Allocator, session_id: shared_api.SessionId, t
                         .title = tool_call_delta.name,
                         .name = tool_call_delta.name,
                         .status = .in_progress,
-                        .rawInput = try write_buffer.toOwnedSlice(),
+                        .rawInput = try common.json.stringifyAlloc(allocator, tool_call_delta.arguments, .{}),
                         .rawOutput = null,
                     },
                 },

@@ -1,27 +1,6 @@
 const std = @import("std");
+const common = @import("common");
 const llm = @import("llm");
-
-/// A generic JSON stringifier that iterates over the fields of a struct.
-/// It skips fields that are optional and have a null value.
-///
-/// Useful when implementing a custom json stringifier that writes additional fields before the object fields.
-/// But still needs the object fields.
-/// TODO(razza): Move to a general location? This is reused in acp/shared_api
-fn jsonStringifyFields(object: anytype, jw: anytype) !void {
-    const info = @typeInfo(@TypeOf(object));
-    if (info != .@"struct") {
-        @compileError("jsonStringifyFields only supports struct types");
-    }
-
-    inline for (info.@"struct".field_names, info.@"struct".field_types) |field_name, FieldType| {
-        const value = @field(object, field_name);
-        if (@typeInfo(FieldType) == .optional and value == null) {
-            continue;
-        }
-        try jw.objectField(field_name);
-        try jw.write(value);
-    }
-}
 
 /// Converts a `std.json.Value` to a corresponding `llm.types.Argument.Value`.
 /// Returns `null` if the JSON value is `null`, and returns `error.UnexpectedToken`
@@ -158,7 +137,7 @@ pub const Function = struct {
         try jw.objectField("type");
         try jw.write("function");
 
-        try jsonStringifyFields(self, jw);
+        try common.json.stringifyFields(self, jw);
 
         try jw.endObject();
     }
@@ -211,7 +190,7 @@ pub const CreateInteractionRequest = struct {
                     try jw.beginObject();
                     try jw.objectField("type");
                     try jw.write(@tagName(self));
-                    try jsonStringifyFields(payload, jw);
+                    try common.json.stringifyFields(payload, jw);
                     try jw.endObject();
                 },
             }

@@ -46,6 +46,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "common", .module = common },
             .{ .name = "llm", .module = llm },
             .{ .name = "testing", .module = testing },
         },
@@ -68,6 +69,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "common", .module = common },
             .{ .name = "agent", .module = agent },
             .{ .name = "llm", .module = llm },
             .{ .name = "testing", .module = testing },
@@ -266,6 +268,7 @@ fn createTestSuites(
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "common", .module = common },
             .{ .name = "llm", .module = llm },
             .{ .name = "testing", .module = testing },
         },
@@ -288,6 +291,7 @@ fn createTestSuites(
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "common", .module = common },
             .{ .name = "agent", .module = agent },
             .{ .name = "llm", .module = llm },
             .{ .name = "testing", .module = testing },

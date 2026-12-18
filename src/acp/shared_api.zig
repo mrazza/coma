@@ -2,6 +2,7 @@
 //! ACP servers (responses).
 
 const std = @import("std");
+const common = @import("common");
 
 const Allocator = std.mem.Allocator;
 
@@ -63,28 +64,6 @@ pub fn stringifyEnum(value: anytype) []const u8 {
                 break :blk &final_buf;
             };
         },
-    }
-}
-
-/// A generic JSON stringifier that iterates over the fields of a struct.
-/// It skips fields that are optional and have a null value.
-///
-/// Useful when implementing a custom json stringifier that writes additional fields before the object fields.
-/// But still needs the object fields.
-/// TODO(razza): Move to a general location? This is re-used in provider/google/api.
-pub fn jsonStringifyFields(object: anytype, jw: anytype) !void {
-    const field_names, const field_types = switch (@typeInfo(@TypeOf(object))) {
-        .@"struct" => |s| .{ s.field_names, s.field_types },
-        .@"union" => |u| .{ u.field_names, u.field_types },
-        else => @compileError("jsonStringifyFields only supports struct and union types"),
-    };
-
-    inline for (field_names, field_types) |field_name, FieldType| {
-        const value = @field(object, field_name);
-        if (@typeInfo(FieldType) != .optional or value != null) {
-            try jw.objectField(field_name);
-            try jw.write(value);
-        }
     }
 }
 
@@ -204,7 +183,7 @@ pub const ContentBlock = union(ContentType) {
         try jw.beginObject();
         try jw.objectField("type");
         try jw.write(@tagName(self));
-        try jsonStringifyFields(self, jw);
+        try common.json.stringifyFields(self, jw);
         try jw.endObject();
     }
 };
@@ -375,43 +354,4 @@ test stringifyEnum {
     try std.testing.expectEqualStrings("under/score", stringifyEnum(TestEnum.under_score));
     try std.testing.expectEqualStrings("other/long/name", stringifyEnum(TestEnum.other_long_name));
     try std.testing.expectEqualStrings("unknown", stringifyEnum(TestEnum.unknown));
-}
-
-test jsonStringifyFields {
-    const allocator = std.testing.allocator;
-
-    const TestStruct = struct {
-        foo: []const u8,
-        bar: ?i32 = null,
-        baz: ?bool = null,
-    };
-
-    const obj = TestStruct{
-        .foo = "hello",
-        .bar = 42,
-        .baz = null,
-    };
-
-    var buffer = std.Io.Writer.Allocating.init(allocator);
-    defer buffer.deinit();
-
-    var stringifier = std.json.Stringify{
-        .writer = &buffer.writer,
-        .options = .{},
-    };
-
-    try stringifier.beginObject();
-    try stringifier.objectField("extra");
-    try stringifier.write("prefix");
-    try jsonStringifyFields(obj, &stringifier);
-    try stringifier.endObject();
-
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, buffer.written(), .{});
-    defer parsed.deinit();
-
-    const map = parsed.value.object;
-    try std.testing.expectEqualStrings("prefix", map.get("extra").?.string);
-    try std.testing.expectEqualStrings("hello", map.get("foo").?.string);
-    try std.testing.expectEqual(@as(i64, 42), map.get("bar").?.integer);
-    try std.testing.expect(map.get("baz") == null);
 }

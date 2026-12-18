@@ -4,6 +4,7 @@
 //! or streaming I/O interfaces, dispatching initialization, session creation, and turn execution.
 
 const std = @import("std");
+const common = @import("common");
 const agent = @import("agent");
 const llm = @import("llm");
 const agent_api = @import("agent_api.zig");
@@ -174,21 +175,9 @@ fn handleInitialize(self: *const Server, writer: *JsonRpcWriter, id: shared_api.
     try writer.writeJsonObject(self.io, reply, .{});
 }
 
-/// Validates that `path` is absolute and points to an existing directory on the host filesystem,
-/// returning its canonicalized path allocated with `allocator`, or `null` if invalid or non-existent.
-fn resolveDirectoryPath(allocator: Allocator, io: Io, path: []const u8) Allocator.Error!?[]u8 {
-    if (!std.fs.path.isAbsolute(path)) return null;
-    var dir = std.Io.Dir.openDirAbsolute(io, path, .{}) catch return null;
-    defer dir.close(io);
-
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const len = dir.realPath(io, &buf) catch return null;
-    return try allocator.dupe(u8, buf[0..len]);
-}
-
 /// Creates a new session storage entry using `acp_config` and responds with the new `sessionId`.
 fn handleSessionNew(self: *Server, writer: *JsonRpcWriter, id: shared_api.RequestId, params: client_api.NewSessionRequest, acp_config: Config) !void {
-    const canonical_cwd = (try resolveDirectoryPath(self.allocator, self.io, params.cwd)) orelse {
+    const canonical_cwd = (try common.fs.resolveDirectoryPath(self.allocator, self.io, params.cwd)) orelse {
         const msg = std.fmt.allocPrint(self.allocator, "Invalid or non-existent cwd: {s}", .{params.cwd}) catch null;
         defer if (msg) |m| self.allocator.free(m);
         try self.sendError(writer, id, .invalid_params, msg orelse "Invalid or non-existent cwd");
@@ -207,7 +196,7 @@ fn handleSessionNew(self: *Server, writer: *JsonRpcWriter, id: shared_api.Reques
     if (params.additionalDirectories) |dirs| {
         try canonical_additional.ensureTotalCapacity(self.allocator, dirs.len);
         for (dirs) |dir| {
-            const canonical_dir = (try resolveDirectoryPath(self.allocator, self.io, dir)) orelse {
+            const canonical_dir = (try common.fs.resolveDirectoryPath(self.allocator, self.io, dir)) orelse {
                 const msg = std.fmt.allocPrint(self.allocator, "Invalid or non-existent additionalDirectories path: {s}", .{dir}) catch null;
                 defer if (msg) |m| self.allocator.free(m);
                 try self.sendError(writer, id, .invalid_params, msg orelse "Invalid or non-existent additionalDirectories path");

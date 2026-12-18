@@ -1,4 +1,5 @@
 const std = @import("std");
+const common = @import("common");
 const testing = @import("testing");
 const llm = @import("llm");
 
@@ -66,13 +67,8 @@ pub fn MakeJsonClient(comptime ClientType: type) type {
             uri: std.Uri,
             request: RequestType,
         ) !std.json.Parsed(ResponseType) {
-            var payload_buffer: std.Io.Writer.Allocating = .init(allocator);
-            defer payload_buffer.deinit();
-            var stringifier = std.json.Stringify{
-                .writer = &payload_buffer.writer,
-                .options = .{ .emit_null_optional_fields = false },
-            };
-            try stringifier.write(request);
+            const payload = try common.json.stringifyAlloc(allocator, request, .{ .emit_null_optional_fields = false });
+            defer allocator.free(payload);
             var response_buffer: std.Io.Writer.Allocating = .init(allocator);
             defer response_buffer.deinit();
 
@@ -80,7 +76,7 @@ pub fn MakeJsonClient(comptime ClientType: type) type {
                 .location = .{ .uri = uri },
                 .response_writer = &response_buffer.writer,
                 .method = std.http.Method.POST,
-                .payload = payload_buffer.written(),
+                .payload = payload,
             });
 
             if (result.status.class() == .success) {
@@ -108,13 +104,8 @@ pub fn MakeJsonClient(comptime ClientType: type) type {
             uri: std.Uri,
             request: RequestType,
         ) !StreamingResponse {
-            var payload_buffer: std.Io.Writer.Allocating = .init(allocator);
-            defer payload_buffer.deinit();
-            var stringifier = std.json.Stringify{
-                .writer = &payload_buffer.writer,
-                .options = .{},
-            };
-            try stringifier.write(request);
+            const payload = try common.json.stringifyAlloc(allocator, request, .{});
+            defer allocator.free(payload);
 
             var req = try self.http_client.request(.POST, uri, .{
                 .headers = .{
@@ -124,8 +115,8 @@ pub fn MakeJsonClient(comptime ClientType: type) type {
             });
             errdefer req.deinit();
 
-            req.transfer_encoding = .{ .content_length = payload_buffer.written().len };
-            try req.sendBodyComplete(payload_buffer.written());
+            req.transfer_encoding = .{ .content_length = payload.len };
+            try req.sendBodyComplete(payload);
 
             var redirect_buffer: [8000]u8 = undefined;
             var response = try req.receiveHead(&redirect_buffer);

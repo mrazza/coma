@@ -2,7 +2,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const TempFileTracker = @import("common").TempFileTracker;
+const common = @import("common");
+const TempFileTracker = common.TempFileTracker;
 const agent = @import("../root.zig");
 const SessionState = @import("../SessionState.zig");
 
@@ -110,7 +111,7 @@ fn executeCommandWithTimeout(
             .error_message = term_error_msg,
         };
 
-        return try formatJson(allocator, shell_res);
+        return try common.json.stringifyAlloc(allocator, shell_res, .{});
     } else |err| {
         const error_msg = switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
@@ -127,7 +128,7 @@ fn executeCommandWithTimeout(
             .error_message = error_msg,
         };
 
-        return try formatJson(allocator, shell_res);
+        return try common.json.stringifyAlloc(allocator, shell_res, .{});
     }
 }
 
@@ -191,40 +192,6 @@ pub const pwsh = makeTool("pwsh", makePowershellArgv("pwsh"));
 /// Default shell tool based on the host operating system.
 pub const default = if (builtin.os.tag == .windows) cmd else sh;
 
-/// Replaces invalid UTF-8 byte sequences with Unicode replacement character U+FFFD.
-fn sanitizeUtf8(allocator: std.mem.Allocator, input: []const u8) std.mem.Allocator.Error![]const u8 {
-    if (std.unicode.utf8ValidateSlice(input)) {
-        return try allocator.dupe(u8, input);
-    }
-
-    var out: std.ArrayList(u8) = try .initCapacity(allocator, input.len);
-    defer out.deinit(allocator);
-
-    var i: usize = 0;
-    while (i < input.len) {
-        const cp_len = std.unicode.utf8ByteSequenceLength(input[i]) catch {
-            try out.appendSlice(allocator, "\xEF\xBF\xBD");
-            i += 1;
-            continue;
-        };
-
-        if (i + cp_len > input.len) {
-            try out.appendSlice(allocator, "\xEF\xBF\xBD");
-            break;
-        }
-
-        if (std.unicode.utf8Decode(input[i .. i + cp_len])) |_| {
-            try out.appendSlice(allocator, input[i .. i + cp_len]);
-            i += cp_len;
-        } else |_| {
-            try out.appendSlice(allocator, "\xEF\xBF\xBD");
-            i += 1;
-        }
-    }
-
-    return try out.toOwnedSlice(allocator);
-}
-
 const StreamKind = enum {
     stdout,
     stderr,
@@ -246,12 +213,12 @@ const CutoffResult = struct {
 fn processStream(allocator: std.mem.Allocator, io: std.Io, ctx: agent.ToolCallContext, stream: StreamKind, content: []const u8) (std.mem.Allocator.Error || std.Io.Cancelable)![]const u8 {
     const maybe_cutoff = findCutoff(content, MAX_STREAM_LINES, MAX_STREAM_BYTES);
     if (maybe_cutoff == null) {
-        return try sanitizeUtf8(allocator, content);
+        return try common.utf8.sanitize(allocator, content);
     }
 
     const cutoff_res = maybe_cutoff.?;
     const truncated_raw = content[0..cutoff_res.cutoff];
-    const sanitized_truncated = try sanitizeUtf8(allocator, truncated_raw);
+    const sanitized_truncated = try common.utf8.sanitize(allocator, truncated_raw);
     defer allocator.free(sanitized_truncated);
 
     const prefix = stream.tempFilePrefix();
@@ -295,18 +262,6 @@ fn findCutoff(content: []const u8, max_lines: usize, max_bytes: usize) ?CutoffRe
         }
     }
     return null;
-}
-
-fn formatJson(allocator: std.mem.Allocator, result: ShellResult) std.mem.Allocator.Error![]const u8 {
-    var write_buffer: std.Io.Writer.Allocating = .init(allocator);
-    defer write_buffer.deinit();
-    var stringifier = std.json.Stringify{
-        .writer = &write_buffer.writer,
-        .options = .{},
-    };
-    // std.json.Stringify writes to std.Io.Writer.Allocating, which only fails if memory allocation fails.
-    stringifier.write(result) catch return error.OutOfMemory;
-    return try write_buffer.toOwnedSlice();
 }
 
 const llm = @import("llm");
@@ -572,20 +527,6 @@ test "findCutoff helper" {
     try std.testing.expect(cut_mid_char != null);
     try std.testing.expectEqual(CutoffReason.bytes, cut_mid_char.?.reason);
     try std.testing.expectEqualStrings("ab", utf8_text[0..cut_mid_char.?.cutoff]);
-}
-
-test "sanitizeUtf8 helper" {
-    const allocator = std.testing.allocator;
-
-    const valid = "Hello, world! 123";
-    const s_valid = try sanitizeUtf8(allocator, valid);
-    defer allocator.free(s_valid);
-    try std.testing.expectEqualStrings(valid, s_valid);
-
-    const invalid = "bad \xFF\xFE bytes";
-    const s_invalid = try sanitizeUtf8(allocator, invalid);
-    defer allocator.free(s_invalid);
-    try std.testing.expectEqualStrings("bad \xEF\xBF\xBD\xEF\xBF\xBD bytes", s_invalid);
 }
 
 test "Shell tool chatty command total timeout" {

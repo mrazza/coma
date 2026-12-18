@@ -3,6 +3,7 @@
 //! Contains primarily response objects.
 
 const std = @import("std");
+const common = @import("common");
 const shared_api = @import("shared_api.zig");
 
 /// A JSON-RPC response sent by the agent to the client.
@@ -21,7 +22,7 @@ pub const AgentResponse = struct {
         try jw.beginObject();
         try jw.objectField("jsonrpc");
         try jw.write("2.0");
-        try shared_api.jsonStringifyFields(self, jw);
+        try common.json.stringifyFields(self, jw);
         try jw.endObject();
     }
 };
@@ -78,7 +79,7 @@ pub const AgentErrorResponse = struct {
         try jw.beginObject();
         try jw.objectField("jsonrpc");
         try jw.write("2.0");
-        try shared_api.jsonStringifyFields(self, jw);
+        try common.json.stringifyFields(self, jw);
         try jw.endObject();
     }
 };
@@ -269,7 +270,7 @@ pub const SessionUpdate = union(enum) {
                 try jw.beginObject();
                 try jw.objectField("sessionUpdate");
                 try jw.write(@tagName(self));
-                try shared_api.jsonStringifyFields(payload, jw);
+                try common.json.stringifyFields(payload, jw);
                 try jw.endObject();
             },
         }
@@ -316,22 +317,6 @@ pub const ToolCallUpdate = struct {
     rawOutput: ?[]const u8,
 };
 
-/// Serializes a value into a newly allocated JSON string.
-///
-/// Caller owns the returned slice and must free it using `allocator`.
-/// Note: This helper is provided for unit tests to verify JSON output.
-fn stringify(allocator: std.mem.Allocator, value: anytype) ![]u8 {
-    var buffer = std.Io.Writer.Allocating.init(allocator);
-    defer buffer.deinit();
-
-    var stringifier = std.json.Stringify{
-        .writer = &buffer.writer,
-        .options = .{},
-    };
-    try stringifier.write(value);
-    return allocator.dupe(u8, buffer.written());
-}
-
 test "json stringify AgentResponse initialize" {
     const allocator = std.testing.allocator;
 
@@ -364,7 +349,7 @@ test "json stringify AgentResponse initialize" {
         },
     };
 
-    const json_str = try stringify(allocator, response);
+    const json_str = try common.json.stringifyAlloc(allocator, response, .{});
     defer allocator.free(json_str);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
@@ -405,7 +390,7 @@ test "json stringify AgentResponse session_new" {
         },
     };
 
-    const json_str = try stringify(allocator, response);
+    const json_str = try common.json.stringifyAlloc(allocator, response, .{});
     defer allocator.free(json_str);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
@@ -432,7 +417,7 @@ test "json stringify InitializeResponse optional fields" {
         },
     };
 
-    const json_str = try stringify(allocator, response);
+    const json_str = try common.json.stringifyAlloc(allocator, response, .{});
     defer allocator.free(json_str);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
@@ -459,7 +444,7 @@ test "json stringify AgentCapabilities minimal vs full" {
             .auth = null,
         };
 
-        const json_str = try stringify(allocator, min_caps);
+        const json_str = try common.json.stringifyAlloc(allocator, min_caps, .{});
         defer allocator.free(json_str);
 
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
@@ -487,7 +472,7 @@ test "json stringify AgentCapabilities minimal vs full" {
             .auth = .{},
         };
 
-        const json_str = try stringify(allocator, full_caps);
+        const json_str = try common.json.stringifyAlloc(allocator, full_caps, .{});
         defer allocator.free(json_str);
 
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
@@ -518,7 +503,7 @@ test "json stringify AgentResponse session_prompt" {
         },
     };
 
-    const json_str = try stringify(allocator, response);
+    const json_str = try common.json.stringifyAlloc(allocator, response, .{});
     defer allocator.free(json_str);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
@@ -549,7 +534,7 @@ test "json stringify AgentNotification session_update message chunk" {
         },
     };
 
-    const json_str = try stringify(allocator, notification);
+    const json_str = try common.json.stringifyAlloc(allocator, notification, .{});
     defer allocator.free(json_str);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
@@ -587,7 +572,7 @@ test "json stringify AgentNotification session_update thought chunk" {
         },
     };
 
-    const json_str = try stringify(allocator, notification);
+    const json_str = try common.json.stringifyAlloc(allocator, notification, .{});
     defer allocator.free(json_str);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
@@ -625,7 +610,7 @@ test "json stringify AgentNotification session_update tool_call_update" {
         },
     };
 
-    const json_str = try stringify(allocator, notification);
+    const json_str = try common.json.stringifyAlloc(allocator, notification, .{});
     defer allocator.free(json_str);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
