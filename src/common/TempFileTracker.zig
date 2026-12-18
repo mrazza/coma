@@ -34,13 +34,14 @@ pub fn track(self: *TempFileTracker, io: Io, path: []const u8) Allocator.Error!v
     try self.files.append(self.allocator, owned);
 }
 
-/// Creates a temporary file with the given prefix and `0o600` POSIX permissions,
-/// writes `content`, tracks the file for cleanup on `deinit`, and returns a slice
-/// pointing to the tracked absolute path (valid until `deinit`).
+/// Creates a temporary file with the given prefix and `0o600` POSIX permissions
+/// in the temp directory resolved from `environ`, writes `content`, tracks the
+/// file for cleanup on `deinit`, and returns a slice pointing to the tracked
+/// absolute path (valid until `deinit`).
 ///
 /// On any write or tracking error, the created file is closed and deleted.
-pub fn writeFile(self: *TempFileTracker, io: Io, prefix: []const u8, content: []const u8) ![]const u8 {
-    const temp_dir = try getTempDirAlloc(self.allocator);
+pub fn writeFile(self: *TempFileTracker, io: Io, environ: std.process.Environ, prefix: []const u8, content: []const u8) ![]const u8 {
+    const temp_dir = try getTempDirFromEnviron(self.allocator, environ);
     defer self.allocator.free(temp_dir);
 
     const permissions: Io.File.Permissions = if (builtin.os.tag == .windows or std.posix.mode_t == u0)
@@ -100,13 +101,6 @@ pub fn deinit(self: *TempFileTracker, io: Io) void {
     self.* = undefined;
 }
 
-fn getProcessEnviron() std.process.Environ {
-    if (builtin.os.tag == .windows) return .{ .block = .global };
-    if (builtin.is_test) return std.testing.environ;
-    if (std.Options.debug_threaded_io) |t| return t.environ.process_environ;
-    return .empty;
-}
-
 fn getTempDirFromEnviron(allocator: Allocator, env: std.process.Environ) Allocator.Error![]const u8 {
     if (builtin.os.tag == .windows) {
         inline for (.{ "TEMP", "TMP" }) |var_name| {
@@ -147,10 +141,6 @@ fn getTempDirFromEnviron(allocator: Allocator, env: std.process.Environ) Allocat
         }
         return try allocator.dupe(u8, "/tmp");
     }
-}
-
-fn getTempDirAlloc(allocator: Allocator) Allocator.Error![]const u8 {
-    return getTempDirFromEnviron(allocator, getProcessEnviron());
 }
 
 test "standalone init, track, and deinit deletes tracked file without leaks" {
@@ -206,7 +196,7 @@ test "writeFile creates file with expected content, 0o600 permissions on POSIX, 
         var tracker = TempFileTracker.init(allocator);
         defer tracker.deinit(io);
 
-        const temp_path = try tracker.writeFile(io, "coma_test_file", sample_content);
+        const temp_path = try tracker.writeFile(io, std.testing.environ, "coma_test_file", sample_content);
         saved_path = try allocator.dupe(u8, temp_path);
 
         const file = try Io.Dir.openFileAbsolute(io, temp_path, .{ .mode = .read_only });
@@ -315,7 +305,7 @@ test "concurrent writeFile and track are thread-safe and cleaned up on deinit" {
 
         const WriterWorker = struct {
             fn run(t: *TempFileTracker, worker_io: Io, alloc: Allocator, out_path: *?[]u8) Io.Cancelable!void {
-                const p = t.writeFile(worker_io, "coma_conc_test", "payload") catch unreachable;
+                const p = t.writeFile(worker_io, std.testing.environ, "coma_conc_test", "payload") catch unreachable;
                 out_path.* = alloc.dupe(u8, p) catch unreachable;
             }
         };
@@ -349,4 +339,44 @@ test "concurrent writeFile and track are thread-safe and cleaned up on deinit" {
     for (external_paths) |p| {
         try std.testing.expectError(error.FileNotFound, Io.Dir.accessAbsolute(io, p, .{}));
     }
+}
+
+test "writeFile honors custom TMPDIR from environ and cleans up on deinit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, allocator);
+    defer allocator.free(tmp_path);
+
+    var map = std.process.Environ.Map.init(allocator);
+    defer map.deinit();
+    try map.put("TMPDIR", tmp_path);
+    const env: std.process.Environ = .{ .block = try map.createPosixBlock(allocator, .{}) };
+    defer env.block.deinit(allocator);
+
+    var saved_path: []u8 = undefined;
+    defer allocator.free(saved_path);
+
+    {
+        var tracker = TempFileTracker.init(allocator);
+        defer tracker.deinit(io);
+
+        const temp_path = try tracker.writeFile(io, env, "coma_custom_env", "payload");
+        saved_path = try allocator.dupe(u8, temp_path);
+
+        try std.testing.expect(std.mem.startsWith(u8, temp_path, tmp_path));
+
+        const file = try Io.Dir.openFileAbsolute(io, temp_path, .{ .mode = .read_only });
+        defer file.close(io);
+
+        var read_buf: [32]u8 = undefined;
+        const slices = [_][]u8{&read_buf};
+        const bytes_read = try file.readPositional(io, &slices, 0);
+        try std.testing.expectEqualStrings("payload", read_buf[0..bytes_read]);
+    }
+
+    try std.testing.expectError(error.FileNotFound, Io.Dir.accessAbsolute(io, saved_path, .{}));
 }

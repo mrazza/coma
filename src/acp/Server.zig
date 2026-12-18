@@ -207,10 +207,8 @@ fn handleSessionNew(self: *Server, writer: *JsonRpcWriter, id: shared_api.Reques
     }
 
     var session_config = acp_config.default_session_config;
-    session_config.system_environment = .{
-        .cwd = canonical_cwd,
-        .additional_directories = canonical_additional.items,
-    };
+    session_config.system_environment.cwd = canonical_cwd;
+    session_config.system_environment.additional_directories = canonical_additional.items;
 
     const session_state = self.sessions.createSession(.{
         self.allocator,
@@ -510,6 +508,57 @@ test "Server session/new stores cwd and additionalDirectories in session_state" 
     try std.testing.expectEqualStrings(cwd_path, env.cwd.?);
     try std.testing.expectEqual(@as(usize, 1), env.additional_directories.len);
     try std.testing.expectEqualStrings(extra_path, env.additional_directories[0]);
+}
+
+test "Server session/new preserves default_session_config system_environment.environ" {
+    if (std.process.Environ.Block != std.process.Environ.PosixBlock) return error.SkipZigTest;
+    const testing = @import("testing");
+    const allocator = std.testing.allocator;
+
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+    const prov = mock_provider.provider();
+
+    var tmp_cwd = std.testing.tmpDir(.{});
+    defer tmp_cwd.cleanup();
+    const cwd_path = try tmp_cwd.parent_dir.realPathFileAlloc(std.testing.io, &tmp_cwd.sub_path, allocator);
+    defer allocator.free(cwd_path);
+
+    var map = std.process.Environ.Map.init(allocator);
+    defer map.deinit();
+    try map.put("TMPDIR", "/custom/acp/tmp");
+    const default_env: std.process.Environ = .{ .block = try map.createPosixBlock(allocator, .{}) };
+    defer default_env.block.deinit(allocator);
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        \\{{"jsonrpc":"2.0","id":1,"method":"session/new","params":{{"cwd":{f},"mcpServers":[]}}}}
+    ,
+        .{std.json.fmt(cwd_path, .{})},
+    );
+    defer allocator.free(input);
+
+    var reader_buf = std.Io.Reader.fixed(input);
+    var buffer = std.Io.Writer.Allocating.init(allocator);
+    defer buffer.deinit();
+
+    var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+    defer server.deinit();
+
+    try server.run(.{
+        .provider = prov,
+        .default_session_config = .{
+            .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+            .system_environment = .{ .environ = default_env },
+        },
+    });
+
+    const session_entry = try server.sessions.getSession("session_0");
+    const env = session_entry.session.session_state.getSystemEnvironment();
+    try std.testing.expectEqualStrings(cwd_path, env.cwd.?);
+    const tmpdir = try env.environ.getAlloc(allocator, "TMPDIR");
+    defer allocator.free(tmpdir);
+    try std.testing.expectEqualStrings("/custom/acp/tmp", tmpdir);
 }
 
 test "Server session/new error handling - relative or non-existent cwd and additionalDirectories" {

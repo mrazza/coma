@@ -45,6 +45,8 @@ pub fn init(allocator: Allocator, io: Io, env: SystemEnvironment) Allocator.Erro
         break :blk dirs;
     } else &.{};
 
+    const environ = try cloneEnviron(arena_alloc, env.environ);
+
     return .{
         .allocator = allocator,
         .io = io,
@@ -55,8 +57,22 @@ pub fn init(allocator: Allocator, io: Io, env: SystemEnvironment) Allocator.Erro
         .system_environment = .{
             .cwd = cwd,
             .additional_directories = additional_directories,
+            .environ = environ,
         },
     };
+}
+
+fn cloneEnviron(arena_alloc: Allocator, environ: std.process.Environ) Allocator.Error!std.process.Environ {
+    if (std.process.Environ.Block == std.process.Environ.PosixBlock) {
+        if (environ.block.isEmpty()) return .empty;
+        const src = environ.block.slice;
+        const dst = try arena_alloc.allocSentinel(?[*:0]const u8, src.len, null);
+        for (src, 0..) |opt_entry, i| {
+            dst[i] = if (opt_entry) |entry| (try arena_alloc.dupeSentinel(u8, std.mem.span(entry), 0)).ptr else null;
+        }
+        return .{ .block = .{ .slice = dst } };
+    }
+    return environ;
 }
 
 /// Deinitializes the `SessionState`, invoking any registered state `deinit` hooks before
@@ -685,4 +701,24 @@ test "concurrent getOrInitState and setInjectedContext are thread-safe" {
     const final_ctx = (try state.getInjectedContext(std.testing.allocator, &dummy_tool));
     defer if (final_ctx) |ctx| std.testing.allocator.free(ctx);
     try std.testing.expect(final_ctx != null);
+}
+
+test "SessionState.init deep-copies SystemEnvironment.environ on POSIX" {
+    if (std.process.Environ.Block != std.process.Environ.PosixBlock) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+
+    var map = std.process.Environ.Map.init(allocator);
+    defer map.deinit();
+    try map.put("TMPDIR", "/custom/session/tmp");
+    const env: std.process.Environ = .{ .block = try map.createPosixBlock(allocator, .{}) };
+
+    var state = try SessionState.init(allocator, std.testing.io, .{ .environ = env });
+    defer state.deinit();
+
+    // Free the caller's environment block immediately to confirm deep copy.
+    env.block.deinit(allocator);
+
+    const copied = try state.getSystemEnvironment().environ.getAlloc(allocator, "TMPDIR");
+    defer allocator.free(copied);
+    try std.testing.expectEqualStrings("/custom/session/tmp", copied);
 }
