@@ -244,7 +244,7 @@ fn handleSessionPrompt(self: *const Server, writer: *JsonRpcWriter, id: shared_a
         .io = self.io,
     };
 
-    _ = session.session.executeTurnStreaming(.{ .prompt = combined_prompt.items }, handleTurnUpdate, &ctx) catch |err| {
+    var turn_result = session.session.executeTurnStreaming(.{ .prompt = combined_prompt.items }, handleTurnUpdate, &ctx) catch |err| {
         switch (err) {
             SessionError.TurnAlreadyRunning => {
                 try self.sendError(writer, id, .invalid_state, "Can't execute prompt, session already has an active turn");
@@ -257,6 +257,7 @@ fn handleSessionPrompt(self: *const Server, writer: *JsonRpcWriter, id: shared_a
         }
         return;
     };
+    defer turn_result.deinit();
 
     const reply: agent_api.AgentResponse = .{
         .id = id,
