@@ -3,10 +3,12 @@
 
 const std = @import("std");
 const Tool = @import("Tool.zig");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
+const SystemEnvironment = types.SystemEnvironment;
 
 const StateEntry = struct {
     ptr: *anyopaque,
@@ -21,19 +23,38 @@ mutex: Io.Mutex,
 arena_allocator: ArenaAllocator,
 state_store: std.AutoHashMapUnmanaged(usize, StateEntry),
 context_injections: std.AutoHashMapUnmanaged(*const Tool, []const u8),
+system_environment: SystemEnvironment = .{},
 
 /// Initializes a new `SessionState` instance.
 ///
 /// `allocator` is used to store session state objects and internal memory.
 /// `io` is used for mutex synchronization and passed to state `deinit` hooks.
-pub fn init(allocator: Allocator, io: Io) SessionState {
+/// `env` is deep-copied into the internal arena and is immutable for the lifetime of `SessionState`.
+pub fn init(allocator: Allocator, io: Io, env: SystemEnvironment) Allocator.Error!SessionState {
+    var arena: ArenaAllocator = .init(allocator);
+    errdefer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    const cwd: ?[]const u8 = if (env.cwd) |c| try arena_alloc.dupe(u8, c) else null;
+    const additional_directories: []const []const u8 = if (env.additional_directories.len > 0) blk: {
+        const dirs = try arena_alloc.alloc([]const u8, env.additional_directories.len);
+        for (env.additional_directories, 0..) |d, i| {
+            dirs[i] = try arena_alloc.dupe(u8, d);
+        }
+        break :blk dirs;
+    } else &.{};
+
     return .{
         .allocator = allocator,
         .io = io,
         .mutex = .init,
-        .arena_allocator = .init(allocator),
+        .arena_allocator = arena,
         .state_store = .{},
         .context_injections = .{},
+        .system_environment = .{
+            .cwd = cwd,
+            .additional_directories = additional_directories,
+        },
     };
 }
 
@@ -55,6 +76,11 @@ pub fn deinit(self: *SessionState) void {
     self.context_injections.deinit(self.allocator);
     self.arena_allocator.deinit();
     self.* = undefined;
+}
+
+/// Returns the immutable host system environment scope for the session.
+pub fn getSystemEnvironment(self: *const SessionState) SystemEnvironment {
+    return self.system_environment;
 }
 
 fn makeDeinitFn(comptime T: type) ?*const fn (*anyopaque, Allocator, Io) void {
@@ -224,7 +250,7 @@ pub fn getInjectedContextString(self: *SessionState, allocator: Allocator) Alloc
 }
 
 test getOrInitState {
-    var state = SessionState.init(std.testing.allocator, std.testing.io);
+    var state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
     defer state.deinit();
 
     const DummyState = struct {
@@ -250,7 +276,7 @@ test getOrInitState {
 }
 
 test "getOrInit without constructor" {
-    var state = SessionState.init(std.testing.allocator, std.testing.io);
+    var state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
     defer state.deinit();
 
     const Config = struct {
@@ -266,7 +292,7 @@ test "getOrInit without constructor" {
 }
 
 test "getOrInit constructor error cleanup" {
-    var state = SessionState.init(std.testing.allocator, std.testing.io);
+    var state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
     defer state.deinit();
 
     const FailingState = struct {
@@ -280,7 +306,7 @@ test "getOrInit constructor error cleanup" {
 }
 
 test getState {
-    var state = SessionState.init(std.testing.allocator, std.testing.io);
+    var state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
     defer state.deinit();
 
     const Config = struct {
@@ -312,7 +338,7 @@ test typeId {
 
 test setInjectedContext {
     const llm = @import("llm");
-    var state = SessionState.init(std.testing.allocator, std.testing.io);
+    var state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
     defer state.deinit();
 
     const tool_desc: llm.types.Tool = .{
@@ -337,7 +363,7 @@ test setInjectedContext {
 
 test getInjectedContext {
     const llm = @import("llm");
-    var state = SessionState.init(std.testing.allocator, std.testing.io);
+    var state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
     defer state.deinit();
 
     const tool_desc: llm.types.Tool = .{
@@ -360,7 +386,7 @@ test getInjectedContext {
 
 test clearInjectedContext {
     const llm = @import("llm");
-    var state = SessionState.init(std.testing.allocator, std.testing.io);
+    var state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
     defer state.deinit();
 
     const tool_desc: llm.types.Tool = .{
@@ -388,7 +414,7 @@ test clearInjectedContext {
 
 test getInjectedContextString {
     const llm = @import("llm");
-    var state = SessionState.init(std.testing.allocator, std.testing.io);
+    var state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
     defer state.deinit();
 
     // Empty state returns null
@@ -416,7 +442,7 @@ test getInjectedContextString {
 }
 
 test "state with deinit is cleaned up on SessionState.deinit" {
-    var state = SessionState.init(std.testing.allocator, std.testing.io);
+    var state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
 
     const DeinitState = struct {
         cleaned_up: *bool,
@@ -435,8 +461,81 @@ test "state with deinit is cleaned up on SessionState.deinit" {
     try std.testing.expect(cleaned);
 }
 
+test "SessionState.init default empty and deep-copied SystemEnvironment" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Default is empty
+    {
+        var state = try SessionState.init(allocator, io, .{});
+        defer state.deinit();
+
+        const default_env = state.getSystemEnvironment();
+        try std.testing.expectEqual(null, default_env.cwd);
+        try std.testing.expectEqual(@as(usize, 0), default_env.additional_directories.len);
+    }
+
+    // Deep-copies cwd and additional_directories so caller buffers can be overwritten and freed immediately
+    var state = blk: {
+        const cwd = try allocator.dupe(u8, "/workspace/root");
+        defer {
+            @memset(cwd, 'X');
+            allocator.free(cwd);
+        }
+        const dir1 = try allocator.dupe(u8, "/extra/path1");
+        defer {
+            @memset(dir1, 'X');
+            allocator.free(dir1);
+        }
+        const dir2 = try allocator.dupe(u8, "/extra/path2");
+        defer {
+            @memset(dir2, 'X');
+            allocator.free(dir2);
+        }
+        const extra_dirs = try allocator.alloc([]const u8, 2);
+        defer {
+            extra_dirs[0] = "";
+            extra_dirs[1] = "";
+            allocator.free(extra_dirs);
+        }
+        extra_dirs[0] = dir1;
+        extra_dirs[1] = dir2;
+
+        break :blk try SessionState.init(allocator, io, .{
+            .cwd = cwd,
+            .additional_directories = extra_dirs,
+        });
+    };
+    defer state.deinit();
+
+    const env = state.getSystemEnvironment();
+    try std.testing.expectEqualStrings("/workspace/root", env.cwd.?);
+    try std.testing.expectEqual(@as(usize, 2), env.additional_directories.len);
+    try std.testing.expectEqualStrings("/extra/path1", env.additional_directories[0]);
+    try std.testing.expectEqualStrings("/extra/path2", env.additional_directories[1]);
+}
+
+test "SessionState.init cleans up cleanly on OOM" {
+    const Helper = struct {
+        fn testInit(alloc: Allocator, io: Io) !void {
+            const dirs = [_][]const u8{ "/extra/dir1", "/extra/dir2" };
+            var state = try SessionState.init(alloc, io, .{
+                .cwd = "/workspace/root",
+                .additional_directories = &dirs,
+            });
+            state.deinit();
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        Helper.testInit,
+        .{std.testing.io},
+    );
+}
+
 test "state with deinit(alloc) and deinit(io) variants are cleaned up on SessionState.deinit" {
-    var state = SessionState.init(std.testing.allocator, std.testing.io);
+    var state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
 
     const DeinitAllocState = struct {
         cleaned_up: *bool,
@@ -501,7 +600,7 @@ test "state with deinit(alloc) and deinit(io) variants are cleaned up on Session
 
 test "getOrInitState cleans up state_store entry on OOM during create" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
-    var state = SessionState.init(failing.allocator(), std.testing.io);
+    var state = try SessionState.init(failing.allocator(), std.testing.io, .{});
     defer state.deinit();
 
     const FailingCleanupState = struct {
@@ -521,7 +620,7 @@ test "concurrent getOrInitState and setInjectedContext are thread-safe" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var state = SessionState.init(allocator, io);
+    var state = try SessionState.init(allocator, io, .{});
     defer state.deinit();
 
     const SharedState = struct {

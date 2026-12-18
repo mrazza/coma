@@ -54,7 +54,7 @@ test "Todo tool descriptor metadata" {
 test "Todo tool update content" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const args: []const llm.types.Argument = &.{
@@ -79,7 +79,7 @@ test "Todo tool update content" {
 test "Todo tool clear content with empty string" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     // First update the todo list
@@ -111,7 +111,7 @@ test "Todo tool clear content with empty string" {
 test "Todo tool overwrite existing content" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const args1: []const llm.types.Argument = &.{
@@ -141,7 +141,7 @@ test "Todo tool overwrite existing content" {
 test "Todo tool missing required argument" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const empty_args: []const llm.types.Argument = &.{};

@@ -174,14 +174,61 @@ fn handleInitialize(self: *const Server, writer: *JsonRpcWriter, id: shared_api.
     try writer.writeJsonObject(self.io, reply, .{});
 }
 
+/// Validates that `path` is absolute and points to an existing directory on the host filesystem,
+/// returning its canonicalized path allocated with `allocator`, or `null` if invalid or non-existent.
+fn resolveDirectoryPath(allocator: Allocator, io: Io, path: []const u8) Allocator.Error!?[]u8 {
+    if (!std.fs.path.isAbsolute(path)) return null;
+    var dir = std.Io.Dir.openDirAbsolute(io, path, .{}) catch return null;
+    defer dir.close(io);
+
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = dir.realPath(io, &buf) catch return null;
+    return try allocator.dupe(u8, buf[0..len]);
+}
+
 /// Creates a new session storage entry using `acp_config` and responds with the new `sessionId`.
 fn handleSessionNew(self: *Server, writer: *JsonRpcWriter, id: shared_api.RequestId, params: client_api.NewSessionRequest, acp_config: Config) !void {
-    _ = params;
+    const canonical_cwd = (try resolveDirectoryPath(self.allocator, self.io, params.cwd)) orelse {
+        const msg = std.fmt.allocPrint(self.allocator, "Invalid or non-existent cwd: {s}", .{params.cwd}) catch null;
+        defer if (msg) |m| self.allocator.free(m);
+        try self.sendError(writer, id, .invalid_params, msg orelse "Invalid or non-existent cwd");
+        return;
+    };
+    defer self.allocator.free(canonical_cwd);
+
+    var canonical_additional: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (canonical_additional.items) |d| {
+            self.allocator.free(d);
+        }
+        canonical_additional.deinit(self.allocator);
+    }
+
+    if (params.additionalDirectories) |dirs| {
+        try canonical_additional.ensureTotalCapacity(self.allocator, dirs.len);
+        for (dirs) |dir| {
+            const canonical_dir = (try resolveDirectoryPath(self.allocator, self.io, dir)) orelse {
+                const msg = std.fmt.allocPrint(self.allocator, "Invalid or non-existent additionalDirectories path: {s}", .{dir}) catch null;
+                defer if (msg) |m| self.allocator.free(m);
+                try self.sendError(writer, id, .invalid_params, msg orelse "Invalid or non-existent additionalDirectories path");
+                return;
+            };
+            errdefer self.allocator.free(canonical_dir);
+            try canonical_additional.append(self.allocator, canonical_dir);
+        }
+    }
+
+    var session_config = acp_config.default_session_config;
+    session_config.system_environment = .{
+        .cwd = canonical_cwd,
+        .additional_directories = canonical_additional.items,
+    };
+
     const session_state = self.sessions.createSession(.{
         self.allocator,
         self.io,
         acp_config.provider,
-        acp_config.default_session_config,
+        session_config,
     }) catch {
         try self.sendError(writer, id, .internal_error, "Failed to create session");
         return;
@@ -336,6 +383,11 @@ test "Server prompt handling - multiple items in prompt array" {
     const testing = @import("testing");
     const allocator = std.testing.allocator;
 
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(std.testing.io, &tmp.sub_path, allocator);
+    defer allocator.free(tmp_path);
+
     var mock_provider = testing.MockProvider{};
     defer mock_provider.deinit();
     const prov = mock_provider.provider();
@@ -346,10 +398,15 @@ test "Server prompt handling - multiple items in prompt array" {
     };
     mock_provider.execute_step_results = &outcomes;
 
-    const input =
-        \\{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}
-        \\{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"session_0","prompt":[{"type":"text","text":"Hello "},{"type":"text","text":"world!"}]}}
-    ;
+    const input = try std.fmt.allocPrint(
+        allocator,
+        \\{{"jsonrpc":"2.0","id":1,"method":"session/new","params":{{"cwd":{f},"mcpServers":[]}}}}
+        \\{{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{{"sessionId":"session_0","prompt":[{{"type":"text","text":"Hello "}},{{"type":"text","text":"world!"}}]}}}}
+    ,
+        .{std.json.fmt(tmp_path, .{})},
+    );
+    defer allocator.free(input);
+
     var reader_buf = std.Io.Reader.fixed(input);
     var buffer = std.Io.Writer.Allocating.init(allocator);
     defer buffer.deinit();
@@ -374,6 +431,11 @@ test "Server prompt handling - turn execution failure includes error name" {
     const testing = @import("testing");
     const allocator = std.testing.allocator;
 
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(std.testing.io, &tmp.sub_path, allocator);
+    defer allocator.free(tmp_path);
+
     var mock_provider = testing.MockProvider{};
     defer mock_provider.deinit();
     const prov = mock_provider.provider();
@@ -383,10 +445,15 @@ test "Server prompt handling - turn execution failure includes error name" {
     };
     mock_provider.execute_step_results = &outcomes;
 
-    const input =
-        \\{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}
-        \\{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"session_0","prompt":[{"type":"text","text":"Hello"}]}}
-    ;
+    const input = try std.fmt.allocPrint(
+        allocator,
+        \\{{"jsonrpc":"2.0","id":1,"method":"session/new","params":{{"cwd":{f},"mcpServers":[]}}}}
+        \\{{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{{"sessionId":"session_0","prompt":[{{"type":"text","text":"Hello"}}]}}}}
+    ,
+        .{std.json.fmt(tmp_path, .{})},
+    );
+    defer allocator.free(input);
+
     var reader_buf = std.Io.Reader.fixed(input);
     var buffer = std.Io.Writer.Allocating.init(allocator);
     defer buffer.deinit();
@@ -404,6 +471,472 @@ test "Server prompt handling - turn execution failure includes error name" {
     const output = buffer.written();
     try std.testing.expect(std.mem.indexOf(u8, output, "-32603") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "Turn execution failed: HttpRequestFailed") != null);
+}
+
+test "Server session/new stores cwd and additionalDirectories in session_state" {
+    const testing = @import("testing");
+    const allocator = std.testing.allocator;
+
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+    const prov = mock_provider.provider();
+
+    var tmp_cwd = std.testing.tmpDir(.{});
+    defer tmp_cwd.cleanup();
+    const cwd_path = try tmp_cwd.parent_dir.realPathFileAlloc(std.testing.io, &tmp_cwd.sub_path, allocator);
+    defer allocator.free(cwd_path);
+
+    var tmp_extra = std.testing.tmpDir(.{});
+    defer tmp_extra.cleanup();
+    const extra_path = try tmp_extra.parent_dir.realPathFileAlloc(std.testing.io, &tmp_extra.sub_path, allocator);
+    defer allocator.free(extra_path);
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        \\{{"jsonrpc":"2.0","id":1,"method":"session/new","params":{{"cwd":{f},"additionalDirectories":[{f}],"mcpServers":[]}}}}
+    ,
+        .{ std.json.fmt(cwd_path, .{}), std.json.fmt(extra_path, .{}) },
+    );
+    defer allocator.free(input);
+
+    var reader_buf = std.Io.Reader.fixed(input);
+    var buffer = std.Io.Writer.Allocating.init(allocator);
+    defer buffer.deinit();
+
+    var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+    defer server.deinit();
+
+    try server.run(.{
+        .provider = prov,
+        .default_session_config = .{
+            .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+        },
+    });
+
+    const output = buffer.written();
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"sessionId\":\"session_0\"") != null);
+
+    // Verify stored session_state
+    const session_entry = try server.sessions.getSession("session_0");
+    const env = session_entry.session.session_state.getSystemEnvironment();
+    try std.testing.expectEqualStrings(cwd_path, env.cwd.?);
+    try std.testing.expectEqual(@as(usize, 1), env.additional_directories.len);
+    try std.testing.expectEqualStrings(extra_path, env.additional_directories[0]);
+}
+
+test "Server session/new error handling - relative or non-existent cwd and additionalDirectories" {
+    const allocator = std.testing.allocator;
+
+    var tmp_cwd = std.testing.tmpDir(.{});
+    defer tmp_cwd.cleanup();
+    const valid_cwd = try tmp_cwd.parent_dir.realPathFileAlloc(std.testing.io, &tmp_cwd.sub_path, allocator);
+    defer allocator.free(valid_cwd);
+
+    // Case 1: Relative cwd
+    {
+        const input =
+            \\{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"relative/path","mcpServers":[]}}
+        ;
+        var reader_buf = std.Io.Reader.fixed(input);
+        var buffer = std.Io.Writer.Allocating.init(allocator);
+        defer buffer.deinit();
+
+        var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+        defer server.deinit();
+
+        try server.run(.{ .provider = undefined, .default_session_config = undefined });
+
+        const output = buffer.written();
+        try std.testing.expect(std.mem.indexOf(u8, output, "-32602") != null);
+        try std.testing.expect(std.mem.indexOf(u8, output, "Invalid or non-existent cwd: relative/path") != null);
+    }
+
+    // Case 2: Non-existent absolute cwd
+    {
+        const missing_cwd = try std.fs.path.join(allocator, &.{ valid_cwd, "non_existent_cwd_path_98765" });
+        defer allocator.free(missing_cwd);
+
+        const input = try std.fmt.allocPrint(
+            allocator,
+            \\{{"jsonrpc":"2.0","id":2,"method":"session/new","params":{{"cwd":{f},"mcpServers":[]}}}}
+        ,
+            .{std.json.fmt(missing_cwd, .{})},
+        );
+        defer allocator.free(input);
+
+        var reader_buf = std.Io.Reader.fixed(input);
+        var buffer = std.Io.Writer.Allocating.init(allocator);
+        defer buffer.deinit();
+
+        var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+        defer server.deinit();
+
+        try server.run(.{ .provider = undefined, .default_session_config = undefined });
+
+        const output = buffer.written();
+        try std.testing.expect(std.mem.indexOf(u8, output, "-32602") != null);
+        try std.testing.expect(std.mem.indexOf(u8, output, "Invalid or non-existent cwd:") != null);
+    }
+
+    // Case 3: Valid cwd, relative additionalDirectory
+    {
+        const input = try std.fmt.allocPrint(
+            allocator,
+            \\{{"jsonrpc":"2.0","id":3,"method":"session/new","params":{{"cwd":{f},"additionalDirectories":["relative/dir"],"mcpServers":[]}}}}
+        ,
+            .{std.json.fmt(valid_cwd, .{})},
+        );
+        defer allocator.free(input);
+
+        var reader_buf = std.Io.Reader.fixed(input);
+        var buffer = std.Io.Writer.Allocating.init(allocator);
+        defer buffer.deinit();
+
+        var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+        defer server.deinit();
+
+        try server.run(.{ .provider = undefined, .default_session_config = undefined });
+
+        const output = buffer.written();
+        try std.testing.expect(std.mem.indexOf(u8, output, "-32602") != null);
+        try std.testing.expect(std.mem.indexOf(u8, output, "Invalid or non-existent additionalDirectories path: relative/dir") != null);
+    }
+
+    // Case 4: Valid cwd, non-existent absolute additionalDirectory
+    {
+        const missing_extra = try std.fs.path.join(allocator, &.{ valid_cwd, "non_existent_extra_dir_98765" });
+        defer allocator.free(missing_extra);
+
+        const input = try std.fmt.allocPrint(
+            allocator,
+            \\{{"jsonrpc":"2.0","id":4,"method":"session/new","params":{{"cwd":{f},"additionalDirectories":[{f}],"mcpServers":[]}}}}
+        ,
+            .{ std.json.fmt(valid_cwd, .{}), std.json.fmt(missing_extra, .{}) },
+        );
+        defer allocator.free(input);
+
+        var reader_buf = std.Io.Reader.fixed(input);
+        var buffer = std.Io.Writer.Allocating.init(allocator);
+        defer buffer.deinit();
+
+        var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+        defer server.deinit();
+
+        try server.run(.{ .provider = undefined, .default_session_config = undefined });
+
+        const output = buffer.written();
+        try std.testing.expect(std.mem.indexOf(u8, output, "-32602") != null);
+        try std.testing.expect(std.mem.indexOf(u8, output, "Invalid or non-existent additionalDirectories path:") != null);
+    }
+
+    // Case 5: Empty cwd
+    {
+        const input =
+            \\{"jsonrpc":"2.0","id":5,"method":"session/new","params":{"cwd":"","mcpServers":[]}}
+        ;
+        var reader_buf = std.Io.Reader.fixed(input);
+        var buffer = std.Io.Writer.Allocating.init(allocator);
+        defer buffer.deinit();
+
+        var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+        defer server.deinit();
+
+        try server.run(.{ .provider = undefined, .default_session_config = undefined });
+
+        const output = buffer.written();
+        try std.testing.expect(std.mem.indexOf(u8, output, "-32602") != null);
+        try std.testing.expect(std.mem.indexOf(u8, output, "Invalid or non-existent cwd:") != null);
+    }
+
+    // Case 6 & 7: Existing regular file passed as cwd or additionalDirectories
+    {
+        const f = try tmp_cwd.dir.createFile(std.testing.io, "not_a_dir.txt", .{});
+        f.close(std.testing.io);
+        const file_path = try std.fs.path.join(allocator, &.{ valid_cwd, "not_a_dir.txt" });
+        defer allocator.free(file_path);
+
+        // Regular file as cwd
+        {
+            const input = try std.fmt.allocPrint(
+                allocator,
+                \\{{"jsonrpc":"2.0","id":6,"method":"session/new","params":{{"cwd":{f},"mcpServers":[]}}}}
+            ,
+                .{std.json.fmt(file_path, .{})},
+            );
+            defer allocator.free(input);
+
+            var reader_buf = std.Io.Reader.fixed(input);
+            var buffer = std.Io.Writer.Allocating.init(allocator);
+            defer buffer.deinit();
+
+            var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+            defer server.deinit();
+
+            try server.run(.{ .provider = undefined, .default_session_config = undefined });
+
+            const output = buffer.written();
+            try std.testing.expect(std.mem.indexOf(u8, output, "-32602") != null);
+            try std.testing.expect(std.mem.indexOf(u8, output, "Invalid or non-existent cwd:") != null);
+        }
+
+        // Regular file in additionalDirectories
+        {
+            const input = try std.fmt.allocPrint(
+                allocator,
+                \\{{"jsonrpc":"2.0","id":7,"method":"session/new","params":{{"cwd":{f},"additionalDirectories":[{f}],"mcpServers":[]}}}}
+            ,
+                .{ std.json.fmt(valid_cwd, .{}), std.json.fmt(file_path, .{}) },
+            );
+            defer allocator.free(input);
+
+            var reader_buf = std.Io.Reader.fixed(input);
+            var buffer = std.Io.Writer.Allocating.init(allocator);
+            defer buffer.deinit();
+
+            var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+            defer server.deinit();
+
+            try server.run(.{ .provider = undefined, .default_session_config = undefined });
+
+            const output = buffer.written();
+            try std.testing.expect(std.mem.indexOf(u8, output, "-32602") != null);
+            try std.testing.expect(std.mem.indexOf(u8, output, "Invalid or non-existent additionalDirectories path:") != null);
+        }
+    }
+}
+
+test "Server session/new canonicalizes cwd and additionalDirectories" {
+    const builtin = @import("builtin");
+    const testing = @import("testing");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+    const prov = mock_provider.provider();
+
+    var tmp_cwd = std.testing.tmpDir(.{});
+    defer tmp_cwd.cleanup();
+    try tmp_cwd.dir.createDir(io, "sub", .default_dir);
+    const cwd_path = try tmp_cwd.parent_dir.realPathFileAlloc(io, &tmp_cwd.sub_path, allocator);
+    defer allocator.free(cwd_path);
+
+    const uncanonical_cwd = try std.fs.path.join(allocator, &.{ cwd_path, "sub", ".." });
+    defer allocator.free(uncanonical_cwd);
+
+    var tmp_extra = std.testing.tmpDir(.{});
+    defer tmp_extra.cleanup();
+    const extra_path = try tmp_extra.parent_dir.realPathFileAlloc(io, &tmp_extra.sub_path, allocator);
+    defer allocator.free(extra_path);
+
+    const uncanonical_extra = if (builtin.os.tag != .windows) blk: {
+        try tmp_cwd.dir.symLink(io, extra_path, "link_to_extra", .{ .is_directory = true });
+        break :blk try std.fs.path.join(allocator, &.{ cwd_path, "link_to_extra" });
+    } else try std.fs.path.join(allocator, &.{ extra_path, "." });
+    defer allocator.free(uncanonical_extra);
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        \\{{"jsonrpc":"2.0","id":1,"method":"session/new","params":{{"cwd":{f},"additionalDirectories":[{f}],"mcpServers":[]}}}}
+    ,
+        .{ std.json.fmt(uncanonical_cwd, .{}), std.json.fmt(uncanonical_extra, .{}) },
+    );
+    defer allocator.free(input);
+
+    var reader_buf = std.Io.Reader.fixed(input);
+    var buffer = std.Io.Writer.Allocating.init(allocator);
+    defer buffer.deinit();
+
+    var server = Server.init(allocator, io, &reader_buf, &buffer.writer);
+    defer server.deinit();
+
+    try server.run(.{
+        .provider = prov,
+        .default_session_config = .{
+            .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+        },
+    });
+
+    const session_entry = try server.sessions.getSession("session_0");
+    const env = session_entry.session.session_state.getSystemEnvironment();
+    try std.testing.expectEqualStrings(cwd_path, env.cwd.?);
+    try std.testing.expectEqual(@as(usize, 1), env.additional_directories.len);
+    try std.testing.expectEqualStrings(extra_path, env.additional_directories[0]);
+}
+
+test "Server session/new cwd is used by shell tool during session/prompt" {
+    const builtin = @import("builtin");
+    const testing = @import("testing");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, allocator);
+    defer allocator.free(tmp_path);
+
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+    const prov = mock_provider.provider();
+
+    const cmd_str = if (builtin.os.tag == .windows) "cd" else "pwd -P";
+    const shell_args = [_]llm.types.Argument{
+        .{ .name = "command", .value = .{ .string = cmd_str } },
+    };
+    const tool_calls = [_]llm.types.ToolCall{
+        .{
+            .id = "call_pwd",
+            .name = "shell",
+            .arguments = &shell_args,
+        },
+    };
+    var step1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
+    var step2 = testing.MockProvider.stepResult(&.{.{ .text = "Done" }}, &.{}, &.{});
+    const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
+        .{ .result = &step1, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = &step2, .continuation = testing.MockProvider.stepContinuation() },
+    };
+    mock_provider.execute_step_results = &outcomes;
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[]}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"session_0\",\"prompt\":[{{\"type\":\"text\",\"text\":\"Check cwd\"}}]}}}}\n",
+        .{std.json.fmt(tmp_path, .{})},
+    );
+    defer allocator.free(input);
+
+    var done: Io.Event = .unset;
+
+    const SignalReader = struct {
+        reader: Io.Reader,
+        remaining: []const u8,
+        done: *Io.Event,
+        io: Io,
+        buf: [128]u8 = undefined,
+
+        fn init(data: []const u8, done_event: *Io.Event, reader_io: Io) @This() {
+            var self: @This() = .{
+                .reader = .{
+                    .vtable = &.{ .stream = stream },
+                    .buffer = &.{},
+                    .seek = 0,
+                    .end = 0,
+                },
+                .remaining = data,
+                .done = done_event,
+                .io = reader_io,
+            };
+            self.reader.buffer = &self.buf;
+            return self;
+        }
+
+        fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("reader", r);
+            if (self.remaining.len > 0) {
+                const to_take = limit.minInt(self.remaining.len);
+                const written = w.write(self.remaining[0..to_take]) catch return error.WriteFailed;
+                self.remaining = self.remaining[written..];
+                return written;
+            }
+            self.done.wait(self.io) catch return error.ReadFailed;
+            return error.EndOfStream;
+        }
+    };
+
+    const SignalWriter = struct {
+        writer: Io.Writer,
+        inner: Io.Writer.Allocating,
+        done: *Io.Event,
+        io: Io,
+
+        fn init(alloc: Allocator, done_event: *Io.Event, writer_io: Io) @This() {
+            return .{
+                .writer = .{
+                    .vtable = &.{ .drain = drain },
+                    .buffer = &.{},
+                    .end = 0,
+                },
+                .inner = Io.Writer.Allocating.init(alloc),
+                .done = done_event,
+                .io = writer_io,
+            };
+        }
+
+        fn deinit(self: *@This()) void {
+            self.inner.deinit();
+        }
+
+        fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            var total: usize = 0;
+            if (w.end > 0) {
+                self.inner.writer.writeAll(w.buffer[0..w.end]) catch return error.WriteFailed;
+                w.end = 0;
+            }
+            for (data[0 .. data.len - 1]) |slice| {
+                self.inner.writer.writeAll(slice) catch return error.WriteFailed;
+                total += slice.len;
+            }
+            const last = data[data.len - 1];
+            for (0..splat) |_| {
+                self.inner.writer.writeAll(last) catch return error.WriteFailed;
+                total += last.len;
+            }
+            if (std.mem.indexOf(u8, self.inner.written(), "stopReason") != null or
+                std.mem.indexOf(u8, self.inner.written(), "\"error\"") != null)
+            {
+                self.done.set(self.io);
+            }
+            return total;
+        }
+    };
+
+    var sig_reader = SignalReader.init(input, &done, io);
+    var sig_writer = SignalWriter.init(allocator, &done, io);
+    defer sig_writer.deinit();
+
+    var server = Server.init(allocator, io, &sig_reader.reader, &sig_writer.writer);
+    defer server.deinit();
+
+    const tools = [_]*const agent.Tool{&agent.Tool.BuiltIn.Shell.default};
+    try server.run(.{
+        .provider = prov,
+        .default_session_config = .{
+            .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+            .tools = &tools,
+        },
+    });
+
+    const output = sig_writer.inner.written();
+    try std.testing.expect(std.mem.indexOf(u8, output, "stopReason") != null);
+
+    var raw_output: ?[]const u8 = null;
+    var notif_parsed: ?std.json.Parsed(std.json.Value) = null;
+    defer if (notif_parsed) |*p| p.deinit();
+
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "\"tool_call_update\"") != null) {
+            notif_parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+            raw_output = notif_parsed.?.value.object.get("params").?.object.get("update").?.object.get("rawOutput").?.string;
+            break;
+        }
+    }
+    try std.testing.expect(raw_output != null);
+
+    const ShellResultJson = struct {
+        stdout: []const u8,
+        stderr: []const u8,
+        exit_code: ?u32 = null,
+        error_message: ?[]const u8 = null,
+    };
+    const parsed = try std.json.parseFromSlice(ShellResultJson, allocator, raw_output.?, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(0, parsed.value.exit_code.?);
+    const trimmed_stdout = std.mem.trim(u8, parsed.value.stdout, "\r\n ");
+    try std.testing.expectEqualStrings(tmp_path, trimmed_stdout);
 }
 
 test "checkClientRequestValid - method params mismatch" {

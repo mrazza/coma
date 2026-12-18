@@ -364,7 +364,7 @@ test takesToolParam {
 test fromFn {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(allocator, io);
+    var session_state = try SessionState.init(allocator, io, .{});
     defer session_state.deinit();
 
     const tool_descriptor: llm.types.Tool = .{
@@ -408,7 +408,7 @@ test fromFn {
 test "stateful tool with @fieldParentPtr" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(allocator, io);
+    var session_state = try SessionState.init(allocator, io, .{});
     defer session_state.deinit();
 
     const tool_descriptor: llm.types.Tool = .{
@@ -657,7 +657,7 @@ test "makeExecuteFn - argument required in descriptor, optional in fn" {
 test execute {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const desc: llm.types.Tool = .{
@@ -695,7 +695,7 @@ test execute {
 test "execute - unknown argument" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const desc: llm.types.Tool = .{
@@ -728,7 +728,7 @@ test "execute - unknown argument" {
 test "execute - extra argument ignored" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const desc: llm.types.Tool = .{
@@ -767,7 +767,7 @@ test "execute - extra argument ignored" {
 test "execute - missing required argument" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const desc: llm.types.Tool = .{
@@ -795,7 +795,7 @@ test "execute - missing required argument" {
 test "execute - missing optional argument" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const desc: llm.types.Tool = .{
@@ -829,7 +829,7 @@ test "execute - missing optional argument" {
 test "execute - optional argument provided" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const desc: llm.types.Tool = .{
@@ -865,7 +865,7 @@ test "execute - optional argument provided" {
 test "execute - argument type mismatch" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const desc: llm.types.Tool = .{
@@ -898,7 +898,7 @@ test "execute - argument type mismatch" {
 test "execute - no Allocator parameter" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(allocator, io);
+    var session_state = try SessionState.init(allocator, io, .{});
     defer session_state.deinit();
 
     const tool_descriptor: llm.types.Tool = .{
@@ -935,7 +935,7 @@ test "execute - no Allocator parameter" {
 test "execute - Allocator as middle/last parameter" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(allocator, io);
+    var session_state = try SessionState.init(allocator, io, .{});
     defer session_state.deinit();
 
     const tool_descriptor: llm.types.Tool = .{
@@ -979,7 +979,7 @@ test "execute - Allocator as middle/last parameter" {
 test "execute - multiple Allocator parameters" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(allocator, io);
+    var session_state = try SessionState.init(allocator, io, .{});
     defer session_state.deinit();
 
     const tool_descriptor: llm.types.Tool = .{
@@ -1017,7 +1017,7 @@ test "execute - multiple Allocator parameters" {
 test "execute - Io parameter" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(allocator, io);
+    var session_state = try SessionState.init(allocator, io, .{});
     defer session_state.deinit();
 
     const tool_descriptor: llm.types.Tool = .{
@@ -1055,7 +1055,7 @@ test "execute - Io parameter" {
 test "execute - multiple Io parameters" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(allocator, io);
+    var session_state = try SessionState.init(allocator, io, .{});
     defer session_state.deinit();
 
     const tool_descriptor: llm.types.Tool = .{
@@ -1094,7 +1094,7 @@ test "execute - multiple Io parameters" {
 test "execute - inject *const Tool with wrapExecute" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(allocator, io);
+    var session_state = try SessionState.init(allocator, io, .{});
     defer session_state.deinit();
 
     const desc: llm.types.Tool = .{
@@ -1122,7 +1122,7 @@ test "execute - inject *const Tool with wrapExecute" {
 test "execute with ToolCallContext" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(allocator, io);
+    var session_state = try SessionState.init(allocator, io, .{});
     defer session_state.deinit();
 
     const CounterState = struct {
@@ -1177,7 +1177,7 @@ test "execute with ToolCallContext" {
 test "custom VTable implementation" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(allocator, io);
+    var session_state = try SessionState.init(allocator, io, .{});
     defer session_state.deinit();
 
     const desc: llm.types.Tool = .{
@@ -1270,7 +1270,7 @@ test "Tool.deinit on Tool.fromFn is safe no-op" {
 test "Tool propagates error.Canceled on execution" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(allocator, io);
+    var session_state = try SessionState.init(allocator, io, .{});
     defer session_state.deinit();
 
     const descriptor: llm.types.Tool = .{
