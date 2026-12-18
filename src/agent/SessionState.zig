@@ -27,7 +27,8 @@ system_environment: SystemEnvironment = .{},
 
 /// Initializes a new `SessionState` instance.
 ///
-/// `allocator` is used to store session state objects and internal memory.
+/// `allocator` must be thread-safe; it backs `SessionState`'s internal arena allocator
+/// and is used to store session state objects and internal memory.
 /// `io` is used for mutex synchronization and passed to state `deinit` hooks.
 /// `env` is deep-copied into the internal arena and is immutable for the lifetime of `SessionState`.
 pub fn init(allocator: Allocator, io: Io, env: SystemEnvironment) Allocator.Error!SessionState {
@@ -217,11 +218,15 @@ pub fn clearInjectedContext(self: *SessionState, tool: *const Tool) void {
     }
 }
 
-/// Returns the injected context string associated with `tool`, or `null` if none has been set.
-pub fn getInjectedContext(self: *SessionState, tool: *const Tool) ?[]const u8 {
+/// Returns an owned copy of the injected context string associated with `tool`,
+/// or `null` if none has been set.
+///
+/// The returned slice is allocated using `allocator`. The caller owns the returned memory.
+pub fn getInjectedContext(self: *SessionState, allocator: Allocator, tool: *const Tool) Allocator.Error!?[]u8 {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    return self.context_injections.get(tool);
+    const value = self.context_injections.get(tool) orelse return null;
+    return try allocator.dupe(u8, value);
 }
 
 /// Formats and combines all registered tool context injections into a single string to be prepended
@@ -354,11 +359,15 @@ test setInjectedContext {
     const tool = Tool.fromFn(tool_desc, tool_impl.run);
 
     try state.setInjectedContext(&tool, "System context info");
-    try std.testing.expectEqualStrings("System context info", state.getInjectedContext(&tool).?);
+    const first = (try state.getInjectedContext(std.testing.allocator, &tool)).?;
+    defer std.testing.allocator.free(first);
+    try std.testing.expectEqualStrings("System context info", first);
 
     // Overwrite existing context
     try state.setInjectedContext(&tool, "Updated context info");
-    try std.testing.expectEqualStrings("Updated context info", state.getInjectedContext(&tool).?);
+    const second = (try state.getInjectedContext(std.testing.allocator, &tool)).?;
+    defer std.testing.allocator.free(second);
+    try std.testing.expectEqualStrings("Updated context info", second);
 }
 
 test getInjectedContext {
@@ -378,10 +387,12 @@ test getInjectedContext {
     };
     const tool = Tool.fromFn(tool_desc, tool_impl.run);
 
-    try std.testing.expectEqual(null, state.getInjectedContext(&tool));
+    try std.testing.expectEqual(null, try state.getInjectedContext(std.testing.allocator, &tool));
 
     try state.setInjectedContext(&tool, "System context info");
-    try std.testing.expectEqualStrings("System context info", state.getInjectedContext(&tool).?);
+    const ctx = (try state.getInjectedContext(std.testing.allocator, &tool)).?;
+    defer std.testing.allocator.free(ctx);
+    try std.testing.expectEqualStrings("System context info", ctx);
 }
 
 test clearInjectedContext {
@@ -403,13 +414,15 @@ test clearInjectedContext {
 
     // Clearing non-existent entry is a safe no-op
     state.clearInjectedContext(&tool);
-    try std.testing.expectEqual(null, state.getInjectedContext(&tool));
+    try std.testing.expectEqual(null, try state.getInjectedContext(std.testing.allocator, &tool));
 
     try state.setInjectedContext(&tool, "Some context");
-    try std.testing.expectEqualStrings("Some context", state.getInjectedContext(&tool).?);
+    const ctx = (try state.getInjectedContext(std.testing.allocator, &tool)).?;
+    defer std.testing.allocator.free(ctx);
+    try std.testing.expectEqualStrings("Some context", ctx);
 
     state.clearInjectedContext(&tool);
-    try std.testing.expectEqual(null, state.getInjectedContext(&tool));
+    try std.testing.expectEqual(null, try state.getInjectedContext(std.testing.allocator, &tool));
 }
 
 test getInjectedContextString {
@@ -653,7 +666,9 @@ test "concurrent getOrInitState and setInjectedContext are thread-safe" {
             var msg_buf: [32]u8 = undefined;
             const msg = std.fmt.bufPrint(&msg_buf, "worker-{d}", .{idx}) catch unreachable;
             s.setInjectedContext(tool, msg) catch unreachable;
-            _ = s.getInjectedContext(tool);
+            if (s.getInjectedContext(s.allocator, tool) catch unreachable) |ctx| {
+                s.allocator.free(ctx);
+            }
         }
     };
 
@@ -667,5 +682,7 @@ test "concurrent getOrInitState and setInjectedContext are thread-safe" {
 
     const shared = state.getState(SharedState).?;
     try std.testing.expectEqual(@as(usize, 8), shared.counter.load(.monotonic));
-    try std.testing.expect(state.getInjectedContext(&dummy_tool) != null);
+    const final_ctx = (try state.getInjectedContext(std.testing.allocator, &dummy_tool));
+    defer if (final_ctx) |ctx| std.testing.allocator.free(ctx);
+    try std.testing.expect(final_ctx != null);
 }

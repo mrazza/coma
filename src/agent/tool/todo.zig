@@ -71,7 +71,8 @@ test "Todo tool update content" {
     try std.testing.expectEqualStrings("call_1", result.id);
     try std.testing.expectEqualStrings("Todo list updated.", result.result);
 
-    const injected = session_state.getInjectedContext(&Tool);
+    const injected = try session_state.getInjectedContext(testing_allocator, &Tool);
+    defer if (injected) |ctx| testing_allocator.free(ctx);
     try std.testing.expect(injected != null);
     try std.testing.expectEqualStrings("- [ ] Write tests\n- [ ] Run tests", injected.?);
 }
@@ -92,7 +93,9 @@ test "Todo tool clear content with empty string" {
     var update_res = try Tool.execute(testing_allocator, io, &session_state, "call_1", update_args);
     update_res.deinit();
 
-    try std.testing.expectEqualStrings("- [ ] Task to clear", session_state.getInjectedContext(&Tool).?);
+    const initial = (try session_state.getInjectedContext(testing_allocator, &Tool)).?;
+    defer testing_allocator.free(initial);
+    try std.testing.expectEqualStrings("- [ ] Task to clear", initial);
 
     // Now clear it
     const clear_args: []const llm.types.Argument = &.{
@@ -105,7 +108,7 @@ test "Todo tool clear content with empty string" {
     defer clear_res.deinit();
 
     try std.testing.expectEqualStrings("Todo list cleared.", clear_res.result);
-    try std.testing.expectEqual(null, session_state.getInjectedContext(&Tool));
+    try std.testing.expectEqual(null, try session_state.getInjectedContext(testing_allocator, &Tool));
 }
 
 test "Todo tool overwrite existing content" {
@@ -123,7 +126,9 @@ test "Todo tool overwrite existing content" {
     var res1 = try Tool.execute(testing_allocator, io, &session_state, "call_1", args1);
     res1.deinit();
 
-    try std.testing.expectEqualStrings("Initial todo list", session_state.getInjectedContext(&Tool).?);
+    const initial = (try session_state.getInjectedContext(testing_allocator, &Tool)).?;
+    defer testing_allocator.free(initial);
+    try std.testing.expectEqualStrings("Initial todo list", initial);
 
     const args2: []const llm.types.Argument = &.{
         .{
@@ -135,7 +140,9 @@ test "Todo tool overwrite existing content" {
     defer res2.deinit();
 
     try std.testing.expectEqualStrings("Todo list updated.", res2.result);
-    try std.testing.expectEqualStrings("Overwritten todo list", session_state.getInjectedContext(&Tool).?);
+    const updated = (try session_state.getInjectedContext(testing_allocator, &Tool)).?;
+    defer testing_allocator.free(updated);
+    try std.testing.expectEqualStrings("Overwritten todo list", updated);
 }
 
 test "Todo tool missing required argument" {

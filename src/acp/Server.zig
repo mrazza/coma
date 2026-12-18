@@ -202,8 +202,7 @@ fn handleSessionNew(self: *Server, writer: *JsonRpcWriter, id: shared_api.Reques
                 try self.sendError(writer, id, .invalid_params, msg orelse "Invalid or non-existent additionalDirectories path");
                 return;
             };
-            errdefer self.allocator.free(canonical_dir);
-            try canonical_additional.append(self.allocator, canonical_dir);
+            canonical_additional.appendAssumeCapacity(canonical_dir);
         }
     }
 
@@ -873,7 +872,7 @@ test "Server session/new cwd is used by shell tool during session/prompt" {
                 total += last.len;
             }
             if (std.mem.indexOf(u8, self.inner.written(), "stopReason") != null or
-                std.mem.indexOf(u8, self.inner.written(), "\"error\"") != null)
+                std.mem.indexOf(u8, self.inner.written(), "\"error\":{") != null)
             {
                 self.done.set(self.io);
             }
@@ -906,7 +905,8 @@ test "Server session/new cwd is used by shell tool during session/prompt" {
 
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |line| {
-        if (std.mem.indexOf(u8, line, "\"tool_call_update\"") != null) {
+        if (std.mem.indexOf(u8, line, "\"tool_call_update\"") != null and
+            std.mem.indexOf(u8, line, "\"completed\"") != null) {
             notif_parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
             raw_output = notif_parsed.?.value.object.get("params").?.object.get("update").?.object.get("rawOutput").?.string;
             break;
