@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset_name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-linux-musl
+            asset_name: coma-linux-x86_64
+            binary: coma
+            archive: tar.gz
+          - target: aarch64-linux-musl
+            asset_name: coma-linux-aarch64
+            binary: coma
+            archive: tar.gz
+          - target: x86_64-macos
+            asset_name: coma-macos-x86_64
+            binary: coma
+            archive: tar.gz
+          - target: aarch64-macos
+            asset_name: coma-macos-aarch64
+            binary: coma
+            archive: tar.gz
+          - target: x86_64-windows
+            asset_name: coma-windows-x86_64
+            binary: coma.exe
+            archive: zip
+          - target: aarch64-windows
+            asset_name: coma-windows-aarch64
+            binary: coma.exe
+            archive: zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+
+      - name: Build binary
+        run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
+
+      - name: Package artifact
+        run: |
+          mkdir -p "dist/${{ matrix.asset_name }}"
+          cp "zig-out/bin/${{ matrix.binary }}" "dist/${{ matrix.asset_name }}/"
+          cp LICENSE "dist/${{ matrix.asset_name }}/"
+          if [ "${{ matrix.archive }}" = "tar.gz" ]; then
+            tar -C dist -czf "dist/${{ matrix.asset_name }}.tar.gz" "${{ matrix.asset_name }}"
+          else
+            (cd dist && zip -r "${{ matrix.asset_name }}.zip" "${{ matrix.asset_name }}")
+          fi
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Upload Release Assets
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum *.tar.gz *.zip > checksums.txt
+
+      - name: Upload assets to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" dist/* \
+            --repo "${{ github.repository }}" \
+            --clobber
