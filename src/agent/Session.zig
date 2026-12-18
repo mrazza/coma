@@ -31,7 +31,8 @@ pub const SessionError = error{TurnAlreadyRunning} || ToolError || Provider.Prov
 
 /// Initializes a new Session instance.
 ///
-/// `allocator` is used for all internal dynamic memory allocations.
+/// `allocator` must be thread-safe and is used for all internal dynamic memory allocations
+/// (shared across concurrent tool executions and `SessionState`'s internal arena allocator).
 /// `io` is the I/O context to use for operations.
 /// `provider` is a borrowed Provider interface pointer that must outlive the `Session`.
 /// `config` contains the configuration for the Session.

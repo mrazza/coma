@@ -31,9 +31,12 @@ pub fn clearInjectedContext(self: ToolCallContext) void {
     self.session_state.clearInjectedContext(self.tool);
 }
 
-/// Returns the injected context string associated with the calling tool, or `null` if none has been set.
-pub fn getInjectedContext(self: ToolCallContext) ?[]const u8 {
-    return self.session_state.getInjectedContext(self.tool);
+/// Returns an owned copy of the injected context string associated with the calling tool,
+/// or `null` if none has been set.
+///
+/// The returned slice is allocated using `allocator`. The caller owns the returned memory.
+pub fn getInjectedContext(self: ToolCallContext, allocator: Allocator) Allocator.Error!?[]u8 {
+    return self.session_state.getInjectedContext(allocator, self.tool);
 }
 
 /// Retrieves a pointer to the state object of type `T`, initializing it first if it does not already exist.
@@ -74,7 +77,9 @@ test setInjectedContext {
     };
 
     try call_ctx.setInjectedContext("System context info");
-    try std.testing.expectEqualStrings("System context info", session_state.getInjectedContext(&tool).?);
+    const ctx = (try session_state.getInjectedContext(std.testing.allocator, &tool)).?;
+    defer std.testing.allocator.free(ctx);
+    try std.testing.expectEqualStrings("System context info", ctx);
 }
 
 test clearInjectedContext {
@@ -97,10 +102,12 @@ test clearInjectedContext {
     };
 
     try call_ctx.setInjectedContext("System context info");
-    try std.testing.expectEqualStrings("System context info", call_ctx.getInjectedContext().?);
+    const ctx = (try call_ctx.getInjectedContext(std.testing.allocator)).?;
+    defer std.testing.allocator.free(ctx);
+    try std.testing.expectEqualStrings("System context info", ctx);
 
     call_ctx.clearInjectedContext();
-    try std.testing.expectEqual(null, call_ctx.getInjectedContext());
+    try std.testing.expectEqual(null, try call_ctx.getInjectedContext(std.testing.allocator));
 }
 
 test getInjectedContext {
@@ -122,10 +129,12 @@ test getInjectedContext {
         .session_state = &session_state,
     };
 
-    try std.testing.expectEqual(null, call_ctx.getInjectedContext());
+    try std.testing.expectEqual(null, try call_ctx.getInjectedContext(std.testing.allocator));
 
     try call_ctx.setInjectedContext("System context info");
-    try std.testing.expectEqualStrings("System context info", call_ctx.getInjectedContext().?);
+    const ctx = (try call_ctx.getInjectedContext(std.testing.allocator)).?;
+    defer std.testing.allocator.free(ctx);
+    try std.testing.expectEqualStrings("System context info", ctx);
 }
 
 test getOrInitState {
