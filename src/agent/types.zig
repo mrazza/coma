@@ -4,6 +4,14 @@ const Tool = @import("Tool.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// Describes the host system environment scope for a session.
+pub const SystemEnvironment = struct {
+    /// Working directory for the session (must be an absolute path if provided).
+    cwd: ?[]const u8 = null,
+    /// Additional workspace root directories expanding the session's filesystem scope.
+    additional_directories: []const []const u8 = &.{},
+};
+
 /// Configuration for initializing a Session.
 pub const SessionConfig = struct {
     /// The LLM model to be used by the Session.
@@ -12,6 +20,8 @@ pub const SessionConfig = struct {
     tools: []const *const Tool = &.{},
     /// Optional system prompt for the Session.
     system_prompt: ?[]const u8 = null,
+    /// Host system environment configuration.
+    system_environment: SystemEnvironment = .{},
 };
 
 /// Represents the input to start a single execution turn in a Session.

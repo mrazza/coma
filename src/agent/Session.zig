@@ -42,6 +42,8 @@ pub fn init(allocator: Allocator, io: Io, provider: *Provider, config: types.Ses
         descriptors[i] = tool.descriptor;
     }
 
+    const session_state: SessionState = try .init(allocator, io, config.system_environment);
+
     return Session{
         .allocator = allocator,
         .io = io,
@@ -53,7 +55,7 @@ pub fn init(allocator: Allocator, io: Io, provider: *Provider, config: types.Ses
             .system_prompt = config.system_prompt,
         },
         .prev_continuation = null,
-        .session_state = .init(allocator, io),
+        .session_state = session_state,
         .turn_mutex = .init,
     };
 }
@@ -1027,4 +1029,33 @@ test "Session.executeTurn - sequential turns execute successfully" {
     var res2 = try session.executeTurn(.{ .prompt = "Turn 2" });
     defer res2.deinit();
     try std.testing.expectEqualStrings("Turn 2 output", res2.final_step.model_output[0].text);
+}
+
+test "Session.init forwards system_environment to session_state" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var mock_provider: testing.MockProvider = .{};
+    defer mock_provider.deinit();
+    const prov = mock_provider.provider();
+
+    const expected_dirs = [_][]const u8{ "/dir/a", "/dir/b" };
+    var session = try Session.init(
+        allocator,
+        io,
+        prov,
+        .{
+            .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+            .system_environment = .{
+                .cwd = "/test/cwd",
+                .additional_directories = &expected_dirs,
+            },
+        },
+    );
+    defer session.deinit();
+
+    const env = session.session_state.getSystemEnvironment();
+    try std.testing.expectEqualStrings("/test/cwd", env.cwd.?);
+    try std.testing.expectEqual(@as(usize, 2), env.additional_directories.len);
+    try std.testing.expectEqualStrings("/dir/a", env.additional_directories[0]);
+    try std.testing.expectEqualStrings("/dir/b", env.additional_directories[1]);
 }

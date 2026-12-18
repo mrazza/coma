@@ -65,10 +65,14 @@ fn executeCommandWithTimeout(
     duration: std.Io.Duration,
     timeout_display: []const u8,
 ) (std.mem.Allocator.Error || std.Io.Cancelable)![]const u8 {
+    const sys_env = ctx.getSystemEnvironment();
+    const cwd: std.process.Child.Cwd = if (sys_env.cwd) |dir| .{ .path = dir } else .inherit;
+
     const timeout: std.Io.Timeout = (std.Io.Timeout{ .duration = .{ .raw = duration, .clock = .awake } }).toDeadline(io);
 
     const run_res = std.process.run(allocator, io, .{
         .argv = argv,
+        .cwd = cwd,
         .timeout = timeout,
         .stdout_limit = std.Io.Limit.limited(MAX_PROCESS_STREAM_BYTES),
         .stderr_limit = std.Io.Limit.limited(MAX_PROCESS_STREAM_BYTES),
@@ -333,7 +337,7 @@ test "Shell tool descriptor metadata" {
 test "Shell tool default shell execution" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const tool = default;
@@ -362,7 +366,7 @@ test "Shell tool stdout execution" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const tool = sh;
@@ -392,7 +396,7 @@ test "Shell tool stderr and non-zero exit code" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const tool = sh;
@@ -419,7 +423,7 @@ test "Shell tool timeout triggered" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const tool = sh;
@@ -450,7 +454,7 @@ test "Shell tool line cutoff and temp file overflow" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const tool = sh;
@@ -479,7 +483,7 @@ test "Shell tool line cutoff and temp file overflow" {
 test "Shell tool missing required argument" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const tool = default;
@@ -523,7 +527,7 @@ test "Custom makeTool" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const custom_tool = makeTool("sh", makePosixArgv("sh"));
@@ -588,7 +592,7 @@ test "Shell tool chatty command total timeout" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const dummy_tool = sh;
@@ -623,7 +627,7 @@ test "Shell tool single long line byte cap truncation" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const tool = sh;
@@ -653,7 +657,7 @@ test "Shell tool non-UTF8 output sanitization" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator, io);
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const tool = sh;
@@ -683,7 +687,7 @@ test "overflow files created during tool execution are automatically deleted on 
     defer if (temp_file_path) |p| testing_allocator.free(p);
 
     {
-        var session_state = SessionState.init(testing_allocator, io);
+        var session_state = try SessionState.init(testing_allocator, io, .{});
         defer session_state.deinit();
 
         const tool = sh;
@@ -726,7 +730,7 @@ test "processStream overflow files are tracked and cleaned up on session_state.d
     defer if (temp_path_stderr) |p| testing_allocator.free(p);
 
     {
-        var session_state = SessionState.init(testing_allocator, io);
+        var session_state = try SessionState.init(testing_allocator, io, .{});
         defer session_state.deinit();
 
         const dummy_tool = sh;
@@ -756,6 +760,76 @@ test "processStream overflow files are tracked and cleaned up on session_state.d
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, temp_path_stderr.?, .{ .mode = .read_only }));
 }
 
+test "Shell tool executes inside session_state SystemEnvironment.cwd" {
+    const testing_allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, testing_allocator);
+    defer testing_allocator.free(tmp_path);
+
+    var session_state = try SessionState.init(testing_allocator, io, .{
+        .cwd = tmp_path,
+    });
+    defer session_state.deinit();
+
+    const tool = default;
+    const cmd_str = if (builtin.os.tag == .windows) "cd" else "pwd -P";
+    const args: []const llm.types.Argument = &.{
+        .{
+            .name = "command",
+            .value = .{ .string = cmd_str },
+        },
+    };
+
+    var result = try tool.execute(testing_allocator, io, &session_state, "call_cwd_test", args);
+    defer result.deinit();
+
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(0, parsed.value.exit_code.?);
+    const trimmed_stdout = std.mem.trim(u8, parsed.value.stdout, "\r\n ");
+    try std.testing.expectEqualStrings(tmp_path, trimmed_stdout);
+}
+
+test "Shell tool with non-existent SystemEnvironment.cwd returns structured error" {
+    const testing_allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, testing_allocator);
+    defer testing_allocator.free(tmp_path);
+
+    const missing_cwd = try std.fs.path.join(testing_allocator, &.{ tmp_path, "does_not_exist" });
+    defer testing_allocator.free(missing_cwd);
+
+    var session_state = try SessionState.init(testing_allocator, io, .{
+        .cwd = missing_cwd,
+    });
+    defer session_state.deinit();
+
+    const tool = default;
+    const args: []const llm.types.Argument = &.{
+        .{
+            .name = "command",
+            .value = .{ .string = "echo should_not_run" },
+        },
+    };
+
+    var result = try tool.execute(testing_allocator, io, &session_state, "call_missing_cwd", args);
+    defer result.deinit();
+
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(null, parsed.value.exit_code);
+    try std.testing.expect(parsed.value.error_message != null);
+    try std.testing.expect(std.mem.startsWith(u8, parsed.value.error_message.?, "Failed to execute command:"));
+}
+
 test "Concurrent processStream overflow tracking is thread-safe and cleaned up on session_state.deinit" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
@@ -767,7 +841,7 @@ test "Concurrent processStream overflow tracking is thread-safe and cleaned up o
     };
 
     {
-        var session_state = SessionState.init(testing_allocator, io);
+        var session_state = try SessionState.init(testing_allocator, io, .{});
         defer session_state.deinit();
 
         const dummy_tool = sh;

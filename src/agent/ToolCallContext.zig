@@ -4,6 +4,7 @@
 const std = @import("std");
 const SessionState = @import("SessionState.zig");
 const Tool = @import("Tool.zig");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -48,8 +49,13 @@ pub fn getState(self: ToolCallContext, comptime T: type) ?*T {
     return self.session_state.getState(T);
 }
 
+/// Returns the session's host system environment configuration.
+pub fn getSystemEnvironment(self: ToolCallContext) types.SystemEnvironment {
+    return self.session_state.getSystemEnvironment();
+}
+
 test setInjectedContext {
-    var session_state = SessionState.init(std.testing.allocator, std.testing.io);
+    var session_state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
     defer session_state.deinit();
 
     const tool = Tool.fromFn(.{
@@ -72,7 +78,7 @@ test setInjectedContext {
 }
 
 test clearInjectedContext {
-    var session_state = SessionState.init(std.testing.allocator, std.testing.io);
+    var session_state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
     defer session_state.deinit();
 
     const tool = Tool.fromFn(.{
@@ -98,7 +104,7 @@ test clearInjectedContext {
 }
 
 test getInjectedContext {
-    var session_state = SessionState.init(std.testing.allocator, std.testing.io);
+    var session_state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
     defer session_state.deinit();
 
     const tool = Tool.fromFn(.{
@@ -123,7 +129,7 @@ test getInjectedContext {
 }
 
 test getOrInitState {
-    var session_state = SessionState.init(std.testing.allocator, std.testing.io);
+    var session_state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
     defer session_state.deinit();
 
     const tool = Tool.fromFn(.{
@@ -153,7 +159,7 @@ test getOrInitState {
 }
 
 test getState {
-    var session_state = SessionState.init(std.testing.allocator, std.testing.io);
+    var session_state = try SessionState.init(std.testing.allocator, std.testing.io, .{});
     defer session_state.deinit();
 
     const tool = Tool.fromFn(.{
@@ -183,4 +189,34 @@ test getState {
     const ptr2 = call_ctx.getState(Config);
     try std.testing.expect(ptr2 != null);
     try std.testing.expectEqual(100, ptr2.?.value);
+}
+
+test getSystemEnvironment {
+    const extra_dirs = [_][]const u8{ "/dir1", "/dir2" };
+    var session_state = try SessionState.init(std.testing.allocator, std.testing.io, .{
+        .cwd = "/test/root",
+        .additional_directories = &extra_dirs,
+    });
+    defer session_state.deinit();
+
+    const tool = Tool.fromFn(.{
+        .name = "dummy_tool",
+        .description = "A dummy tool",
+        .parameters = &.{},
+    }, struct {
+        fn run() ![]const u8 {
+            return "";
+        }
+    }.run);
+
+    const call_ctx: ToolCallContext = .{
+        .tool = &tool,
+        .session_state = &session_state,
+    };
+
+    const env = call_ctx.getSystemEnvironment();
+    try std.testing.expectEqualStrings("/test/root", env.cwd.?);
+    try std.testing.expectEqual(@as(usize, 2), env.additional_directories.len);
+    try std.testing.expectEqualStrings("/dir1", env.additional_directories[0]);
+    try std.testing.expectEqualStrings("/dir2", env.additional_directories[1]);
 }
