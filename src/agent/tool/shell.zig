@@ -230,7 +230,7 @@ fn processStream(allocator: std.mem.Allocator, io: std.Io, ctx: agent.ToolCallCo
     defer allocator.free(reason_str);
 
     const tracker = ctx.getOrInitState(TempFileTracker, TempFileTracker.initInPlace) catch return error.OutOfMemory;
-    if (tracker.writeFile(io, prefix, content)) |temp_path| {
+    if (tracker.writeFile(io, ctx.getSystemEnvironment().environ, prefix, content)) |temp_path| {
         return try std.fmt.allocPrint(
             allocator,
             "{s}\n\n[Output truncated to {s}. Full output saved to {s}]",
@@ -409,7 +409,7 @@ test "Shell tool line cutoff and temp file overflow" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = try SessionState.init(testing_allocator, io, .{});
+    var session_state = try SessionState.init(testing_allocator, io, .{ .environ = std.testing.environ });
     defer session_state.deinit();
 
     const tool = sh;
@@ -628,7 +628,7 @@ test "overflow files created during tool execution are automatically deleted on 
     defer if (temp_file_path) |p| testing_allocator.free(p);
 
     {
-        var session_state = try SessionState.init(testing_allocator, io, .{});
+        var session_state = try SessionState.init(testing_allocator, io, .{ .environ = std.testing.environ });
         defer session_state.deinit();
 
         const tool = sh;
@@ -671,7 +671,7 @@ test "processStream overflow files are tracked and cleaned up on session_state.d
     defer if (temp_path_stderr) |p| testing_allocator.free(p);
 
     {
-        var session_state = try SessionState.init(testing_allocator, io, .{});
+        var session_state = try SessionState.init(testing_allocator, io, .{ .environ = std.testing.environ });
         defer session_state.deinit();
 
         const dummy_tool = sh;
@@ -699,6 +699,47 @@ test "processStream overflow files are tracked and cleaned up on session_state.d
 
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, temp_path_stdout.?, .{ .mode = .read_only }));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, temp_path_stderr.?, .{ .mode = .read_only }));
+}
+
+test "processStream uses TMPDIR from session_state SystemEnvironment.environ and cleans up on deinit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing_allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, testing_allocator);
+    defer testing_allocator.free(tmp_path);
+
+    var map = std.process.Environ.Map.init(testing_allocator);
+    defer map.deinit();
+    try map.put("TMPDIR", tmp_path);
+    const env: std.process.Environ = .{ .block = try map.createPosixBlock(testing_allocator, .{}) };
+    defer env.block.deinit(testing_allocator);
+
+    var temp_path: ?[]const u8 = null;
+    defer if (temp_path) |p| testing_allocator.free(p);
+
+    {
+        var session_state = try SessionState.init(testing_allocator, io, .{ .environ = env });
+        defer session_state.deinit();
+
+        const dummy_tool = sh;
+        const call_ctx: agent.ToolCallContext = .{
+            .tool = &dummy_tool,
+            .session_state = &session_state,
+        };
+
+        const long_content: *const [4010]u8 = @ptrCast(&@as([2005][2]u8, @splat("a\n".*)));
+        const out_res = try processStream(testing_allocator, io, call_ctx, .stdout, long_content);
+        defer testing_allocator.free(out_res);
+
+        temp_path = try testing_allocator.dupe(u8, extractTempFilePath(out_res).?);
+        try std.testing.expect(std.mem.startsWith(u8, temp_path.?, tmp_path));
+        try std.Io.Dir.accessAbsolute(io, temp_path.?, .{});
+    }
+
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, temp_path.?, .{}));
 }
 
 test "Shell tool executes inside session_state SystemEnvironment.cwd" {
@@ -782,7 +823,7 @@ test "Concurrent processStream overflow tracking is thread-safe and cleaned up o
     };
 
     {
-        var session_state = try SessionState.init(testing_allocator, io, .{});
+        var session_state = try SessionState.init(testing_allocator, io, .{ .environ = std.testing.environ });
         defer session_state.deinit();
 
         const dummy_tool = sh;

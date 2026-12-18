@@ -10,6 +10,9 @@ pub const SystemEnvironment = struct {
     cwd: ?[]const u8 = null,
     /// Additional workspace root directories expanding the session's filesystem scope.
     additional_directories: []const []const u8 = &.{},
+    /// Host process environment variables (e.g. `init.minimal.environ`).
+    /// Defaults to `.empty`, in which case tools fall back to platform defaults (e.g. `/tmp`).
+    environ: std.process.Environ = .empty,
 };
 
 /// Configuration for initializing a Session.
