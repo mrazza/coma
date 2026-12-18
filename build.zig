@@ -20,6 +20,12 @@ pub fn build(b: *std.Build) void {
     // target and optimize options) will be listed when running `zig build --help`
     // in this directory.
 
+    const common = b.addModule("common", .{
+        .root_source_file = b.path("src/common/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const llm = b.addModule("llm", .{
         .root_source_file = b.path("src/llm/root.zig"),
         .target = target,
@@ -50,6 +56,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "common", .module = common },
             .{ .name = "llm", .module = llm },
             .{ .name = "provider", .module = provider },
             .{ .name = "testing", .module = testing },
@@ -86,6 +93,7 @@ pub fn build(b: *std.Build) void {
         // which requires us to specify a target.
         .target = target,
         .imports = &.{
+            .{ .name = "common", .module = common },
             .{ .name = "llm", .module = llm },
             .{ .name = "provider", .module = provider },
             .{ .name = "agent", .module = agent },
@@ -131,6 +139,7 @@ pub fn build(b: *std.Build) void {
                 // can be extremely useful in case of collisions (which can happen
                 // importing modules from different packages).
                 .{ .name = "coma", .module = mod },
+                .{ .name = "common", .module = common },
                 .{ .name = "llm", .module = llm },
                 .{ .name = "provider", .module = provider },
                 .{ .name = "agent", .module = agent },
@@ -181,18 +190,14 @@ pub fn build(b: *std.Build) void {
     const coverage_test_suites = createTestSuites(b, target, .ReleaseSafe);
     const make_dir = b.addSystemCommand(&.{ "mkdir", "-p", "kcov-out" });
 
-    const merge_cover = b.addSystemCommand(&.{
-        "kcov",
-        "--merge",
-        "kcov-out/kcov-merged",
-        "kcov-out/suite_0",
-        "kcov-out/suite_1",
-        "kcov-out/suite_2",
-        "kcov-out/suite_3",
-        "kcov-out/suite_4",
-        "kcov-out/suite_5",
-        "kcov-out/suite_6",
-    });
+    var merge_args = b.allocator.alloc([]const u8, 3 + coverage_test_suites.len) catch @panic("OOM");
+    merge_args[0] = "kcov";
+    merge_args[1] = "--merge";
+    merge_args[2] = "kcov-out/kcov-merged";
+    for (coverage_test_suites, 0..) |_, i| {
+        merge_args[3 + i] = b.fmt("kcov-out/suite_{d}", .{i});
+    }
+    const merge_cover = b.addSystemCommand(merge_args);
 
     for (coverage_test_suites, 0..) |suite, i| {
         const out_dir = b.fmt("kcov-out/suite_{d}", .{i});
@@ -234,7 +239,13 @@ fn createTestSuites(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.OptimizeMode,
-) [7]*std.Build.Step.Compile {
+) [8]*std.Build.Step.Compile {
+    const common = b.createModule(.{
+        .root_source_file = b.path("src/common/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const llm = b.createModule(.{
         .root_source_file = b.path("src/llm/root.zig"),
         .target = target,
@@ -265,6 +276,7 @@ fn createTestSuites(
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "common", .module = common },
             .{ .name = "llm", .module = llm },
             .{ .name = "provider", .module = provider },
             .{ .name = "testing", .module = testing },
@@ -287,6 +299,7 @@ fn createTestSuites(
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "common", .module = common },
             .{ .name = "llm", .module = llm },
             .{ .name = "provider", .module = provider },
             .{ .name = "agent", .module = agent },
@@ -300,6 +313,7 @@ fn createTestSuites(
         .optimize = optimize,
         .imports = &.{
             .{ .name = "coma", .module = coma },
+            .{ .name = "common", .module = common },
             .{ .name = "llm", .module = llm },
             .{ .name = "provider", .module = provider },
             .{ .name = "agent", .module = agent },
@@ -318,6 +332,7 @@ fn createTestSuites(
     });
 
     return .{
+        b.addTest(.{ .root_module = common }),
         b.addTest(.{ .root_module = coma }),
         b.addTest(.{ .root_module = main_module }),
         b.addTest(.{ .root_module = provider }),

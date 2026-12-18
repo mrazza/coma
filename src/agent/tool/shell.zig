@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const TempFileTracker = @import("common").TempFileTracker;
 const agent = @import("../root.zig");
 const SessionState = @import("../SessionState.zig");
 
@@ -55,13 +56,84 @@ pub fn makePowershellArgv(comptime pwsh_binary: []const u8) fn (std.mem.Allocato
     }.make;
 }
 
+/// Executes a command with the specified argv and timeout duration within the session context.
+fn executeCommandWithTimeout(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    ctx: agent.ToolCallContext,
+    argv: []const []const u8,
+    duration: std.Io.Duration,
+    timeout_display: []const u8,
+) (std.mem.Allocator.Error || std.Io.Cancelable)![]const u8 {
+    const timeout: std.Io.Timeout = (std.Io.Timeout{ .duration = .{ .raw = duration, .clock = .awake } }).toDeadline(io);
+
+    const run_res = std.process.run(allocator, io, .{
+        .argv = argv,
+        .timeout = timeout,
+        .stdout_limit = std.Io.Limit.limited(MAX_PROCESS_STREAM_BYTES),
+        .stderr_limit = std.Io.Limit.limited(MAX_PROCESS_STREAM_BYTES),
+    });
+
+    if (run_res) |res| {
+        defer {
+            allocator.free(res.stdout);
+            allocator.free(res.stderr);
+        }
+
+        const processed_stdout = try processStream(allocator, io, ctx, .stdout, res.stdout);
+        defer allocator.free(processed_stdout);
+
+        const processed_stderr = try processStream(allocator, io, ctx, .stderr, res.stderr);
+        defer allocator.free(processed_stderr);
+
+        const exit_code: ?u32 = switch (res.term) {
+            .exited => |code| code,
+            else => null,
+        };
+
+        const term_error_msg: ?[]const u8 = switch (res.term) {
+            .exited => null,
+            .signal => |sig| try std.fmt.allocPrint(allocator, "Process terminated by signal {d}", .{@intFromEnum(sig)}),
+            .stopped => |sig| try std.fmt.allocPrint(allocator, "Process stopped by signal {d}", .{sig}),
+            .unknown => |val| try std.fmt.allocPrint(allocator, "Process terminated abnormally (status {d})", .{val}),
+        };
+        defer if (term_error_msg) |msg| allocator.free(msg);
+
+        const shell_res: ShellResult = .{
+            .stdout = processed_stdout,
+            .stderr = processed_stderr,
+            .exit_code = exit_code,
+            .error_message = term_error_msg,
+        };
+
+        return try formatJson(allocator, shell_res);
+    } else |err| {
+        const error_msg = switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            error.Timeout => try std.fmt.allocPrint(allocator, "Command timed out after {s}", .{timeout_display}),
+            error.StreamTooLong => try std.fmt.allocPrint(allocator, "Command output exceeded maximum process stream limit ({d} bytes)", .{MAX_PROCESS_STREAM_BYTES}),
+            else => try std.fmt.allocPrint(allocator, "Failed to execute command: {}", .{err}),
+        };
+        defer allocator.free(error_msg);
+
+        const shell_res: ShellResult = .{
+            .stdout = "",
+            .stderr = "",
+            .exit_code = null,
+            .error_message = error_msg,
+        };
+
+        return try formatJson(allocator, shell_res);
+    }
+}
+
 /// Creates an agent `Tool` configured for the specified shell name and argv builder function.
 pub fn makeTool(
     comptime shell_name: []const u8,
     comptime make_argv_fn: fn (allocator: std.mem.Allocator, command: []const u8) std.mem.Allocator.Error![]const []const u8,
 ) agent.Tool {
     const description = std.fmt.comptimePrint(
-        \\Execute a shell command in the current dir.
+        \\Execute a shell command in the session's working directory.
         \\Commands run under `{s}` - write command strings in that shell's syntax.
         \\Execution is non-interactive; stdin is ignored.
         \\Returns an object with stdout and stderr as separate fields.
@@ -69,72 +141,15 @@ pub fn makeTool(
     , .{ shell_name, MAX_STREAM_LINES, MAX_STREAM_BYTES / 1024 });
 
     const S = struct {
-        fn execute(allocator: std.mem.Allocator, io: std.Io, command: []const u8, timeout_secs: ?i64) (std.mem.Allocator.Error || std.Io.Cancelable)![]const u8 {
+        fn execute(allocator: std.mem.Allocator, io: std.Io, ctx: agent.ToolCallContext, command: []const u8, timeout_secs: ?i64) (std.mem.Allocator.Error || std.Io.Cancelable)![]const u8 {
             const argv = try make_argv_fn(allocator, command);
             defer allocator.free(argv);
 
             const effective_timeout_secs: i64 = if (timeout_secs) |t| (if (t > 0) t else DEFAULT_TIMEOUT_SECS) else DEFAULT_TIMEOUT_SECS;
             const dur: std.Io.Duration = .fromSeconds(effective_timeout_secs);
-            const timeout: std.Io.Timeout = (std.Io.Timeout{ .duration = .{ .raw = dur, .clock = .awake } }).toDeadline(io);
-
-            const run_res = std.process.run(allocator, io, .{
-                .argv = argv,
-                .timeout = timeout,
-                .stdout_limit = std.Io.Limit.limited(MAX_PROCESS_STREAM_BYTES),
-                .stderr_limit = std.Io.Limit.limited(MAX_PROCESS_STREAM_BYTES),
-            });
-
-            if (run_res) |res| {
-                defer {
-                    allocator.free(res.stdout);
-                    allocator.free(res.stderr);
-                }
-
-                const processed_stdout = try processStream(allocator, io, "stdout", res.stdout);
-                defer allocator.free(processed_stdout);
-
-                const processed_stderr = try processStream(allocator, io, "stderr", res.stderr);
-                defer allocator.free(processed_stderr);
-
-                const exit_code: ?u32 = switch (res.term) {
-                    .exited => |code| code,
-                    else => null,
-                };
-
-                const term_error_msg: ?[]const u8 = switch (res.term) {
-                    .exited => null,
-                    .signal => |sig| try std.fmt.allocPrint(allocator, "Process terminated by signal {d}", .{@intFromEnum(sig)}),
-                    .stopped => |sig| try std.fmt.allocPrint(allocator, "Process stopped by signal {d}", .{sig}),
-                    .unknown => |val| try std.fmt.allocPrint(allocator, "Process terminated abnormally (status {d})", .{val}),
-                };
-                defer if (term_error_msg) |msg| allocator.free(msg);
-
-                const shell_res: ShellResult = .{
-                    .stdout = processed_stdout,
-                    .stderr = processed_stderr,
-                    .exit_code = exit_code,
-                    .error_message = term_error_msg,
-                };
-
-                return try formatJson(allocator, shell_res);
-            } else |err| {
-                const error_msg = switch (err) {
-                    error.OutOfMemory, error.Canceled => |e| return e,
-                    error.Timeout => try std.fmt.allocPrint(allocator, "Command timed out after {d} seconds", .{effective_timeout_secs}),
-                    error.StreamTooLong => try std.fmt.allocPrint(allocator, "Command output exceeded maximum process stream limit ({d} bytes)", .{MAX_PROCESS_STREAM_BYTES}),
-                    else => try std.fmt.allocPrint(allocator, "Failed to execute command: {}", .{err}),
-                };
-                defer allocator.free(error_msg);
-
-                const shell_res: ShellResult = .{
-                    .stdout = "",
-                    .stderr = "",
-                    .exit_code = null,
-                    .error_message = error_msg,
-                };
-
-                return try formatJson(allocator, shell_res);
-            }
+            var buf: [32]u8 = undefined;
+            const timeout_display = std.fmt.bufPrint(&buf, "{d} seconds", .{effective_timeout_secs}) catch "30 seconds";
+            return executeCommandWithTimeout(allocator, io, ctx, argv, dur, timeout_display);
         }
     };
 
@@ -144,7 +159,7 @@ pub fn makeTool(
         .parameters = &.{
             .{
                 .name = "command",
-                .description = "The command to execute.",
+                .description = "The shell command to execute.",
                 .type = .string,
                 .required = true,
             },
@@ -155,6 +170,7 @@ pub fn makeTool(
                     .{DEFAULT_TIMEOUT_SECS},
                 ),
                 .type = .integer,
+                .required = false,
             },
         },
     }, S.execute);
@@ -205,59 +221,17 @@ fn sanitizeUtf8(allocator: std.mem.Allocator, input: []const u8) std.mem.Allocat
     return try out.toOwnedSlice(allocator);
 }
 
-fn getTempDirAlloc(allocator: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
-    if (builtin.os.tag == .windows) {
-        const env: std.process.Environ = .{ .block = .global };
-        inline for (.{ "TEMP", "TMP" }) |var_name| {
-            if (env.getAlloc(allocator, var_name)) |val| {
-                if (val.len > 0) return val;
-                allocator.free(val);
-            } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {},
-            }
-        }
-        if (env.getAlloc(allocator, "USERPROFILE")) |profile| {
-            defer allocator.free(profile);
-            if (profile.len > 0) {
-                return try std.fs.path.join(allocator, &.{ profile, "AppData", "Local", "Temp" });
-            }
-        } else |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {},
-        }
-        return try allocator.dupe(u8, "C:\\Windows\\Temp");
+const StreamKind = enum {
+    stdout,
+    stderr,
+
+    fn tempFilePrefix(self: StreamKind) []const u8 {
+        return switch (self) {
+            .stdout => "coma_shell_stdout",
+            .stderr => "coma_shell_stderr",
+        };
     }
-    return try allocator.dupe(u8, "/tmp");
-}
-
-/// Creates a temporary file with the given prefix and writes the provided content into it.
-/// Returns the allocated path of the created temporary file, which the caller is responsible for freeing.
-fn writeTempFile(allocator: std.mem.Allocator, io: std.Io, prefix: []const u8, content: []const u8) ![]const u8 {
-    var rand_bytes: [8]u8 = undefined;
-    io.random(&rand_bytes);
-    const rand_val = std.mem.readInt(u64, &rand_bytes, .little);
-    const temp_dir = try getTempDirAlloc(allocator);
-    defer allocator.free(temp_dir);
-
-    const file_name = try std.fmt.allocPrint(allocator, "{s}_{x}.txt", .{ prefix, rand_val });
-    defer allocator.free(file_name);
-
-    const temp_path = try std.fs.path.join(allocator, &.{ temp_dir, file_name });
-    errdefer allocator.free(temp_path);
-
-    const file = try std.Io.Dir.createFileAbsolute(io, temp_path, .{});
-    defer file.close(io);
-
-    var offset: u64 = 0;
-    while (offset < content.len) {
-        const written = try file.writePositional(io, &.{content[offset..]}, offset);
-        if (written == 0) return error.WriteFailed;
-        offset += written;
-    }
-
-    return temp_path;
-}
+};
 
 const CutoffReason = enum { lines, bytes };
 const CutoffResult = struct {
@@ -265,7 +239,7 @@ const CutoffResult = struct {
     reason: CutoffReason,
 };
 
-fn processStream(allocator: std.mem.Allocator, io: std.Io, stream_name: []const u8, content: []const u8) (std.mem.Allocator.Error || std.Io.Cancelable)![]const u8 {
+fn processStream(allocator: std.mem.Allocator, io: std.Io, ctx: agent.ToolCallContext, stream: StreamKind, content: []const u8) (std.mem.Allocator.Error || std.Io.Cancelable)![]const u8 {
     const maybe_cutoff = findCutoff(content, MAX_STREAM_LINES, MAX_STREAM_BYTES);
     if (maybe_cutoff == null) {
         return try sanitizeUtf8(allocator, content);
@@ -276,8 +250,7 @@ fn processStream(allocator: std.mem.Allocator, io: std.Io, stream_name: []const 
     const sanitized_truncated = try sanitizeUtf8(allocator, truncated_raw);
     defer allocator.free(sanitized_truncated);
 
-    const prefix = if (std.mem.eql(u8, stream_name, "stdout")) "coma_shell_stdout" else "coma_shell_stderr";
-    const temp_file_res = writeTempFile(allocator, io, prefix, content);
+    const prefix = stream.tempFilePrefix();
 
     const reason_str = switch (cutoff_res.reason) {
         .lines => try std.fmt.allocPrint(allocator, "{d} lines", .{MAX_STREAM_LINES}),
@@ -285,8 +258,8 @@ fn processStream(allocator: std.mem.Allocator, io: std.Io, stream_name: []const 
     };
     defer allocator.free(reason_str);
 
-    if (temp_file_res) |temp_path| {
-        defer allocator.free(temp_path);
+    const tracker = ctx.getOrInitState(TempFileTracker, TempFileTracker.initInPlace) catch return error.OutOfMemory;
+    if (tracker.writeFile(io, prefix, content)) |temp_path| {
         return try std.fmt.allocPrint(
             allocator,
             "{s}\n\n[Output truncated to {s}. Full output saved to {s}]",
@@ -334,6 +307,14 @@ fn formatJson(allocator: std.mem.Allocator, result: ShellResult) std.mem.Allocat
 
 const llm = @import("llm");
 
+fn extractTempFilePath(output: []const u8) ?[]const u8 {
+    const prefix = "Full output saved to ";
+    const idx = std.mem.indexOf(u8, output, prefix) orelse return null;
+    const start = idx + prefix.len;
+    const end_rel = std.mem.indexOf(u8, output[start..], "]") orelse return null;
+    return output[start .. start + end_rel];
+}
+
 test "Shell tool descriptor metadata" {
     const tool = default;
     try std.testing.expectEqualStrings("shell", tool.descriptor.name);
@@ -349,7 +330,36 @@ test "Shell tool descriptor metadata" {
     try std.testing.expect(std.mem.indexOf(u8, tool.descriptor.parameters[1].description, "defaults to 30 seconds") != null);
 }
 
+test "Shell tool default shell execution" {
+    const testing_allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var session_state = SessionState.init(testing_allocator, io);
+    defer session_state.deinit();
+
+    const tool = default;
+    const args: []const llm.types.Argument = &.{
+        .{
+            .name = "command",
+            .value = .{ .string = "echo hello coma" },
+        },
+    };
+
+    var result = try tool.execute(testing_allocator, io, &session_state, "call_default", args);
+    defer result.deinit();
+
+    try std.testing.expectEqualStrings("shell", result.tool_name);
+    try std.testing.expectEqualStrings("call_default", result.id);
+
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(0, parsed.value.exit_code.?);
+    try std.testing.expectEqual(null, parsed.value.error_message);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.value.stdout, "hello coma") != null);
+}
+
 test "Shell tool stdout execution" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = SessionState.init(testing_allocator, io);
@@ -372,13 +382,14 @@ test "Shell tool stdout execution" {
     const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
     defer parsed.deinit();
 
-    try std.testing.expectEqualStrings("hello coma\n", parsed.value.stdout);
-    try std.testing.expectEqualStrings("", parsed.value.stderr);
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
     try std.testing.expectEqual(null, parsed.value.error_message);
+    try std.testing.expectEqualStrings("hello coma\n", parsed.value.stdout);
+    try std.testing.expectEqualStrings("", parsed.value.stderr);
 }
 
 test "Shell tool stderr and non-zero exit code" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = SessionState.init(testing_allocator, io);
@@ -388,7 +399,7 @@ test "Shell tool stderr and non-zero exit code" {
     const args: []const llm.types.Argument = &.{
         .{
             .name = "command",
-            .value = .{ .string = "echo error output >&2; exit 42" },
+            .value = .{ .string = "echo error message >&2; exit 42" },
         },
     };
 
@@ -398,23 +409,25 @@ test "Shell tool stderr and non-zero exit code" {
     const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
     defer parsed.deinit();
 
-    try std.testing.expectEqualStrings("", parsed.value.stdout);
-    try std.testing.expectEqualStrings("error output\n", parsed.value.stderr);
     try std.testing.expectEqual(42, parsed.value.exit_code.?);
     try std.testing.expectEqual(null, parsed.value.error_message);
+    try std.testing.expectEqualStrings("", parsed.value.stdout);
+    try std.testing.expectEqualStrings("error message\n", parsed.value.stderr);
 }
 
 test "Shell tool timeout triggered" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = SessionState.init(testing_allocator, io);
     defer session_state.deinit();
 
     const tool = sh;
+    // Run a sleep command that exceeds a small timeout
     const args: []const llm.types.Argument = &.{
         .{
             .name = "command",
-            .value = .{ .string = "sleep 2" },
+            .value = .{ .string = "sleep 5" },
         },
         .{
             .name = "timeout_secs",
@@ -434,6 +447,7 @@ test "Shell tool timeout triggered" {
 }
 
 test "Shell tool line cutoff and temp file overflow" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = SessionState.init(testing_allocator, io);
@@ -457,16 +471,9 @@ test "Shell tool line cutoff and temp file overflow" {
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
     try std.testing.expect(std.mem.indexOf(u8, parsed.value.stdout, "[Output truncated to 2000 lines. Full output saved to ") != null);
 
-    // Extract the temp file path from stdout notice
-    const prefix = "Full output saved to ";
-    if (std.mem.indexOf(u8, parsed.value.stdout, prefix)) |idx| {
-        const start = idx + prefix.len;
-        if (std.mem.indexOf(u8, parsed.value.stdout[start..], "]")) |end_rel| {
-            const temp_path = parsed.value.stdout[start .. start + end_rel];
-            // Verify file exists and clean it up
-            std.Io.Dir.deleteFileAbsolute(io, temp_path) catch {};
-        }
-    }
+    const temp_path = extractTempFilePath(parsed.value.stdout);
+    try std.testing.expect(temp_path != null);
+    try std.Io.Dir.accessAbsolute(io, temp_path.?, .{});
 }
 
 test "Shell tool missing required argument" {
@@ -513,6 +520,7 @@ test "Argv builders" {
 }
 
 test "Custom makeTool" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = SessionState.init(testing_allocator, io);
@@ -577,36 +585,42 @@ test "sanitizeUtf8 helper" {
 }
 
 test "Shell tool chatty command total timeout" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = SessionState.init(testing_allocator, io);
     defer session_state.deinit();
 
-    const tool = sh;
-    // Command prints periodically for ~3s total; each output interval (0.2s) is well below the 1s timeout.
-    const args: []const llm.types.Argument = &.{
-        .{
-            .name = "command",
-            .value = .{ .string = "for i in 1 2 3 4 5 6 7 8 9 10; do echo $i; sleep 0.2; done" },
-        },
-        .{
-            .name = "timeout_secs",
-            .value = .{ .integer = 1 },
-        },
+    const dummy_tool = sh;
+    const call_ctx: agent.ToolCallContext = .{
+        .tool = &dummy_tool,
+        .session_state = &session_state,
     };
 
-    var result = try tool.execute(testing_allocator, io, &session_state, "call_chatty_timeout", args);
-    defer result.deinit();
+    const command = "for i in 1 2 3 4 5 6 7 8 9 10; do echo $i; sleep 0.03; done";
+    const argv = try makePosixArgv("sh")(testing_allocator, command);
+    defer testing_allocator.free(argv);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+    const result_json = try executeCommandWithTimeout(
+        testing_allocator,
+        io,
+        call_ctx,
+        argv,
+        .fromMilliseconds(100),
+        "100ms",
+    );
+    defer testing_allocator.free(result_json);
+
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result_json, .{});
     defer parsed.deinit();
 
     try std.testing.expect(parsed.value.error_message != null);
-    try std.testing.expectEqualStrings("Command timed out after 1 seconds", parsed.value.error_message.?);
+    try std.testing.expectEqualStrings("Command timed out after 100ms", parsed.value.error_message.?);
     try std.testing.expectEqual(null, parsed.value.exit_code);
 }
 
 test "Shell tool single long line byte cap truncation" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = SessionState.init(testing_allocator, io);
@@ -630,18 +644,13 @@ test "Shell tool single long line byte cap truncation" {
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
     try std.testing.expect(std.mem.indexOf(u8, parsed.value.stdout, "[Output truncated to 64 KiB. Full output saved to ") != null);
 
-    // Clean up temporary file
-    const prefix = "Full output saved to ";
-    if (std.mem.indexOf(u8, parsed.value.stdout, prefix)) |idx| {
-        const start = idx + prefix.len;
-        if (std.mem.indexOf(u8, parsed.value.stdout[start..], "]")) |end_rel| {
-            const temp_path = parsed.value.stdout[start .. start + end_rel];
-            std.Io.Dir.deleteFileAbsolute(io, temp_path) catch {};
-        }
-    }
+    const temp_path = extractTempFilePath(parsed.value.stdout);
+    try std.testing.expect(temp_path != null);
+    try std.Io.Dir.accessAbsolute(io, temp_path.?, .{});
 }
 
 test "Shell tool non-UTF8 output sanitization" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = SessionState.init(testing_allocator, io);
@@ -665,20 +674,143 @@ test "Shell tool non-UTF8 output sanitization" {
     try std.testing.expectEqualStrings("hello \u{FFFD}\u{FFFD} world", parsed.value.stdout);
 }
 
-test "writeTempFile creates and writes file content" {
+test "overflow files created during tool execution are automatically deleted on session_state.deinit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    const sample_content = "This is a test temporary file content.\n";
-    const temp_path = try writeTempFile(testing_allocator, io, "coma_test_file", sample_content);
-    defer testing_allocator.free(temp_path);
-    defer std.Io.Dir.deleteFileAbsolute(io, temp_path) catch {};
+    var temp_file_path: ?[]const u8 = null;
+    defer if (temp_file_path) |p| testing_allocator.free(p);
 
-    const file = try std.Io.Dir.openFileAbsolute(io, temp_path, .{ .mode = .read_only });
-    defer file.close(io);
+    {
+        var session_state = SessionState.init(testing_allocator, io);
+        defer session_state.deinit();
 
-    var read_buf: [100]u8 = undefined;
-    const slices = [_][]u8{&read_buf};
-    const bytes_read = try file.readPositional(io, &slices, 0);
-    try std.testing.expectEqualStrings(sample_content, read_buf[0..bytes_read]);
+        const tool = sh;
+        const args: []const llm.types.Argument = &.{
+            .{
+                .name = "command",
+                .value = .{ .string = "i=1; while [ $i -le 2005 ]; do echo line $i; i=$((i+1)); done" },
+            },
+        };
+
+        var result = try tool.execute(testing_allocator, io, &session_state, "call_cleanup_test", args);
+        defer result.deinit();
+
+        const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+        defer parsed.deinit();
+
+        try std.testing.expectEqual(0, parsed.value.exit_code.?);
+
+        temp_file_path = try testing_allocator.dupe(u8, extractTempFilePath(parsed.value.stdout).?);
+
+        // Verify the file exists on disk right now
+        const file = try std.Io.Dir.openFileAbsolute(io, temp_file_path.?, .{ .mode = .read_only });
+        file.close(io);
+    }
+
+    // session_state.deinit() has now run!
+    // Verify that the file has been automatically removed from disk
+    const open_res = std.Io.Dir.openFileAbsolute(io, temp_file_path.?, .{ .mode = .read_only });
+    try std.testing.expectError(error.FileNotFound, open_res);
+}
+
+test "processStream overflow files are tracked and cleaned up on session_state.deinit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing_allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp_path_stdout: ?[]const u8 = null;
+    defer if (temp_path_stdout) |p| testing_allocator.free(p);
+    var temp_path_stderr: ?[]const u8 = null;
+    defer if (temp_path_stderr) |p| testing_allocator.free(p);
+
+    {
+        var session_state = SessionState.init(testing_allocator, io);
+        defer session_state.deinit();
+
+        const dummy_tool = sh;
+        const call_ctx: agent.ToolCallContext = .{
+            .tool = &dummy_tool,
+            .session_state = &session_state,
+        };
+
+        const long_content: *const [4010]u8 = @ptrCast(&@as([2005][2]u8, @splat("a\n".*)));
+
+        const out_res = try processStream(testing_allocator, io, call_ctx, .stdout, long_content);
+        defer testing_allocator.free(out_res);
+
+        const err_res = try processStream(testing_allocator, io, call_ctx, .stderr, long_content);
+        defer testing_allocator.free(err_res);
+
+        temp_path_stdout = try testing_allocator.dupe(u8, extractTempFilePath(out_res).?);
+        temp_path_stderr = try testing_allocator.dupe(u8, extractTempFilePath(err_res).?);
+
+        const f1 = try std.Io.Dir.openFileAbsolute(io, temp_path_stdout.?, .{ .mode = .read_only });
+        f1.close(io);
+        const f2 = try std.Io.Dir.openFileAbsolute(io, temp_path_stderr.?, .{ .mode = .read_only });
+        f2.close(io);
+    }
+
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, temp_path_stdout.?, .{ .mode = .read_only }));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, temp_path_stderr.?, .{ .mode = .read_only }));
+}
+
+test "Concurrent processStream overflow tracking is thread-safe and cleaned up on session_state.deinit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing_allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var paths: [8]?[]const u8 = @splat(null);
+    defer for (paths) |maybe_path| {
+        if (maybe_path) |p| testing_allocator.free(p);
+    };
+
+    {
+        var session_state = SessionState.init(testing_allocator, io);
+        defer session_state.deinit();
+
+        const dummy_tool = sh;
+        const call_ctx: agent.ToolCallContext = .{
+            .tool = &dummy_tool,
+            .session_state = &session_state,
+        };
+
+        const long_content: *const [4010]u8 = @ptrCast(&@as([2005][2]u8, @splat("a\n".*)));
+
+        const Worker = struct {
+            fn run(
+                alloc: std.mem.Allocator,
+                worker_io: std.Io,
+                ctx: agent.ToolCallContext,
+                stream: StreamKind,
+                content: []const u8,
+                out_path: *?[]const u8,
+            ) std.Io.Cancelable!void {
+                const res = processStream(alloc, worker_io, ctx, stream, content) catch unreachable;
+                defer alloc.free(res);
+                out_path.* = alloc.dupe(u8, extractTempFilePath(res).?) catch unreachable;
+            }
+        };
+
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+
+        for (0..8) |i| {
+            const stream: StreamKind = if (i % 2 == 0) .stdout else .stderr;
+            group.async(io, Worker.run, .{ testing_allocator, io, call_ctx, stream, long_content, &paths[i] });
+        }
+        try group.await(io);
+
+        for (paths) |maybe_path| {
+            const p = maybe_path.?;
+            const f = try std.Io.Dir.openFileAbsolute(io, p, .{ .mode = .read_only });
+            f.close(io);
+        }
+    }
+
+    for (paths) |maybe_path| {
+        const p = maybe_path.?;
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, p, .{ .mode = .read_only }));
+    }
 }
