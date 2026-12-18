@@ -49,7 +49,7 @@ pub fn getState(self: ToolCallContext, comptime T: type) ?*T {
 }
 
 test setInjectedContext {
-    var session_state = SessionState.init(std.testing.allocator);
+    var session_state = SessionState.init(std.testing.allocator, std.testing.io);
     defer session_state.deinit();
 
     const tool = Tool.fromFn(.{
@@ -72,7 +72,7 @@ test setInjectedContext {
 }
 
 test clearInjectedContext {
-    var session_state = SessionState.init(std.testing.allocator);
+    var session_state = SessionState.init(std.testing.allocator, std.testing.io);
     defer session_state.deinit();
 
     const tool = Tool.fromFn(.{
@@ -98,7 +98,7 @@ test clearInjectedContext {
 }
 
 test getInjectedContext {
-    var session_state = SessionState.init(std.testing.allocator);
+    var session_state = SessionState.init(std.testing.allocator, std.testing.io);
     defer session_state.deinit();
 
     const tool = Tool.fromFn(.{
@@ -123,7 +123,7 @@ test getInjectedContext {
 }
 
 test getOrInitState {
-    var session_state = SessionState.init(std.testing.allocator);
+    var session_state = SessionState.init(std.testing.allocator, std.testing.io);
     defer session_state.deinit();
 
     const tool = Tool.fromFn(.{
@@ -153,7 +153,7 @@ test getOrInitState {
 }
 
 test getState {
-    var session_state = SessionState.init(std.testing.allocator);
+    var session_state = SessionState.init(std.testing.allocator, std.testing.io);
     defer session_state.deinit();
 
     const tool = Tool.fromFn(.{

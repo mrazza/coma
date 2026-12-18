@@ -53,7 +53,7 @@ pub fn init(allocator: Allocator, io: Io, provider: *Provider, config: types.Ses
             .system_prompt = config.system_prompt,
         },
         .prev_continuation = null,
-        .session_state = .init(allocator),
+        .session_state = .init(allocator, io),
         .turn_mutex = .init,
     };
 }

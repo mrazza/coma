@@ -352,7 +352,7 @@ test "Shell tool descriptor metadata" {
 test "Shell tool stdout execution" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator);
+    var session_state = SessionState.init(testing_allocator, io);
     defer session_state.deinit();
 
     const tool = sh;
@@ -381,7 +381,7 @@ test "Shell tool stdout execution" {
 test "Shell tool stderr and non-zero exit code" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator);
+    var session_state = SessionState.init(testing_allocator, io);
     defer session_state.deinit();
 
     const tool = sh;
@@ -407,7 +407,7 @@ test "Shell tool stderr and non-zero exit code" {
 test "Shell tool timeout triggered" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator);
+    var session_state = SessionState.init(testing_allocator, io);
     defer session_state.deinit();
 
     const tool = sh;
@@ -436,7 +436,7 @@ test "Shell tool timeout triggered" {
 test "Shell tool line cutoff and temp file overflow" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator);
+    var session_state = SessionState.init(testing_allocator, io);
     defer session_state.deinit();
 
     const tool = sh;
@@ -472,7 +472,7 @@ test "Shell tool line cutoff and temp file overflow" {
 test "Shell tool missing required argument" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator);
+    var session_state = SessionState.init(testing_allocator, io);
     defer session_state.deinit();
 
     const tool = default;
@@ -515,7 +515,7 @@ test "Argv builders" {
 test "Custom makeTool" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator);
+    var session_state = SessionState.init(testing_allocator, io);
     defer session_state.deinit();
 
     const custom_tool = makeTool("sh", makePosixArgv("sh"));
@@ -579,7 +579,7 @@ test "sanitizeUtf8 helper" {
 test "Shell tool chatty command total timeout" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator);
+    var session_state = SessionState.init(testing_allocator, io);
     defer session_state.deinit();
 
     const tool = sh;
@@ -609,7 +609,7 @@ test "Shell tool chatty command total timeout" {
 test "Shell tool single long line byte cap truncation" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator);
+    var session_state = SessionState.init(testing_allocator, io);
     defer session_state.deinit();
 
     const tool = sh;
@@ -644,7 +644,7 @@ test "Shell tool single long line byte cap truncation" {
 test "Shell tool non-UTF8 output sanitization" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = SessionState.init(testing_allocator);
+    var session_state = SessionState.init(testing_allocator, io);
     defer session_state.deinit();
 
     const tool = sh;
