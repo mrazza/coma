@@ -6,32 +6,50 @@ const Tool = @import("Tool.zig");
 
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
+const Io = std.Io;
+
+const StateEntry = struct {
+    ptr: *anyopaque,
+    deinit_fn: ?*const fn (*anyopaque, Allocator, Io) void = null,
+};
 
 const SessionState = @This();
 
 allocator: Allocator,
+io: Io,
+mutex: Io.Mutex,
 arena_allocator: ArenaAllocator,
-state_store: std.AutoHashMapUnmanaged(usize, *anyopaque),
+state_store: std.AutoHashMapUnmanaged(usize, StateEntry),
 context_injections: std.AutoHashMapUnmanaged(*const Tool, []const u8),
 
 /// Initializes a new `SessionState` instance.
 ///
-/// `allocator` to be used to store session state objects and internal memory.
-pub fn init(allocator: Allocator) SessionState {
+/// `allocator` is used to store session state objects and internal memory.
+/// `io` is used for mutex synchronization and passed to state `deinit` hooks.
+pub fn init(allocator: Allocator, io: Io) SessionState {
     return .{
         .allocator = allocator,
+        .io = io,
+        .mutex = .init,
         .arena_allocator = .init(allocator),
         .state_store = .{},
         .context_injections = .{},
     };
 }
 
-/// Deinitializes the `SessionState`, releasing the state store map and all stored state
-/// objects allocated in the internal arena allocator.
+/// Deinitializes the `SessionState`, invoking any registered state `deinit` hooks before
+/// releasing the state store map, context injections, and internal arena allocator.
 pub fn deinit(self: *SessionState) void {
+    const arena_alloc = self.arena_allocator.allocator();
+    var it = self.state_store.valueIterator();
+    while (it.next()) |entry| {
+        if (entry.deinit_fn) |deinit_fn| {
+            deinit_fn(entry.ptr, arena_alloc, self.io);
+        }
+    }
     self.state_store.deinit(self.allocator);
-    var it = self.context_injections.valueIterator();
-    while (it.next()) |v| {
+    var ctx_it = self.context_injections.valueIterator();
+    while (ctx_it.next()) |v| {
         self.allocator.free(v.*);
     }
     self.context_injections.deinit(self.allocator);
@@ -39,41 +57,95 @@ pub fn deinit(self: *SessionState) void {
     self.* = undefined;
 }
 
+fn makeDeinitFn(comptime T: type) ?*const fn (*anyopaque, Allocator, Io) void {
+    if (!@hasDecl(T, "deinit")) return null;
+
+    const deinit_fn = @field(T, "deinit");
+    const fn_info = switch (@typeInfo(@TypeOf(deinit_fn))) {
+        .@"fn" => |info| info,
+        else => @compileError(@typeName(T) ++ ".deinit must be a function"),
+    };
+
+    if (fn_info.return_type != void) {
+        @compileError(@typeName(T) ++ ".deinit must return void");
+    }
+
+    const param_types = comptime blk: {
+        const params = fn_info.param_types;
+        if (params.len == 0 or (params[0] != @as(?type, *T) and params[0] != @as(?type, *const T))) {
+            @compileError(@typeName(T) ++ ".deinit first parameter must be *" ++ @typeName(T) ++ " or *const " ++ @typeName(T));
+        }
+
+        var types_buf: [params.len]type = undefined;
+        types_buf[0] = params[0].?;
+        for (params[1..], 1..) |maybe_param, i| {
+            const P = maybe_param orelse @compileError(@typeName(T) ++ ".deinit cannot have anytype parameters");
+            if (P != Allocator and P != Io) {
+                @compileError(@typeName(T) ++ ".deinit parameter '" ++ @typeName(P) ++ "' is unsupported; only Allocator and Io are injected");
+            }
+            types_buf[i] = P;
+        }
+        break :blk types_buf;
+    };
+
+    const TupleType = @Tuple(&param_types);
+    return struct {
+        fn call(raw_ptr: *anyopaque, alloc: Allocator, io: Io) void {
+            var args: TupleType = undefined;
+            args[0] = @ptrCast(@alignCast(raw_ptr));
+            inline for (param_types[1..], 1..) |P, i| {
+                args[i] = if (P == Allocator) alloc else io;
+            }
+            @call(.auto, deinit_fn, args);
+        }
+    }.call;
+}
+
 /// Retrieves a pointer to the state object of type `T`, initializing it first if it does not already exist.
 ///
-/// If an instance of `T` does not exist in the store, memory for `T` is allocated using an internal allocator.
-/// This memory is managed by this struct. It need not be freed by the caller.
-/// If `constructor` is provided, it is invoked with the pointer to the newly allocated `T` and an `Allocator`
-/// (from the session's internal arena) to initialize its fields.
+/// If an instance of `T` does not exist in the store, memory for `T` is allocated using an internal thread-safe arena allocator.
+/// This memory is managed by this struct and need not be freed by the caller.
+/// If `constructor` is provided, it is invoked with the pointer to the newly allocated `T` and the internal arena `Allocator`
+/// to initialize its fields. If `constructor` is `null`, the newly allocated `T` is left `undefined` for the caller to initialize.
+///
+/// If `T` declares a `pub fn deinit(...) void` method (accepting `(*T)`, `(*T, Allocator)`, `(*T, Io)`, `(*T, Allocator, Io)`,
+/// or `(*T, Io, Allocator)`), it is invoked automatically during `SessionState.deinit()` before the internal arena is torn down.
+/// Ensure `T` is properly initialized before `SessionState.deinit()` runs if `T` declares `deinit`.
 ///
 /// Returns a pointer to the existing or newly initialized instance of `T`.
 pub fn getOrInitState(self: *SessionState, comptime T: type, comptime constructor: ?fn (*T, Allocator) anyerror!void) !*T {
+    const deinit_fn = comptime makeDeinitFn(T);
+
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+
     const obj_allocator = self.arena_allocator.allocator();
     const type_id = typeId(T);
     const store_result = try self.state_store.getOrPut(self.allocator, type_id);
 
     if (store_result.found_existing) {
-        return @ptrCast(@alignCast(store_result.value_ptr.*));
+        return @ptrCast(@alignCast(store_result.value_ptr.ptr));
     }
 
+    errdefer _ = self.state_store.remove(type_id);
+
     const alloc_ptr = try obj_allocator.create(T);
-    errdefer {
-        obj_allocator.destroy(alloc_ptr);
-        _ = self.state_store.remove(type_id);
-    }
+    errdefer obj_allocator.destroy(alloc_ptr);
 
     if (constructor) |c| {
         try c(alloc_ptr, obj_allocator);
     }
 
-    store_result.value_ptr.* = alloc_ptr;
+    store_result.value_ptr.* = .{ .ptr = alloc_ptr, .deinit_fn = deinit_fn };
     return alloc_ptr;
 }
 
 /// Returns a pointer to the state object of type `T` if it exists in the store, or `null` if it has not been initialized.
-pub fn getState(self: *const SessionState, comptime T: type) ?*T {
-    const ptr = self.state_store.get(typeId(T)) orelse return null;
-    return @ptrCast(@alignCast(ptr));
+pub fn getState(self: *SessionState, comptime T: type) ?*T {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const entry = self.state_store.get(typeId(T)) orelse return null;
+    return @ptrCast(@alignCast(entry.ptr));
 }
 
 /// Generates a unique numeric identifier for a given type `T` using the memory address of a static variable.
@@ -97,14 +169,22 @@ fn typeId(comptime T: type) usize {
 pub fn setInjectedContext(self: *SessionState, tool: *const Tool, context: []const u8) !void {
     const context_copy = try self.allocator.dupe(u8, context);
     errdefer self.allocator.free(context_copy);
-    self.clearInjectedContext(tool);
-    try self.context_injections.put(self.allocator, tool, context_copy);
+
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+
+    const old = try self.context_injections.fetchPut(self.allocator, tool, context_copy);
+    if (old) |entry| {
+        self.allocator.free(entry.value);
+    }
 }
 
 /// Removes any injected context string associated with `tool`.
 ///
 /// If no context association exists for `tool`, this function is a no-op.
 pub fn clearInjectedContext(self: *SessionState, tool: *const Tool) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     const existing = self.context_injections.fetchRemove(tool);
     if (existing) |entry| {
         self.allocator.free(entry.value);
@@ -112,7 +192,9 @@ pub fn clearInjectedContext(self: *SessionState, tool: *const Tool) void {
 }
 
 /// Returns the injected context string associated with `tool`, or `null` if none has been set.
-pub fn getInjectedContext(self: *const SessionState, tool: *const Tool) ?[]const u8 {
+pub fn getInjectedContext(self: *SessionState, tool: *const Tool) ?[]const u8 {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     return self.context_injections.get(tool);
 }
 
@@ -120,20 +202,21 @@ pub fn getInjectedContext(self: *const SessionState, tool: *const Tool) ?[]const
 /// to the LLM system prompt, or `null` if no context injections are present.
 ///
 /// The resulting string is dynamically allocated using `allocator`. The caller owns the returned memory.
-pub fn getInjectedContextString(self: *const SessionState, allocator: Allocator) !?[]const u8 {
+pub fn getInjectedContextString(self: *SessionState, allocator: Allocator) Allocator.Error!?[]const u8 {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+
     if (self.context_injections.count() == 0) return null;
 
-    var list: std.ArrayList(u8) = .empty;
+    var list = std.ArrayList(u8).empty;
     defer list.deinit(allocator);
 
-    var iterator = self.context_injections.iterator();
-    while (iterator.next()) |entry| {
-        const tool = entry.key_ptr.*;
-        const context = entry.value_ptr.*;
+    var it = self.context_injections.iterator();
+    while (it.next()) |entry| {
         try list.appendSlice(allocator, "[TOOL_CONTEXT: ");
-        try list.appendSlice(allocator, tool.descriptor.name);
+        try list.appendSlice(allocator, entry.key_ptr.*.descriptor.name);
         try list.appendSlice(allocator, "]\n");
-        try list.appendSlice(allocator, context);
+        try list.appendSlice(allocator, entry.value_ptr.*);
         try list.appendSlice(allocator, "\n[/TOOL_CONTEXT]\n\n");
     }
 
@@ -141,7 +224,7 @@ pub fn getInjectedContextString(self: *const SessionState, allocator: Allocator)
 }
 
 test getOrInitState {
-    var state = SessionState.init(std.testing.allocator);
+    var state = SessionState.init(std.testing.allocator, std.testing.io);
     defer state.deinit();
 
     const DummyState = struct {
@@ -167,7 +250,7 @@ test getOrInitState {
 }
 
 test "getOrInit without constructor" {
-    var state = SessionState.init(std.testing.allocator);
+    var state = SessionState.init(std.testing.allocator, std.testing.io);
     defer state.deinit();
 
     const Config = struct {
@@ -183,7 +266,7 @@ test "getOrInit without constructor" {
 }
 
 test "getOrInit constructor error cleanup" {
-    var state = SessionState.init(std.testing.allocator);
+    var state = SessionState.init(std.testing.allocator, std.testing.io);
     defer state.deinit();
 
     const FailingState = struct {
@@ -197,7 +280,7 @@ test "getOrInit constructor error cleanup" {
 }
 
 test getState {
-    var state = SessionState.init(std.testing.allocator);
+    var state = SessionState.init(std.testing.allocator, std.testing.io);
     defer state.deinit();
 
     const Config = struct {
@@ -229,7 +312,7 @@ test typeId {
 
 test setInjectedContext {
     const llm = @import("llm");
-    var state = SessionState.init(std.testing.allocator);
+    var state = SessionState.init(std.testing.allocator, std.testing.io);
     defer state.deinit();
 
     const tool_desc: llm.types.Tool = .{
@@ -254,7 +337,7 @@ test setInjectedContext {
 
 test getInjectedContext {
     const llm = @import("llm");
-    var state = SessionState.init(std.testing.allocator);
+    var state = SessionState.init(std.testing.allocator, std.testing.io);
     defer state.deinit();
 
     const tool_desc: llm.types.Tool = .{
@@ -277,7 +360,7 @@ test getInjectedContext {
 
 test clearInjectedContext {
     const llm = @import("llm");
-    var state = SessionState.init(std.testing.allocator);
+    var state = SessionState.init(std.testing.allocator, std.testing.io);
     defer state.deinit();
 
     const tool_desc: llm.types.Tool = .{
@@ -305,7 +388,7 @@ test clearInjectedContext {
 
 test getInjectedContextString {
     const llm = @import("llm");
-    var state = SessionState.init(std.testing.allocator);
+    var state = SessionState.init(std.testing.allocator, std.testing.io);
     defer state.deinit();
 
     // Empty state returns null
@@ -330,4 +413,160 @@ test getInjectedContextString {
     defer std.testing.allocator.free(single_str);
     const expected_single = "[TOOL_CONTEXT: test_tool]\nUse carefully.\n[/TOOL_CONTEXT]\n\n";
     try std.testing.expectEqualStrings(expected_single, single_str);
+}
+
+test "state with deinit is cleaned up on SessionState.deinit" {
+    var state = SessionState.init(std.testing.allocator, std.testing.io);
+
+    const DeinitState = struct {
+        cleaned_up: *bool,
+
+        pub fn deinit(self: *@This()) void {
+            self.cleaned_up.* = true;
+        }
+    };
+
+    var cleaned = false;
+    const ptr = try state.getOrInitState(DeinitState, null);
+    ptr.cleaned_up = &cleaned;
+
+    try std.testing.expect(!cleaned);
+    state.deinit();
+    try std.testing.expect(cleaned);
+}
+
+test "state with deinit(alloc) and deinit(io) variants are cleaned up on SessionState.deinit" {
+    var state = SessionState.init(std.testing.allocator, std.testing.io);
+
+    const DeinitAllocState = struct {
+        cleaned_up: *bool,
+        got_allocator: *bool,
+
+        pub fn deinit(self: *@This(), _: Allocator) void {
+            self.cleaned_up.* = true;
+            self.got_allocator.* = true;
+        }
+    };
+
+    const DeinitIoState = struct {
+        cleaned_up: *bool,
+        got_io: *bool,
+
+        pub fn deinit(self: *@This(), _: Io) void {
+            self.cleaned_up.* = true;
+            self.got_io.* = true;
+        }
+    };
+
+    const DeinitAllocIoState = struct {
+        cleaned_up: *bool,
+
+        pub fn deinit(self: *@This(), _: Allocator, _: Io) void {
+            self.cleaned_up.* = true;
+        }
+    };
+
+    const DeinitIoAllocState = struct {
+        cleaned_up: *bool,
+
+        pub fn deinit(self: *@This(), _: Io, _: Allocator) void {
+            self.cleaned_up.* = true;
+        }
+    };
+
+    var cleaned_alloc = false;
+    var got_alloc = false;
+    const p1 = try state.getOrInitState(DeinitAllocState, null);
+    p1.* = .{ .cleaned_up = &cleaned_alloc, .got_allocator = &got_alloc };
+
+    var cleaned_io = false;
+    var got_io = false;
+    const p2 = try state.getOrInitState(DeinitIoState, null);
+    p2.* = .{ .cleaned_up = &cleaned_io, .got_io = &got_io };
+
+    var cleaned_alloc_io = false;
+    const p3 = try state.getOrInitState(DeinitAllocIoState, null);
+    p3.* = .{ .cleaned_up = &cleaned_alloc_io };
+
+    var cleaned_io_alloc = false;
+    const p4 = try state.getOrInitState(DeinitIoAllocState, null);
+    p4.* = .{ .cleaned_up = &cleaned_io_alloc };
+
+    state.deinit();
+    try std.testing.expect(cleaned_alloc and got_alloc);
+    try std.testing.expect(cleaned_io and got_io);
+    try std.testing.expect(cleaned_alloc_io);
+    try std.testing.expect(cleaned_io_alloc);
+}
+
+test "getOrInitState cleans up state_store entry on OOM during create" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var state = SessionState.init(failing.allocator(), std.testing.io);
+    defer state.deinit();
+
+    const FailingCleanupState = struct {
+        sentinel: u64,
+
+        pub fn deinit(self: *@This()) void {
+            // Would fail or read garbage if called on an uninitialized StateEntry
+            if (self.sentinel != 0xCAFEBABE) unreachable;
+        }
+    };
+
+    try std.testing.expectError(error.OutOfMemory, state.getOrInitState(FailingCleanupState, null));
+    try std.testing.expectEqual(null, state.getState(FailingCleanupState));
+}
+
+test "concurrent getOrInitState and setInjectedContext are thread-safe" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var state = SessionState.init(allocator, io);
+    defer state.deinit();
+
+    const SharedState = struct {
+        counter: std.atomic.Value(usize),
+        bufs: [8][]u8,
+
+        fn initFn(self: *@This(), alloc: Allocator) !void {
+            self.counter = std.atomic.Value(usize).init(0);
+            for (&self.bufs) |*b| {
+                b.* = try alloc.alloc(u8, 32);
+            }
+        }
+    };
+
+    const dummy_tool = Tool.fromFn(.{
+        .name = "concurrent_tool",
+        .description = "desc",
+        .parameters = &.{},
+    }, struct {
+        fn run() ![]const u8 {
+            return "";
+        }
+    }.run);
+
+    const Worker = struct {
+        fn run(s: *SessionState, tool: *const Tool, idx: usize) Io.Cancelable!void {
+            const shared = s.getOrInitState(SharedState, SharedState.initFn) catch unreachable;
+            _ = shared.counter.fetchAdd(1, .monotonic);
+
+            var msg_buf: [32]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "worker-{d}", .{idx}) catch unreachable;
+            s.setInjectedContext(tool, msg) catch unreachable;
+            _ = s.getInjectedContext(tool);
+        }
+    };
+
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+
+    for (0..8) |i| {
+        group.async(io, Worker.run, .{ &state, &dummy_tool, i });
+    }
+    try group.await(io);
+
+    const shared = state.getState(SharedState).?;
+    try std.testing.expectEqual(@as(usize, 8), shared.counter.load(.monotonic));
+    try std.testing.expect(state.getInjectedContext(&dummy_tool) != null);
 }
