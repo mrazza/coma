@@ -13,14 +13,20 @@ pub const SystemEnvironment = struct {
 };
 
 /// Configuration for initializing a Session.
+///
+/// All value and string data (`model`, `system_prompt`, `system_environment`, and the
+/// `tools` pointer slice container itself) is deep-copied by `Session.init` and need
+/// not outlive the `init` call. Only the `*const Tool` instances referenced by `tools`
+/// (and their descriptor metadata) are borrowed and must outlive the `Session`.
 pub const SessionConfig = struct {
-    /// The LLM model to be used by the Session.
+    /// The LLM model to be used by the Session (strings are deep-copied by `Session.init`).
     model: llm.types.Model,
-    /// A list of executable tools available for the Session to use.
+    /// Executable tools available to the Session. The slice itself is copied by `Session.init`;
+    /// each pointed-to `Tool` instance (and its descriptor) must outlive the `Session`.
     tools: []const *const Tool = &.{},
-    /// Optional system prompt for the Session.
+    /// Optional system prompt for the Session (deep-copied by `Session.init`).
     system_prompt: ?[]const u8 = null,
-    /// Host system environment configuration.
+    /// Host system environment configuration (deep-copied by `Session.init`).
     system_environment: SystemEnvironment = .{},
 };
 

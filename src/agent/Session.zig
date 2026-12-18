@@ -33,14 +33,33 @@ pub const SessionError = error{TurnAlreadyRunning} || ToolError || Provider.Prov
 ///
 /// `allocator` is used for all internal dynamic memory allocations.
 /// `io` is the I/O context to use for operations.
-/// `provider` is a Provider interface implementation that determines the LLM provider to use.
+/// `provider` is a borrowed Provider interface pointer that must outlive the `Session`.
 /// `config` contains the configuration for the Session.
+///
+/// **Ownership & Lifetimes:**
+/// All value and string configuration data in `config` (`model.id`, `model.display_name`,
+/// `system_prompt`, `system_environment`, and the `tools` pointer slice container) is
+/// deep-copied by `init` and need not outlive this call.
+/// Only interface references — `provider` and each `*const Tool` pointed to by `config.tools`
+/// (along with each tool's descriptor metadata) — are borrowed and must outlive the `Session`.
 pub fn init(allocator: Allocator, io: Io, provider: *Provider, config: types.SessionConfig) !Session {
+    const tools_copy = try allocator.dupe(*const Tool, config.tools);
+    errdefer allocator.free(tools_copy);
+
     const descriptors = try allocator.alloc(llm.types.Tool, config.tools.len);
     errdefer allocator.free(descriptors);
     for (config.tools, 0..) |tool, i| {
         descriptors[i] = tool.descriptor;
     }
+
+    const model_id = try allocator.dupe(u8, config.model.id);
+    errdefer allocator.free(model_id);
+
+    const model_display_name = try allocator.dupe(u8, config.model.display_name);
+    errdefer allocator.free(model_display_name);
+
+    const system_prompt: ?[]const u8 = if (config.system_prompt) |sp| try allocator.dupe(u8, sp) else null;
+    errdefer if (system_prompt) |sp| allocator.free(sp);
 
     const session_state: SessionState = try .init(allocator, io, config.system_environment);
 
@@ -48,11 +67,14 @@ pub fn init(allocator: Allocator, io: Io, provider: *Provider, config: types.Ses
         .allocator = allocator,
         .io = io,
         .provider = provider,
-        .tools = config.tools,
+        .tools = tools_copy,
         .session_config = .{
-            .model = config.model,
+            .model = .{
+                .id = model_id,
+                .display_name = model_display_name,
+            },
             .tools = descriptors,
-            .system_prompt = config.system_prompt,
+            .system_prompt = system_prompt,
         },
         .prev_continuation = null,
         .session_state = session_state,
@@ -67,7 +89,14 @@ pub fn deinit(self: *Session) void {
         self.prev_continuation = null;
     }
     self.session_state.deinit();
+    self.allocator.free(self.tools);
     self.allocator.free(self.session_config.tools);
+    self.allocator.free(self.session_config.model.id);
+    self.allocator.free(self.session_config.model.display_name);
+    if (self.session_config.system_prompt) |sp| {
+        self.allocator.free(sp);
+    }
+    self.* = undefined;
 }
 
 /// Executes a single non-streaming turn in the agentic session.
@@ -1058,4 +1087,142 @@ test "Session.init forwards system_environment to session_state" {
     try std.testing.expectEqual(@as(usize, 2), env.additional_directories.len);
     try std.testing.expectEqualStrings("/dir/a", env.additional_directories[0]);
     try std.testing.expectEqualStrings("/dir/b", env.additional_directories[1]);
+}
+
+test "Session.init deep-copies SessionConfig value and string fields" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var mock_provider: testing.MockProvider = .{};
+    defer mock_provider.deinit();
+    const prov = mock_provider.provider();
+
+    const tool_desc = llm.types.Tool{
+        .name = "lifetime_tool",
+        .description = "Verifies copied tools slice outlives caller buffer",
+        .parameters = &.{},
+    };
+    const tool = Tool.fromFn(tool_desc, struct {
+        fn run(alloc: Allocator) ![]const u8 {
+            return try alloc.dupe(u8, "ok");
+        }
+    }.run);
+
+    var session = blk: {
+        const model_id = try allocator.dupe(u8, "mock-model-id");
+        defer {
+            @memset(model_id, 'X');
+            allocator.free(model_id);
+        }
+        const model_name = try allocator.dupe(u8, "Mock Display Name");
+        defer {
+            @memset(model_name, 'X');
+            allocator.free(model_name);
+        }
+        const sys_prompt = try allocator.dupe(u8, "System prompt text");
+        defer {
+            @memset(sys_prompt, 'X');
+            allocator.free(sys_prompt);
+        }
+        const cwd = try allocator.dupe(u8, "/workspace/root");
+        defer {
+            @memset(cwd, 'X');
+            allocator.free(cwd);
+        }
+        const dir1 = try allocator.dupe(u8, "/extra/one");
+        defer {
+            @memset(dir1, 'X');
+            allocator.free(dir1);
+        }
+        const dirs = try allocator.alloc([]const u8, 1);
+        defer {
+            dirs[0] = "";
+            allocator.free(dirs);
+        }
+        dirs[0] = dir1;
+
+        const tools_slice = try allocator.alloc(*const Tool, 1);
+        defer {
+            @memset(std.mem.sliceAsBytes(tools_slice), 0xAA);
+            allocator.free(tools_slice);
+        }
+        tools_slice[0] = &tool;
+
+        break :blk try Session.init(allocator, io, prov, .{
+            .model = .{ .id = model_id, .display_name = model_name },
+            .tools = tools_slice,
+            .system_prompt = sys_prompt,
+            .system_environment = .{
+                .cwd = cwd,
+                .additional_directories = dirs,
+            },
+        });
+    };
+    defer session.deinit();
+
+    // All caller buffers have been overwritten and freed.
+    try std.testing.expectEqualStrings("mock-model-id", session.session_config.model.id);
+    try std.testing.expectEqualStrings("Mock Display Name", session.session_config.model.display_name);
+    try std.testing.expectEqualStrings("System prompt text", session.session_config.system_prompt.?);
+    try std.testing.expectEqual(@as(usize, 1), session.tools.len);
+    try std.testing.expectEqual(&tool, session.tools[0]);
+    try std.testing.expectEqual(@as(usize, 1), session.session_config.tools.len);
+    try std.testing.expectEqualStrings("lifetime_tool", session.session_config.tools[0].name);
+
+    const env = session.session_state.getSystemEnvironment();
+    try std.testing.expectEqualStrings("/workspace/root", env.cwd.?);
+    try std.testing.expectEqual(@as(usize, 1), env.additional_directories.len);
+    try std.testing.expectEqualStrings("/extra/one", env.additional_directories[0]);
+
+    // Verify tool execution still succeeds with the copied tools slice.
+    const tool_calls = [_]llm.types.ToolCall{
+        .{ .id = "call_1", .name = "lifetime_tool", .arguments = &.{} },
+    };
+    var step1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
+    var step2 = testing.MockProvider.stepResult(&.{.{ .text = "done" }}, &.{}, &.{});
+    const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
+        .{ .result = &step1, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = &step2, .continuation = testing.MockProvider.stepContinuation() },
+    };
+    mock_provider.execute_step_results = &outcomes;
+
+    var res = try session.executeTurn(.{ .prompt = "run" });
+    defer res.deinit();
+    try std.testing.expectEqualStrings("done", res.final_step.model_output[0].text);
+}
+
+test "Session.init cleans up cleanly on any allocation failure" {
+    const tool = Tool.fromFn(.{
+        .name = "oom_tool",
+        .description = "Dummy tool for OOM testing",
+        .parameters = &.{},
+    }, struct {
+        fn run() ![]const u8 {
+            return "";
+        }
+    }.run);
+
+    const Helper = struct {
+        fn testInit(alloc: Allocator, io: Io, t: *const Tool) !void {
+            var mock_provider: testing.MockProvider = .{};
+            defer mock_provider.deinit();
+
+            const dirs = [_][]const u8{ "/extra/dir1", "/extra/dir2" };
+            var session = try Session.init(alloc, io, mock_provider.provider(), .{
+                .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+                .tools = &.{t},
+                .system_prompt = "System prompt",
+                .system_environment = .{
+                    .cwd = "/workspace/root",
+                    .additional_directories = &dirs,
+                },
+            });
+            session.deinit();
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        Helper.testInit,
+        .{ std.testing.io, &tool },
+    );
 }
