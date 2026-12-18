@@ -13,12 +13,12 @@ fn jsonStringifyFields(object: anytype, jw: anytype) !void {
         @compileError("jsonStringifyFields only supports struct types");
     }
 
-    inline for (std.meta.fields(@TypeOf(object))) |field| {
-        const value = @field(object, field.name);
-        if (@typeInfo(field.type) == .optional and value == null) {
+    inline for (info.@"struct".field_names, info.@"struct".field_types) |field_name, FieldType| {
+        const value = @field(object, field_name);
+        if (@typeInfo(FieldType) == .optional and value == null) {
             continue;
         }
-        try jw.objectField(field.name);
+        try jw.objectField(field_name);
         try jw.write(value);
     }
 }

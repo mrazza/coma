@@ -167,9 +167,7 @@ pub fn build(b: *std.Build) void {
 
     // This allows the user to pass arguments to the application in the build
     // command itself, like this: `zig build run -- arg1 arg2 etc`
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     // Run all tests in the standard build step
     const standard_test_suites = createTestSuites(b, target, optimize);
@@ -205,7 +203,7 @@ pub fn build(b: *std.Build) void {
             out_dir,
         });
         run_cover.step.dependOn(&make_dir.step);
-        run_cover.addArtifactArg(suite);
+        run_cover.addArtifactArg2(suite, .{});
         merge_cover.step.dependOn(&run_cover.step);
     }
 
@@ -235,7 +233,7 @@ pub fn build(b: *std.Build) void {
 fn createTestSuites(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.OptimizeMode,
 ) [7]*std.Build.Step.Compile {
     const llm = b.createModule(.{
         .root_source_file = b.path("src/llm/root.zig"),

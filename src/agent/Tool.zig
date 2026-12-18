@@ -183,8 +183,8 @@ fn takesToolParam(comptime FnType: type) bool {
         },
         else => return false,
     };
-    inline for (fn_info.params) |param| {
-        if (param.type) |T| {
+    inline for (fn_info.param_types) |maybe_T| {
+        if (maybe_T) |T| {
             if (T == *const Tool or T == *Tool) {
                 return true;
             }
@@ -270,13 +270,14 @@ fn makeExecuteFn(comptime descriptor: llm.types.Tool, comptime execute_fn: anyty
     const types = comptime blk: {
         var param_idx: usize = 0;
         const descriptor_params = descriptor.parameters;
-        var result_types: [fn_info.params.len]type = undefined;
-        for (fn_info.params, 0..) |fn_param, i| {
-            result_types[i] = fn_param.type.?;
+        var result_types: [fn_info.param_types.len]type = undefined;
+        for (fn_info.param_types, 0..) |maybe_param_type, i| {
+            const param_type = maybe_param_type.?;
+            result_types[i] = param_type;
 
-            if (fn_param.type.? == Allocator or fn_param.type.? == Io or fn_param.type.? == ToolCallContext or fn_param.type.? == *const Tool) {
+            if (param_type == Allocator or param_type == Io or param_type == ToolCallContext or param_type == *const Tool) {
                 // Environment parameter
-            } else if (fn_param.type.? == *Tool) {
+            } else if (param_type == *Tool) {
                 return .{ .err = .{
                     .code = ValidationError.UnsupportedType,
                     .msg = "Tool execution function parameter cannot be '*Tool'. Use '*const Tool' instead, as tools receive immutable references during execution.",
@@ -287,12 +288,12 @@ fn makeExecuteFn(comptime descriptor: llm.types.Tool, comptime execute_fn: anyty
                 }
 
                 const ExpectedType = ExpectedTypeForParam(descriptor_params[param_idx]) catch |val_err| return .{ .err = .{ .code = val_err, .msg = "Failed to resolve type from descriptor (tool: " ++ descriptor.name ++ ", param: " ++ descriptor_params[param_idx].name ++ ")" } };
-                if (ExpectedType != fn_param.type.?) {
+                if (ExpectedType != param_type) {
                     return .{ .err = .{
                         .code = ValidationError.ArgumentTypeMismatch,
                         .msg = "Argument type mismatch in tool " ++ descriptor.name ++ " for " ++
                             "argument " ++ descriptor_params[param_idx].name ++ ": " ++
-                            "expected " ++ @typeName(ExpectedType) ++ " but got " ++ @typeName(fn_param.type.?),
+                            "expected " ++ @typeName(ExpectedType) ++ " but got " ++ @typeName(param_type),
                     } };
                 }
                 param_idx += 1;
@@ -311,7 +312,7 @@ fn makeExecuteFn(comptime descriptor: llm.types.Tool, comptime execute_fn: anyty
             pub fn call(tool: *const Tool, allocator: Allocator, io: Io, call_ctx: ToolCallContext, input_args: []const Argument) CallError![]const u8 {
                 var args: TupleType = undefined;
                 comptime var descriptor_idx: usize = 0;
-                inline for (0..fn_info.params.len) |func_idx| {
+                inline for (0..fn_info.param_types.len) |func_idx| {
                     const T = types[func_idx];
                     if (comptime T == Allocator) {
                         args[func_idx] = allocator;

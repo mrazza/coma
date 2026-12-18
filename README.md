@@ -88,7 +88,7 @@ defer result.deinit();
 
 ## Setup
 
-COMA is tested and built with **Zig 0.16.0**.
+COMA is tested and built with **Zig 0.17.1**.
 
 ### 1. Configure the API Key
 Get an API key from Google AI Studio. You can set it in your environment:
