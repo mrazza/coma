@@ -19,11 +19,11 @@ pub fn parseEnumWithMappedFallback(
     if (source != .string) return error.UnexpectedToken;
     const s = source.string;
 
-    inline for (std.meta.fields(T)) |f| {
-        if (!std.mem.eql(u8, f.name, @tagName(fallback))) {
+    inline for (@typeInfo(T).@"enum".field_names) |field_name| {
+        if (!std.mem.eql(u8, field_name, @tagName(fallback))) {
             const wire_name = comptime blk: {
-                var buf: [f.name.len]u8 = undefined;
-                for (f.name, 0..) |char, i| {
+                var buf: [field_name.len]u8 = undefined;
+                for (field_name, 0..) |char, i| {
                     buf[i] = if (char == '_') '/' else char;
                 }
                 const final_buf = buf;
@@ -31,7 +31,7 @@ pub fn parseEnumWithMappedFallback(
             };
 
             if (std.mem.eql(u8, s, wire_name)) {
-                return @field(T, f.name);
+                return @field(T, field_name);
             }
         }
     }
@@ -73,15 +73,16 @@ pub fn stringifyEnum(value: anytype) []const u8 {
 /// But still needs the object fields.
 /// TODO(razza): Move to a general location? This is re-used in provider/google/api.
 pub fn jsonStringifyFields(object: anytype, jw: anytype) !void {
-    const info = @typeInfo(@TypeOf(object));
-    if (info != .@"struct" and info != .@"union") {
-        @compileError("jsonStringifyFields only supports struct and union types");
-    }
+    const field_names, const field_types = switch (@typeInfo(@TypeOf(object))) {
+        .@"struct" => |s| .{ s.field_names, s.field_types },
+        .@"union" => |u| .{ u.field_names, u.field_types },
+        else => @compileError("jsonStringifyFields only supports struct and union types"),
+    };
 
-    inline for (std.meta.fields(@TypeOf(object))) |field| {
-        const value = @field(object, field.name);
-        if (@typeInfo(field.type) != .optional or value != null) {
-            try jw.objectField(field.name);
+    inline for (field_names, field_types) |field_name, FieldType| {
+        const value = @field(object, field_name);
+        if (@typeInfo(FieldType) != .optional or value != null) {
+            try jw.objectField(field_name);
             try jw.write(value);
         }
     }
