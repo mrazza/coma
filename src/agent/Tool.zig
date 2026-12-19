@@ -224,7 +224,7 @@ fn ExpectedTypeForParam(comptime param: llm.types.Tool.Param) ValidationError!ty
         .integer => i64,
         .float => f64,
         .boolean => bool,
-        .array => return error.UnsupportedType,
+        .array, .object => return error.UnsupportedType,
     };
 
     if (!param.required) {
@@ -335,6 +335,7 @@ fn makeExecuteFn(comptime descriptor: llm.types.Tool, comptime execute_fn: anyty
                                 .float => argument.value.float,
                                 .string => argument.value.string,
                                 .boolean => argument.value.boolean,
+                                else => unreachable,
                             };
                         } else {
                             if (comptime curr_descriptor.required) return CallError.RequiredArgumentMissing;

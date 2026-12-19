@@ -113,6 +113,33 @@ pub fn printMarkdown(stream_ctx: *StreamContext, text: []const u8) void {
     }
 }
 
+fn printArgumentValue(value: llm.types.Argument.Value) void {
+    switch (value) {
+        .null => std.debug.print("null", .{}),
+        .string => |s| std.debug.print("\"{s}\"", .{s}),
+        .integer => |i| std.debug.print("{}", .{i}),
+        .float => |f| std.debug.print("{d}", .{f}),
+        .boolean => |b| std.debug.print("{}", .{b}),
+        .array => |items| {
+            std.debug.print("[", .{});
+            for (items, 0..) |item, idx| {
+                if (idx > 0) std.debug.print(", ", .{});
+                printArgumentValue(item);
+            }
+            std.debug.print("]", .{});
+        },
+        .object => |fields| {
+            std.debug.print("{{", .{});
+            for (fields, 0..) |field, idx| {
+                if (idx > 0) std.debug.print(", ", .{});
+                std.debug.print("{s}: ", .{field.name});
+                printArgumentValue(field.value);
+            }
+            std.debug.print("}}", .{});
+        },
+    }
+}
+
 pub fn streamCallback(ctx: ?*anyopaque, agent_chunk: types.StreamingChunk) void {
     const stream_ctx: *StreamContext = @ptrCast(@alignCast(ctx));
     switch (agent_chunk) {
@@ -163,12 +190,9 @@ pub fn streamCallback(ctx: ?*anyopaque, agent_chunk: types.StreamingChunk) void 
                                 },
                                 .tool_call => |dt| {
                                     for (dt.arguments) |arg| {
-                                        switch (arg.value) {
-                                            .string => |s| std.debug.print("  {s}({s}): \"{s}\"\n", .{ dt.id, arg.name, s }),
-                                            .integer => |i| std.debug.print("  {s}({s}): {}\n", .{ dt.id, arg.name, i }),
-                                            .float => |f| std.debug.print("  {s}({s}): {d}\n", .{ dt.id, arg.name, f }),
-                                            .boolean => |b| std.debug.print("  {s}({s}): {}\n", .{ dt.id, arg.name, b }),
-                                        }
+                                        std.debug.print("  {s}({s}): ", .{ dt.id, arg.name });
+                                        printArgumentValue(arg.value);
+                                        std.debug.print("\n", .{});
                                     }
                                 },
                             }

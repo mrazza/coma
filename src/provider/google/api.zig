@@ -2,18 +2,38 @@ const std = @import("std");
 const common = @import("common");
 const llm = @import("llm");
 
+fn parseObjectMapToArguments(arena: std.mem.Allocator, obj: std.json.ObjectMap) std.mem.Allocator.Error![]const llm.types.Argument {
+    const result = try arena.alloc(llm.types.Argument, obj.count());
+    var it = obj.iterator();
+    var i: usize = 0;
+    while (it.next()) |entry| : (i += 1) {
+        result[i] = .{
+            .name = entry.key_ptr.*,
+            .value = try jsonValueToArgumentValue(arena, entry.value_ptr.*),
+        };
+    }
+    return result;
+}
+
 /// Converts a `std.json.Value` to a corresponding `llm.types.Argument.Value`.
-/// Returns `null` if the JSON value is `null`, and returns `error.UnexpectedToken`
-/// if the value is an unsupported type (e.g., object or array).
-fn jsonValueToArgumentValue(val: std.json.Value) !?llm.types.Argument.Value {
+///
+/// Arena contract: allocates `.array` and `.object` container slices from `arena`,
+/// while borrowing `.string` slices and `ObjectMap` keys from `val`.
+fn jsonValueToArgumentValue(arena: std.mem.Allocator, val: std.json.Value) std.mem.Allocator.Error!llm.types.Argument.Value {
     return switch (val) {
-        .string => |s| .{ .string = s },
-        .number_string => |s| .{ .string = s },
+        .null => .null,
+        .bool => |b| .{ .boolean = b },
         .integer => |i| .{ .integer = i },
         .float => |f| .{ .float = f },
-        .bool => |b| .{ .boolean = b },
-        .null => null,
-        else => return error.UnexpectedToken,
+        .string, .number_string => |s| .{ .string = s },
+        .array => |arr| {
+            const items = try arena.alloc(llm.types.Argument.Value, arr.items.len);
+            for (arr.items, 0..) |item, i| {
+                items[i] = try jsonValueToArgumentValue(arena, item);
+            }
+            return .{ .array = items };
+        },
+        .object => |obj| .{ .object = try parseObjectMapToArguments(arena, obj) },
     };
 }
 
@@ -49,82 +69,89 @@ pub const GoogleSearch = struct {
 /// Represents a function tool that the LLM can call.
 pub const Function = struct {
     pub const Parameters = struct {
-        pub const StandardProperty = struct {
-            name: []const u8,
-            description: []const u8,
-            enum_values: ?[]const []const u8 = null,
-
-            pub fn jsonStringify(self: StandardProperty, jw: anytype) !void {
-                try jw.objectField("description");
-                try jw.write(self.description);
-                if (self.enum_values) |values| {
-                    try jw.objectField("enum");
-                    try jw.write(values);
-                }
-            }
+        pub const ObjectSchema = struct {
+            properties: ?[]const Property = null,
+            required: ?[]const []const u8 = null,
         };
 
-        pub const ArrayProperty = struct {
-            name: []const u8,
-            description: []const u8,
-            item_type: []const u8,
+        pub const Schema = struct {
+            description: ?[]const u8 = null,
+            kind: Kind,
 
-            pub fn jsonStringify(self: ArrayProperty, jw: anytype) !void {
-                try jw.objectField("description");
-                try jw.write(self.description);
-                try jw.objectField("items");
+            pub const Kind = union(enum) {
+                string: ?[]const []const u8,
+                integer,
+                number,
+                boolean,
+                array: *const Schema,
+                object: ObjectSchema,
+            };
+
+            pub fn jsonStringify(self: Schema, jw: anytype) !void {
                 try jw.beginObject();
                 try jw.objectField("type");
-                try jw.write(self.item_type);
+                try jw.write(@tagName(self.kind));
+
+                if (self.description) |desc| {
+                    try jw.objectField("description");
+                    try jw.write(desc);
+                }
+
+                switch (self.kind) {
+                    .string => |maybe_enum| {
+                        if (maybe_enum) |values| {
+                            try jw.objectField("enum");
+                            try jw.write(values);
+                        }
+                    },
+                    .integer, .number, .boolean => {},
+                    .array => |items| {
+                        try jw.objectField("items");
+                        try jw.write(items.*);
+                    },
+                    .object => |obj| {
+                        if (obj.properties) |properties| {
+                            try jw.objectField("properties");
+                            try jw.beginObject();
+                            for (properties) |prop| {
+                                try jw.write(prop);
+                            }
+                            try jw.endObject();
+                        }
+                        if (obj.required) |required| {
+                            try jw.objectField("required");
+                            try jw.write(required);
+                        }
+                    },
+                }
+
                 try jw.endObject();
             }
         };
 
-        pub const Property = union(enum) {
-            string: StandardProperty,
-            integer: StandardProperty,
-            number: StandardProperty,
-            boolean: StandardProperty,
-            array: ArrayProperty,
+        pub const Property = struct {
+            name: []const u8,
+            schema: Schema,
 
             pub fn jsonStringify(self: Property, jw: anytype) !void {
-                switch (self) {
-                    inline else => |payload| {
-                        try jw.objectField(payload.name);
-                        try jw.beginObject();
-                        try jw.objectField("type");
-                        try jw.write(@tagName(self));
-                        try jw.write(payload);
-                        try jw.endObject();
-                    },
-                }
+                try jw.objectField(self.name);
+                try jw.write(self.schema);
             }
         };
 
-        properties: ?[]const Property,
+        properties: ?[]const Property = null,
         required: ?[]const []const u8 = null,
 
         pub fn jsonStringify(self: Parameters, jw: anytype) !void {
-            try jw.beginObject();
-            try jw.objectField("type");
-            try jw.write("object");
-
-            if (self.properties) |properties| {
-                try jw.objectField("properties");
-
-                try jw.beginObject();
-                for (properties) |prop| {
-                    try jw.write(prop);
-                }
-                try jw.endObject();
-            }
-
-            if (self.required) |required| {
-                try jw.objectField("required");
-                try jw.write(required);
-            }
-
-            try jw.endObject();
+            const schema: Schema = .{
+                .kind = .{
+                    .object = .{
+                        .properties = self.properties,
+                        .required = self.required,
+                    },
+                },
+            };
+            try jw.write(schema);
         }
     };
 
@@ -216,26 +243,16 @@ pub const Content = struct {
     text: ?[]const u8 = null,
 };
 
-/// Represents an argument to a function call.
+/// Alias for `llm.types.Argument` (Gemini function call arguments share the exact layout).
 pub const FunctionArgument = llm.types.Argument;
 
-/// Parses a JSON object into a slice of `FunctionArgument` allocated inside `arena`.
-/// Keys and string values borrow from `source` and share its arena lifetime.
+/// Parses a JSON object into a slice of `FunctionArgument`s.
+///
+/// Arena contract: allocates container slices from `arena`, while borrowing
+/// `.string` slices and `ObjectMap` keys from `source`.
 pub fn parseArgumentsFromJsonObject(arena: std.mem.Allocator, source: std.json.Value) ![]const FunctionArgument {
     if (source != .object) return error.UnexpectedToken;
-    var arguments: std.ArrayList(FunctionArgument) = .empty;
-    var argument_iterator = source.object.iterator();
-    while (argument_iterator.next()) |arg| {
-        const key = arg.key_ptr.*;
-        const value = try jsonValueToArgumentValue(arg.value_ptr.*);
-        if (value) |v| {
-            try arguments.append(arena, .{
-                .name = key,
-                .value = v,
-            });
-        }
-    }
-    return try arguments.toOwnedSlice(arena);
+    return parseObjectMapToArguments(arena, source.object);
 }
 
 /// Represents a request from the model to execute a function.
@@ -244,10 +261,13 @@ pub const FunctionCall = struct {
     name: []const u8,
     arguments: []const FunctionArgument,
 
+    /// Parses a `FunctionCall` from `source` using `arena` (provided by `std.json.parseFromSlice`).
     pub fn jsonParseFromValue(arena: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !FunctionCall {
+        if (source != .object) return error.UnexpectedToken;
         const id = try std.json.innerParseFromValue([]const u8, arena, source.object.get("id") orelse return error.MissingField, options);
         const name = try std.json.innerParseFromValue([]const u8, arena, source.object.get("name") orelse return error.MissingField, options);
         const arguments_value = source.object.get("arguments") orelse return error.MissingField;
+        if (arguments_value != .object) return error.UnexpectedToken;
         var arguments: std.ArrayList(FunctionArgument) = .empty;
         var argument_iterator = arguments_value.object.iterator();
         while (argument_iterator.next()) |arg| {
@@ -255,13 +275,11 @@ pub const FunctionCall = struct {
             if (std.mem.eql(u8, key, "name") or std.mem.eql(u8, key, "id")) {
                 continue;
             }
-            const value = try jsonValueToArgumentValue(arg.value_ptr.*);
-            if (value) |v| {
-                try arguments.append(arena, .{
-                    .name = key,
-                    .value = v,
-                });
-            }
+            const value = try jsonValueToArgumentValue(arena, arg.value_ptr.*);
+            try arguments.append(arena, .{
+                .name = key,
+                .value = value,
+            });
         }
         return .{
             .id = id,
@@ -402,7 +420,9 @@ pub const InteractionStreamEvent = union(enum) {
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !InteractionStreamEvent {
         const json_value: std.json.Value = try std.json.innerParse(std.json.Value, allocator, source, options);
+        if (json_value != .object) return error.UnexpectedToken;
         const event_type_value = json_value.object.get("event_type") orelse return error.MissingField;
+        if (event_type_value != .string) return error.UnexpectedToken;
         const event_type = event_type_value.string;
         if (std.mem.eql(u8, event_type, "interaction.created")) {
             return InteractionStreamEvent{
@@ -573,6 +593,7 @@ test "parseArgumentsFromJsonObject with non-string values" {
 
     var found_zip = false;
     var found_active = false;
+    var found_null = false;
     for (function_arguments) |arg| {
         if (std.mem.eql(u8, arg.name, "zip_code")) {
             try std.testing.expectEqual(@as(i64, 7302), arg.value.integer);
@@ -580,11 +601,15 @@ test "parseArgumentsFromJsonObject with non-string values" {
         } else if (std.mem.eql(u8, arg.name, "active")) {
             try std.testing.expectEqual(true, arg.value.boolean);
             found_active = true;
+        } else if (std.mem.eql(u8, arg.name, "null_val")) {
+            try std.testing.expect(arg.value == .null);
+            found_null = true;
         }
     }
-    try std.testing.expectEqual(2, function_arguments.len);
+    try std.testing.expectEqual(3, function_arguments.len);
     try std.testing.expect(found_zip);
     try std.testing.expect(found_active);
+    try std.testing.expect(found_null);
 }
 
 test "GoogleSearch jsonStringify" {
@@ -600,46 +625,41 @@ test "GoogleSearch jsonStringify" {
     try std.testing.expectEqualStrings("{\"type\":\"google_search\"}", list.written());
 }
 
-test "StandardProperty jsonStringify" {
+test "Schema string jsonStringify" {
     const allocator = std.testing.allocator;
     const enum_vals = &[_][]const u8{ "VAL1", "VAL2" };
-    const prop = Function.Parameters.StandardProperty{
-        .name = "my_enum",
+    const schema = Function.Parameters.Schema{
         .description = "Some enum",
-        .enum_values = enum_vals,
+        .kind = .{ .string = enum_vals },
     };
     var list: std.Io.Writer.Allocating = .init(allocator);
     defer list.deinit();
     var jw = std.json.Stringify{ .writer = &list.writer, .options = .{} };
-    try jw.beginObject();
-    try prop.jsonStringify(&jw);
-    try jw.endObject();
-    try std.testing.expectEqualStrings("{\"description\":\"Some enum\",\"enum\":[\"VAL1\",\"VAL2\"]}", list.written());
+    try jw.write(schema);
+    try std.testing.expectEqualStrings("{\"type\":\"string\",\"description\":\"Some enum\",\"enum\":[\"VAL1\",\"VAL2\"]}", list.written());
 }
 
-test "ArrayProperty jsonStringify" {
+test "Schema array jsonStringify" {
     const allocator = std.testing.allocator;
-    const prop = Function.Parameters.ArrayProperty{
-        .name = "my_arr",
+    const item_schema = Function.Parameters.Schema{ .kind = .{ .string = null } };
+    const schema = Function.Parameters.Schema{
         .description = "Some array",
-        .item_type = "string",
+        .kind = .{ .array = &item_schema },
     };
     var list: std.Io.Writer.Allocating = .init(allocator);
     defer list.deinit();
     var jw = std.json.Stringify{ .writer = &list.writer, .options = .{} };
-    try jw.beginObject();
-    try prop.jsonStringify(&jw);
-    try jw.endObject();
-    try std.testing.expectEqualStrings("{\"description\":\"Some array\",\"items\":{\"type\":\"string\"}}", list.written());
+    try jw.write(schema);
+    try std.testing.expectEqualStrings("{\"type\":\"array\",\"description\":\"Some array\",\"items\":{\"type\":\"string\"}}", list.written());
 }
 
 test "Property string jsonStringify" {
     const allocator = std.testing.allocator;
     const prop = Function.Parameters.Property{
-        .string = .{
-            .name = "str_prop",
+        .name = "str_prop",
+        .schema = .{
             .description = "String property",
-            .enum_values = null,
+            .kind = .{ .string = null },
         },
     };
     var list: std.Io.Writer.Allocating = .init(allocator);
@@ -655,10 +675,10 @@ test "Property string with enum values jsonStringify" {
     const allocator = std.testing.allocator;
     const enum_vals = &[_][]const u8{ "VAL1", "VAL2" };
     const prop = Function.Parameters.Property{
-        .string = .{
-            .name = "enum_prop",
+        .name = "enum_prop",
+        .schema = .{
             .description = "Enum property",
-            .enum_values = enum_vals,
+            .kind = .{ .string = enum_vals },
         },
     };
     var list: std.Io.Writer.Allocating = .init(allocator);
@@ -673,10 +693,10 @@ test "Property string with enum values jsonStringify" {
 test "Property integer jsonStringify" {
     const allocator = std.testing.allocator;
     const prop = Function.Parameters.Property{
-        .integer = .{
-            .name = "int_prop",
+        .name = "int_prop",
+        .schema = .{
             .description = "Integer property",
-            .enum_values = null,
+            .kind = .integer,
         },
     };
     var list: std.Io.Writer.Allocating = .init(allocator);
@@ -691,10 +711,10 @@ test "Property integer jsonStringify" {
 test "Property number jsonStringify" {
     const allocator = std.testing.allocator;
     const prop = Function.Parameters.Property{
-        .number = .{
-            .name = "num_prop",
+        .name = "num_prop",
+        .schema = .{
             .description = "Number property",
-            .enum_values = null,
+            .kind = .number,
         },
     };
     var list: std.Io.Writer.Allocating = .init(allocator);
@@ -709,10 +729,10 @@ test "Property number jsonStringify" {
 test "Property boolean jsonStringify" {
     const allocator = std.testing.allocator;
     const prop = Function.Parameters.Property{
-        .boolean = .{
-            .name = "bool_prop",
+        .name = "bool_prop",
+        .schema = .{
             .description = "Boolean property",
-            .enum_values = null,
+            .kind = .boolean,
         },
     };
     var list: std.Io.Writer.Allocating = .init(allocator);
@@ -726,11 +746,12 @@ test "Property boolean jsonStringify" {
 
 test "Property array jsonStringify" {
     const allocator = std.testing.allocator;
+    const item_schema = Function.Parameters.Schema{ .kind = .{ .string = null } };
     const prop = Function.Parameters.Property{
-        .array = .{
-            .name = "arr_prop",
+        .name = "arr_prop",
+        .schema = .{
             .description = "Array property",
-            .item_type = "string",
+            .kind = .{ .array = &item_schema },
         },
     };
     var list: std.Io.Writer.Allocating = .init(allocator);
@@ -740,6 +761,61 @@ test "Property array jsonStringify" {
     try prop.jsonStringify(&jw);
     try jw.endObject();
     try std.testing.expectEqualStrings("{\"arr_prop\":{\"type\":\"array\",\"description\":\"Array property\",\"items\":{\"type\":\"string\"}}}", list.written());
+}
+
+test "Property recursive object and array jsonStringify" {
+    const allocator = std.testing.allocator;
+    const nested_props = &[_]Function.Parameters.Property{
+        .{
+            .name = "host",
+            .schema = .{
+                .description = "Server host",
+                .kind = .{ .string = null },
+            },
+        },
+        .{
+            .name = "port",
+            .schema = .{
+                .description = "Server port",
+                .kind = .integer,
+            },
+        },
+    };
+    const item_obj = Function.Parameters.Schema{
+        .kind = .{
+            .object = .{
+                .properties = nested_props,
+                .required = &.{"host"},
+            },
+        },
+    };
+    const params = Function.Parameters{
+        .properties = &[_]Function.Parameters.Property{
+            .{
+                .name = "endpoints",
+                .schema = .{
+                    .description = "Endpoints",
+                    .kind = .{ .array = &item_obj },
+                },
+            },
+            .{
+                .name = "metadata",
+                .schema = .{
+                    .description = "Freeform object",
+                    .kind = .{ .object = .{} },
+                },
+            },
+        },
+        .required = &.{"endpoints"},
+    };
+    var list: std.Io.Writer.Allocating = .init(allocator);
+    defer list.deinit();
+    var jw = std.json.Stringify{ .writer = &list.writer, .options = .{} };
+    try jw.write(params);
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"endpoints\":{\"type\":\"array\",\"description\":\"Endpoints\",\"items\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\",\"description\":\"Server host\"},\"port\":{\"type\":\"integer\",\"description\":\"Server port\"}},\"required\":[\"host\"]}},\"metadata\":{\"type\":\"object\",\"description\":\"Freeform object\"}},\"required\":[\"endpoints\"]}",
+        list.written(),
+    );
 }
 
 test "InteractionStreamEvent jsonParse step.start function_call with arguments and skip key" {
@@ -759,6 +835,36 @@ test "InteractionStreamEvent jsonParse step.start function_call with arguments a
     try std.testing.expectEqualStrings("Chicago", function_call_step.arguments[0].value.string);
 }
 
+test "InteractionStreamEvent jsonParse step.start function_call with nested object, array, and null" {
+    const allocator = std.testing.allocator;
+    const payload = "{ \"index\": 0, \"step\": {\"type\": \"function_call\", \"id\":\"call_nested\", \"name\": \"complex_tool\", \"arguments\":{\"tags\":[\"a\",null,{\"k\":1}],\"config\":{\"nested\":true,\"empty\":null}}}, \"event_type\": \"step.start\" }";
+    const event = try std.json.parseFromSlice(InteractionStreamEvent, allocator, payload, .{ .ignore_unknown_fields = true });
+    defer event.deinit();
+    const fc = event.value.step_start.step.function_call;
+    try std.testing.expectEqual(@as(usize, 2), fc.arguments.len);
+
+    var found_tags = false;
+    var found_config = false;
+    for (fc.arguments) |arg| {
+        if (std.mem.eql(u8, arg.name, "tags")) {
+            found_tags = true;
+            try std.testing.expect(arg.value == .array);
+            try std.testing.expectEqual(@as(usize, 3), arg.value.array.len);
+            try std.testing.expectEqualStrings("a", arg.value.array[0].string);
+            try std.testing.expect(arg.value.array[1] == .null);
+            try std.testing.expect(arg.value.array[2] == .object);
+            try std.testing.expectEqualStrings("k", arg.value.array[2].object[0].name);
+            try std.testing.expectEqual(@as(i64, 1), arg.value.array[2].object[0].value.integer);
+        } else if (std.mem.eql(u8, arg.name, "config")) {
+            found_config = true;
+            try std.testing.expect(arg.value == .object);
+            try std.testing.expectEqual(@as(usize, 2), arg.value.object.len);
+        }
+    }
+    try std.testing.expect(found_tags);
+    try std.testing.expect(found_config);
+}
+
 test "InteractionStreamEvent jsonParse missing event_type" {
     const allocator = std.testing.allocator;
     const payload = "{ \"index\": 0 }";
@@ -775,39 +881,61 @@ test "parseArgumentsFromJsonObject all value types" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
-    var map = try std.json.ObjectMap.init(arena_alloc, &.{}, &.{});
 
-    try map.put(arena_alloc, "str", .{ .string = "hello" });
-    try map.put(arena_alloc, "num_str", .{ .number_string = "12345" });
-    try map.put(arena_alloc, "int", .{ .integer = 42 });
-    try map.put(arena_alloc, "flt", .{ .float = 3.14 });
-    try map.put(arena_alloc, "bl", .{ .bool = true });
-    try map.put(arena_alloc, "nl", .null);
+    const payload = "{\"str\":\"hello\",\"num_str\":99999999999999999999999999,\"int\":42,\"flt\":3.14,\"bl\":true,\"nl\":null,\"arr\":[1,\"two\",null],\"obj\":{\"inner\":\"val\"}}";
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena_alloc, payload, .{});
 
-    const val = std.json.Value{ .object = map };
-    const function_arguments = try parseArgumentsFromJsonObject(arena_alloc, val);
+    const function_arguments = try parseArgumentsFromJsonObject(arena_alloc, parsed);
 
-    try std.testing.expectEqual(5, function_arguments.len);
+    try std.testing.expectEqual(8, function_arguments.len);
 
     for (function_arguments) |arg| {
         if (std.mem.eql(u8, arg.name, "str")) {
             try std.testing.expectEqualStrings("hello", arg.value.string);
         } else if (std.mem.eql(u8, arg.name, "num_str")) {
-            try std.testing.expectEqualStrings("12345", arg.value.string);
+            try std.testing.expectEqualStrings("99999999999999999999999999", arg.value.string);
         } else if (std.mem.eql(u8, arg.name, "int")) {
             try std.testing.expectEqual(@as(i64, 42), arg.value.integer);
         } else if (std.mem.eql(u8, arg.name, "flt")) {
             try std.testing.expectEqual(@as(f64, 3.14), arg.value.float);
         } else if (std.mem.eql(u8, arg.name, "bl")) {
             try std.testing.expectEqual(true, arg.value.boolean);
+        } else if (std.mem.eql(u8, arg.name, "nl")) {
+            try std.testing.expect(arg.value == .null);
+        } else if (std.mem.eql(u8, arg.name, "arr")) {
+            try std.testing.expectEqual(@as(usize, 3), arg.value.array.len);
+            try std.testing.expectEqual(@as(i64, 1), arg.value.array[0].integer);
+            try std.testing.expectEqualStrings("two", arg.value.array[1].string);
+            try std.testing.expect(arg.value.array[2] == .null);
+        } else if (std.mem.eql(u8, arg.name, "obj")) {
+            try std.testing.expectEqual(@as(usize, 1), arg.value.object.len);
+            try std.testing.expectEqualStrings("inner", arg.value.object[0].name);
+            try std.testing.expectEqualStrings("val", arg.value.object[0].value.string);
         } else {
             try std.testing.expect(false);
         }
     }
 }
 
+test "parseArgumentsFromJsonObject OOM cleanup" {
+    const allocator = std.testing.allocator;
+    const payload = "{\"arr\":[1,{\"nested\":[2,3]},4],\"obj\":{\"a\":[5,6],\"b\":{\"c\":7}}}";
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    defer parsed.deinit();
+
+    const TestFn = struct {
+        fn run(test_alloc: std.mem.Allocator, val: std.json.Value) !void {
+            var arena = std.heap.ArenaAllocator.init(test_alloc);
+            defer arena.deinit();
+            _ = try parseArgumentsFromJsonObject(arena.allocator(), val);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(allocator, TestFn.run, .{parsed.value});
+}
+
 test "InteractionStreamEvent jsonParse step.start function_call with invalid argument type" {
     const allocator = std.testing.allocator;
-    const payload = "{ \"index\": 0, \"step\": {\"type\": \"function_call\", \"id\":\"un6k8t18\", \"name\": \"get_weather\", \"arguments\":{\"location\":[]}}, \"event_type\": \"step.start\" }";
+    const payload = "{ \"index\": 0, \"step\": {\"type\": \"function_call\", \"id\":\"un6k8t18\", \"name\": \"get_weather\", \"arguments\":[]}, \"event_type\": \"step.start\" }";
     try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(InteractionStreamEvent, allocator, payload, .{ .ignore_unknown_fields = true }));
 }
