@@ -142,7 +142,9 @@ fn checkClientRequestValid(request: client_api.ClientRequest) AcpProtocolError!v
 /// Callback handler for streaming turn updates, converting agent streaming chunks into JSON-RPC notifications.
 fn handleTurnUpdate(ctx: ?*anyopaque, chunk: agent.types.StreamingChunk) void {
     const stream_ctx: *const ServerSessionContext = @ptrCast(@alignCast(ctx));
-    const notification = converter.streamingChunkToNotification(stream_ctx.allocator, stream_ctx.session_state.id, chunk) catch return orelse return;
+    var arena = std.heap.ArenaAllocator.init(stream_ctx.allocator);
+    defer arena.deinit();
+    const notification = converter.streamingChunkToNotification(arena.allocator(), stream_ctx.session_state.id, chunk) catch return orelse return;
     stream_ctx.json_rpc_writer.writeJsonObject(stream_ctx.io, notification, .{ .use_headers = false }) catch {};
 }
 
@@ -955,7 +957,8 @@ test "Server session/new cwd is used by shell tool during session/prompt" {
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |line| {
         if (std.mem.indexOf(u8, line, "\"tool_call_update\"") != null and
-            std.mem.indexOf(u8, line, "\"completed\"") != null) {
+            std.mem.indexOf(u8, line, "\"completed\"") != null)
+        {
             notif_parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
             raw_output = notif_parsed.?.value.object.get("params").?.object.get("update").?.object.get("rawOutput").?.string;
             break;
@@ -1035,4 +1038,76 @@ test "Server concurrency - error.ServerAlreadyRunning" {
     blocking_reader.stop();
     group.cancel(std.testing.io);
     try std.testing.expect(!server.isRunning());
+}
+
+test "Server streaming tool_call delta does not leak rawInput" {
+    const testing = @import("testing");
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(std.testing.io, &tmp.sub_path, allocator);
+    defer allocator.free(tmp_path);
+
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+    const prov = mock_provider.provider();
+
+    const chunk_args = [_]llm.types.Argument{
+        .{ .name = "location", .value = .{ .string = "Boston" } },
+    };
+    const stream_chunks = [_]llm.types.StreamingChunk{
+        .{
+            .event = .{
+                .step_event = .{
+                    .index = 0,
+                    .event = .{
+                        .delta = .{
+                            .tool_call = .{
+                                .id = "tc-1",
+                                .name = "get_weather",
+                                .arguments = &chunk_args,
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    };
+    const chunks_list = [_][]const llm.types.StreamingChunk{&stream_chunks};
+    mock_provider.execute_step_streaming_chunks = &chunks_list;
+
+    var step_result = testing.MockProvider.stepResult(&.{.{ .text = "Sunny" }}, &.{}, &.{});
+    const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
+        .{ .result = &step_result, .continuation = testing.MockProvider.stepContinuation() },
+    };
+    mock_provider.execute_step_results = &outcomes;
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        \\{{"jsonrpc":"2.0","id":1,"method":"session/new","params":{{"cwd":{f},"mcpServers":[]}}}}
+        \\{{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{{"sessionId":"session_0","prompt":[{{"type":"text","text":"weather?"}}]}}}}
+    ,
+        .{std.json.fmt(tmp_path, .{})},
+    );
+    defer allocator.free(input);
+
+    var reader_buf = std.Io.Reader.fixed(input);
+    var buffer = std.Io.Writer.Allocating.init(allocator);
+    defer buffer.deinit();
+
+    var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+    defer server.deinit();
+
+    try server.run(.{
+        .provider = prov,
+        .default_session_config = .{
+            .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+        },
+    });
+
+    const output = buffer.written();
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"sessionUpdate\":\"tool_call_update\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "rawInput") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "stopReason") != null);
 }

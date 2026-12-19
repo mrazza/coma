@@ -89,7 +89,8 @@ fn MakeProvider(comptime ClientType: type) type {
             defer allocator.free(str_uri);
             const uri = std.Uri.parse(str_uri) catch return ProviderError.BadUri;
 
-            const response = self.rpc_client.getRequest(allocator, api.ListModelsResponse, uri) catch return ProviderError.HttpRequestFailed;
+            var response = self.rpc_client.getRequest(allocator, api.ListModelsResponse, uri) catch return ProviderError.HttpRequestFailed;
+            errdefer response.deinit();
             return try gemini_types.ListModelsResult.init(allocator, response);
         }
 
@@ -168,9 +169,15 @@ fn MakeProvider(comptime ClientType: type) type {
             defer arena.deinit();
 
             const req_data = try self.buildCreateInteractionRequest(arena.allocator(), session_config, input, previous_step, false);
-            const response = self.rpc_client.postRequest(allocator, api.CreateInteractionRequest, api.Interaction, req_data.uri, req_data.payload) catch return ProviderError.HttpRequestFailed;
-            const step_result = try gemini_types.StepResult.init(allocator, response);
+            var response = self.rpc_client.postRequest(allocator, api.CreateInteractionRequest, api.Interaction, req_data.uri, req_data.payload) catch return ProviderError.HttpRequestFailed;
+            var response_owned = true;
+            errdefer if (response_owned) response.deinit();
+
             const step_continuation = try gemini_types.StepContinuation.init(allocator, response.value.id);
+            errdefer step_continuation.deinit();
+
+            const step_result = try gemini_types.StepResult.init(allocator, response);
+            response_owned = false;
             return .{ .result = step_result, .continuation = step_continuation };
         }
 
@@ -357,15 +364,20 @@ fn MakeProvider(comptime ClientType: type) type {
             }
 
             const final_id = interaction_id orelse try result_arena.allocator().dupe(u8, "unknown");
+            const owned_outputs = try final_model_outputs.toOwnedSlice(result_arena.allocator());
+            const owned_thoughts = try final_thoughts.toOwnedSlice(result_arena.allocator());
+            const owned_tool_calls = try final_tool_calls.toOwnedSlice(result_arena.allocator());
+
+            const step_continuation = try gemini_types.StepContinuation.init(allocator, final_id);
+            errdefer step_continuation.deinit();
 
             const step_result = try gemini_types.StreamingStepResult.init(
                 allocator,
                 result_arena,
-                try final_model_outputs.toOwnedSlice(result_arena.allocator()),
-                try final_thoughts.toOwnedSlice(result_arena.allocator()),
-                try final_tool_calls.toOwnedSlice(result_arena.allocator()),
+                owned_outputs,
+                owned_thoughts,
+                owned_tool_calls,
             );
-            const step_continuation = try gemini_types.StepContinuation.init(allocator, final_id);
             return .{ .result = step_result, .continuation = step_continuation };
         }
     };
@@ -1438,4 +1450,134 @@ test "Gemini.executeStep with system prompt" {
     defer outcome.continuation.deinit();
 
     try std.testing.expectEqual(1, call_counts[0]);
+}
+
+test "Gemini OOM cleanup across listModels, executeStep, and executeStepStreaming" {
+    const base_alloc = std.testing.allocator;
+    const models_json = "{\"models\":[{\"name\":\"models/g\",\"version\":\"1.0\",\"displayName\":\"G\",\"description\":\"d\",\"inputTokenLimit\":1,\"outputTokenLimit\":1}]}";
+    const step_json = "{\"id\":\"i_1\",\"steps\":[{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"f\",\"arguments\":{\"a\":1}}]}";
+    const stream_body =
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"i_s\"}}\n" ++
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"f\",\"arguments\":{}}}\n" ++
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"a\\\":1}\"}}\n" ++
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i_s\"}}\n";
+
+    // listModels
+    {
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_idx });
+            const alloc = failing.allocator();
+            const mock_client = testing.MockHttpClient{
+                .allocator = alloc,
+                .expectations = &.{.{
+                    .expected_scheme = "https",
+                    .expected_host = "generativelanguage.googleapis.com",
+                    .expected_path = "/v1beta/models",
+                    .expected_query = "key=K",
+                    .expected_method = .GET,
+                    .expected_payload = null,
+                    .response_status = .ok,
+                    .response_body = models_json,
+                }},
+            };
+            var prov = MakeProvider(testing.MockHttpClient).init(alloc, mock_client, "K") catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            defer prov.deinit();
+            const res = prov.provider().listModels(alloc) catch |err| {
+                try std.testing.expect(failing.has_induced_failure);
+                try std.testing.expect(err == error.OutOfMemory or err == error.HttpRequestFailed);
+                continue;
+            };
+            res.deinit();
+            break;
+        }
+    }
+
+    // executeStep
+    {
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_idx });
+            const alloc = failing.allocator();
+            const mock_client = testing.MockHttpClient{
+                .allocator = alloc,
+                .expectations = &.{.{
+                    .expected_scheme = "https",
+                    .expected_host = "generativelanguage.googleapis.com",
+                    .expected_path = "/v1beta/interactions",
+                    .expected_query = "key=K",
+                    .expected_method = .POST,
+                    .expected_payload = "{\"model\":\"m\",\"input\":[],\"generation_config\":{\"thinking_summaries\":\"auto\"},\"tools\":[],\"stream\":false}",
+                    .response_status = .ok,
+                    .response_body = step_json,
+                }},
+            };
+            var prov = MakeProvider(testing.MockHttpClient).init(alloc, mock_client, "K") catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            defer prov.deinit();
+            const outcome = prov.provider().executeStep(
+                alloc,
+                .{ .model = .{ .id = "m", .display_name = "M" } },
+                &.{},
+                null,
+            ) catch |err| {
+                try std.testing.expect(failing.has_induced_failure);
+                try std.testing.expect(err == error.OutOfMemory or err == error.HttpRequestFailed);
+                continue;
+            };
+            outcome.result.deinit();
+            outcome.continuation.deinit();
+            break;
+        }
+    }
+
+    // executeStepStreaming
+    {
+        const NoopCb = struct {
+            fn cb(_: ?*anyopaque, _: llm.types.StreamingChunk) void {}
+        };
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_idx });
+            const alloc = failing.allocator();
+            const mock_client = testing.MockHttpClient{
+                .allocator = alloc,
+                .expectations = &.{.{
+                    .expected_scheme = "https",
+                    .expected_host = "generativelanguage.googleapis.com",
+                    .expected_path = "/v1beta/interactions",
+                    .expected_query = "key=K",
+                    .expected_method = .POST,
+                    .expected_payload = "{\"model\":\"m\",\"input\":[],\"system_instruction\":null,\"previous_interaction_id\":null,\"generation_config\":{\"thinking_summaries\":\"auto\"},\"tools\":[],\"stream\":true}",
+                    .response_status = .ok,
+                    .response_body = stream_body,
+                }},
+            };
+            var prov = MakeProvider(testing.MockHttpClient).init(alloc, mock_client, "K") catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            defer prov.deinit();
+            const outcome = prov.provider().executeStepStreaming(
+                alloc,
+                .{ .model = .{ .id = "m", .display_name = "M" } },
+                &.{},
+                null,
+                NoopCb.cb,
+                null,
+            ) catch |err| {
+                try std.testing.expect(failing.has_induced_failure);
+                try std.testing.expect(err == error.OutOfMemory or err == error.HttpRequestFailed or err == error.BadResponse);
+                continue;
+            };
+            outcome.result.deinit();
+            outcome.continuation.deinit();
+            break;
+        }
+    }
 }
