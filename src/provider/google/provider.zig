@@ -295,7 +295,8 @@ fn MakeProvider(comptime ClientType: type) type {
                         const acc: *StepAccumulator = &step_accumulators.items[e.index];
                         acc.appendStep(e.delta) catch |err| return Helper.mapError(err);
 
-                        if (try acc.buildDelta(allocator, e.delta)) |t_delta| {
+                        if (try acc.buildDelta(allocator, e.delta)) |delta_val| {
+                            var t_delta = delta_val;
                             defer t_delta.deinit();
                             callback(callback_context, .{
                                 .event = .{
@@ -341,15 +342,11 @@ fn MakeProvider(comptime ClientType: type) type {
                         });
                     },
                     .tool_call => |*tc| {
-                        const json_parsed_args = std.json.parseFromSlice(std.json.Value, result_arena.allocator(), tc.arguments_json.written(), .{}) catch |err| {
+                        const json_parsed_args = std.json.parseFromSliceLeaky(std.json.Value, result_arena.allocator(), tc.arguments_json.written(), .{}) catch |err| {
                             if (err == error.OutOfMemory) return error.OutOfMemory;
                             return ProviderError.BadResponse;
                         };
-                        const function_arguments = api.FunctionArgument.parseFromJsonObject(result_arena.allocator(), json_parsed_args.value) catch |err| {
-                            if (err == error.OutOfMemory) return error.OutOfMemory;
-                            return ProviderError.BadResponse;
-                        };
-                        const parsed_args = converter.toArguments(result_arena.allocator(), function_arguments) catch |err| {
+                        const parsed_args = api.parseArgumentsFromJsonObject(result_arena.allocator(), json_parsed_args) catch |err| {
                             if (err == error.OutOfMemory) return error.OutOfMemory;
                             return ProviderError.BadResponse;
                         };

@@ -217,27 +217,26 @@ pub const Content = struct {
 };
 
 /// Represents an argument to a function call.
-pub const FunctionArgument = struct {
-    name: []const u8,
-    value: llm.types.Argument.Value,
+pub const FunctionArgument = llm.types.Argument;
 
-    pub fn parseFromJsonObject(allocator: std.mem.Allocator, source: std.json.Value) ![]const FunctionArgument {
-        var arguments: std.ArrayList(FunctionArgument) = .empty;
-        defer arguments.deinit(allocator);
-        var argument_iterator = source.object.iterator();
-        while (argument_iterator.next()) |arg| {
-            const key = arg.key_ptr.*;
-            const value = try jsonValueToArgumentValue(arg.value_ptr.*);
-            if (value) |v| {
-                try arguments.append(allocator, FunctionArgument{
-                    .name = key,
-                    .value = v,
-                });
-            }
+/// Parses a JSON object into a slice of `FunctionArgument` allocated inside `arena`.
+/// Keys and string values borrow from `source` and share its arena lifetime.
+pub fn parseArgumentsFromJsonObject(arena: std.mem.Allocator, source: std.json.Value) ![]const FunctionArgument {
+    if (source != .object) return error.UnexpectedToken;
+    var arguments: std.ArrayList(FunctionArgument) = .empty;
+    var argument_iterator = source.object.iterator();
+    while (argument_iterator.next()) |arg| {
+        const key = arg.key_ptr.*;
+        const value = try jsonValueToArgumentValue(arg.value_ptr.*);
+        if (value) |v| {
+            try arguments.append(arena, .{
+                .name = key,
+                .value = v,
+            });
         }
-        return try arguments.toOwnedSlice(allocator);
     }
-};
+    return try arguments.toOwnedSlice(arena);
+}
 
 /// Represents a request from the model to execute a function.
 pub const FunctionCall = struct {
@@ -245,12 +244,11 @@ pub const FunctionCall = struct {
     name: []const u8,
     arguments: []const FunctionArgument,
 
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !FunctionCall {
-        const id = try std.json.innerParseFromValue([]const u8, allocator, source.object.get("id") orelse return error.MissingField, options);
-        const name = try std.json.innerParseFromValue([]const u8, allocator, source.object.get("name") orelse return error.MissingField, options);
+    pub fn jsonParseFromValue(arena: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !FunctionCall {
+        const id = try std.json.innerParseFromValue([]const u8, arena, source.object.get("id") orelse return error.MissingField, options);
+        const name = try std.json.innerParseFromValue([]const u8, arena, source.object.get("name") orelse return error.MissingField, options);
         const arguments_value = source.object.get("arguments") orelse return error.MissingField;
         var arguments: std.ArrayList(FunctionArgument) = .empty;
-        errdefer arguments.deinit(allocator);
         var argument_iterator = arguments_value.object.iterator();
         while (argument_iterator.next()) |arg| {
             const key = arg.key_ptr.*;
@@ -259,16 +257,16 @@ pub const FunctionCall = struct {
             }
             const value = try jsonValueToArgumentValue(arg.value_ptr.*);
             if (value) |v| {
-                try arguments.append(allocator, FunctionArgument{
+                try arguments.append(arena, .{
                     .name = key,
                     .value = v,
                 });
             }
         }
-        return FunctionCall{
+        return .{
             .id = id,
             .name = name,
-            .arguments = arguments.items,
+            .arguments = try arguments.toOwnedSlice(arena),
         };
     }
 };
@@ -552,26 +550,26 @@ test "InteractionStreamEvent jsonParse interaction.completed" {
     try std.testing.expectEqualStrings("v1_abc123", interaction_event.interaction_completed.interaction.id);
 }
 
-test "FunctionArgument parseFromJsonObject" {
-    const allocator = std.testing.allocator;
+test "parseArgumentsFromJsonObject" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
     const payload = "{\"location\": \"San Francisco, CA\", \"date\": \"2026-06-28\"}";
-    const json_value = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{ .ignore_unknown_fields = true });
-    defer json_value.deinit();
-    const function_arguments = try FunctionArgument.parseFromJsonObject(allocator, json_value.value);
-    defer allocator.free(function_arguments);
+    const json_value = try std.json.parseFromSliceLeaky(std.json.Value, arena_alloc, payload, .{ .ignore_unknown_fields = true });
+    const function_arguments = try parseArgumentsFromJsonObject(arena_alloc, json_value);
     try std.testing.expectEqualStrings("location", function_arguments[0].name);
     try std.testing.expectEqualStrings("San Francisco, CA", function_arguments[0].value.string);
     try std.testing.expectEqualStrings("date", function_arguments[1].name);
     try std.testing.expectEqualStrings("2026-06-28", function_arguments[1].value.string);
 }
 
-test "FunctionArgument parseFromJsonObject with non-string values" {
-    const allocator = std.testing.allocator;
+test "parseArgumentsFromJsonObject with non-string values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
     const payload = "{\"zip_code\": 7302, \"active\": true, \"null_val\": null}";
-    const json_value = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{ .ignore_unknown_fields = true });
-    defer json_value.deinit();
-    const function_arguments = try FunctionArgument.parseFromJsonObject(allocator, json_value.value);
-    defer allocator.free(function_arguments);
+    const json_value = try std.json.parseFromSliceLeaky(std.json.Value, arena_alloc, payload, .{ .ignore_unknown_fields = true });
+    const function_arguments = try parseArgumentsFromJsonObject(arena_alloc, json_value);
 
     var found_zip = false;
     var found_active = false;
@@ -773,21 +771,21 @@ test "InteractionStreamEvent jsonParse unexpected event_type" {
     try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(InteractionStreamEvent, allocator, payload, .{ .ignore_unknown_fields = true }));
 }
 
-test "FunctionArgument parseFromJsonObject all value types" {
-    const allocator = std.testing.allocator;
-    var map = try std.json.ObjectMap.init(allocator, &.{}, &.{});
-    defer map.deinit(allocator);
+test "parseArgumentsFromJsonObject all value types" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+    var map = try std.json.ObjectMap.init(arena_alloc, &.{}, &.{});
 
-    try map.put(allocator, "str", .{ .string = "hello" });
-    try map.put(allocator, "num_str", .{ .number_string = "12345" });
-    try map.put(allocator, "int", .{ .integer = 42 });
-    try map.put(allocator, "flt", .{ .float = 3.14 });
-    try map.put(allocator, "bl", .{ .bool = true });
-    try map.put(allocator, "nl", .null);
+    try map.put(arena_alloc, "str", .{ .string = "hello" });
+    try map.put(arena_alloc, "num_str", .{ .number_string = "12345" });
+    try map.put(arena_alloc, "int", .{ .integer = 42 });
+    try map.put(arena_alloc, "flt", .{ .float = 3.14 });
+    try map.put(arena_alloc, "bl", .{ .bool = true });
+    try map.put(arena_alloc, "nl", .null);
 
     const val = std.json.Value{ .object = map };
-    const function_arguments = try FunctionArgument.parseFromJsonObject(allocator, val);
-    defer allocator.free(function_arguments);
+    const function_arguments = try parseArgumentsFromJsonObject(arena_alloc, val);
 
     try std.testing.expectEqual(5, function_arguments.len);
 

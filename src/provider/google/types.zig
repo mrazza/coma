@@ -16,20 +16,18 @@ pub const ListModelsResult = struct {
         .deinit = deinit,
     };
 
-    /// Initializes a new ListModelsResult by parsing the raw API response and returns a
-    /// pointer to the `llm.types.ListModelsResult` interface.
+    /// Initializes a new ListModelsResult backed by `parsed_response.arena`.
     pub fn init(allocator: Allocator, parsed_response: std.json.Parsed(api.ListModelsResponse)) !*llm.types.ListModelsResult {
+        var parsed = parsed_response;
+        const models = try converter.toModels(parsed.arena.allocator(), parsed.value.models);
         const self = try allocator.create(ListModelsResult);
-        errdefer allocator.destroy(self);
-        const models = try converter.toModels(allocator, parsed_response.value.models);
-        errdefer allocator.free(models);
         self.* = .{
             .interface = .{
                 .models = models,
                 .vtable = &vtable,
             },
             .allocator = allocator,
-            .parsed_response = parsed_response,
+            .parsed_response = parsed,
         };
 
         return &self.interface;
@@ -39,7 +37,6 @@ pub const ListModelsResult = struct {
     pub fn deinit(res: *llm.types.ListModelsResult) void {
         const self: *ListModelsResult = @fieldParentPtr("interface", res);
         const allocator = self.allocator;
-        allocator.free(self.interface.models);
         self.parsed_response.deinit();
         self.* = undefined;
         allocator.destroy(self);
@@ -47,13 +44,9 @@ pub const ListModelsResult = struct {
 };
 
 /// A Gemini-specific implementation of the `llm.types.StepResult` interface.
-/// Represents the result of an interaction step with the Gemini API.
+/// All derived slices and parsed strings live inside `parsed_response.arena`.
 pub const StepResult = struct {
     interface: llm.types.StepResult,
-    model_output: std.ArrayList(llm.types.ModelOutput),
-    thoughts: std.ArrayList(llm.types.Thought),
-    tool_calls: std.ArrayList(llm.types.ToolCall),
-
     allocator: std.mem.Allocator,
     parsed_response: std.json.Parsed(api.Interaction),
 
@@ -61,27 +54,21 @@ pub const StepResult = struct {
         .deinit = deinit,
     };
 
-    /// Initializes a new StepResult by parsing the raw interaction response and returns a
-    /// pointer to the `llm.types.StepResult` interface.
+    /// Initializes a new StepResult backed by `parsed_response.arena`.
     pub fn init(allocator: std.mem.Allocator, parsed_response: std.json.Parsed(api.Interaction)) !*llm.types.StepResult {
-        var model_output_list: std.ArrayList(llm.types.ModelOutput) = .empty;
-        errdefer model_output_list.deinit(allocator);
-        var thoughts_list: std.ArrayList(llm.types.Thought) = .empty;
-        errdefer thoughts_list.deinit(allocator);
-        var tool_calls_list: std.ArrayList(llm.types.ToolCall) = .empty;
-        errdefer {
-            for (tool_calls_list.items) |call| {
-                allocator.free(call.arguments);
-            }
-            tool_calls_list.deinit(allocator);
-        }
+        var parsed = parsed_response;
+        const arena = parsed.arena.allocator();
 
-        for (parsed_response.value.steps) |step| {
+        var model_output_list: std.ArrayList(llm.types.ModelOutput) = .empty;
+        var thoughts_list: std.ArrayList(llm.types.Thought) = .empty;
+        var tool_calls_list: std.ArrayList(llm.types.ToolCall) = .empty;
+
+        for (parsed.value.steps) |step| {
             switch (step) {
                 .model_output => |contents| {
                     for (contents) |content| {
                         if (content.text) |text| {
-                            try model_output_list.append(allocator, .{
+                            try model_output_list.append(arena, .{
                                 .text = text,
                             });
                         }
@@ -90,38 +77,36 @@ pub const StepResult = struct {
                 .thought => |thoughts| {
                     for (thoughts) |thought| {
                         if (thought.text) |text| {
-                            try thoughts_list.append(allocator, .{
+                            try thoughts_list.append(arena, .{
                                 .text = text,
                             });
                         }
                     }
                 },
                 .function_call => |call| {
-                    const arguments = try converter.toArguments(allocator, call.arguments);
-                    errdefer allocator.free(arguments);
-                    try tool_calls_list.append(allocator, .{
+                    try tool_calls_list.append(arena, .{
                         .id = call.id,
                         .name = call.name,
-                        .arguments = arguments,
+                        .arguments = call.arguments,
                     });
                 },
             }
         }
 
+        const model_output = try model_output_list.toOwnedSlice(arena);
+        const thoughts = try thoughts_list.toOwnedSlice(arena);
+        const tool_calls = try tool_calls_list.toOwnedSlice(arena);
+
         const self = try allocator.create(StepResult);
-        errdefer allocator.destroy(self);
         self.* = .{
             .interface = .{
-                .model_output = model_output_list.items,
-                .thoughts = thoughts_list.items,
-                .tool_calls = tool_calls_list.items,
+                .model_output = model_output,
+                .thoughts = thoughts,
+                .tool_calls = tool_calls,
                 .vtable = &vtable,
             },
-            .model_output = model_output_list,
-            .thoughts = thoughts_list,
-            .tool_calls = tool_calls_list,
             .allocator = allocator,
-            .parsed_response = parsed_response,
+            .parsed_response = parsed,
         };
 
         return &self.interface;
@@ -131,12 +116,6 @@ pub const StepResult = struct {
     pub fn deinit(res: *llm.types.StepResult) void {
         const self: *StepResult = @fieldParentPtr("interface", res);
         const allocator = self.allocator;
-        self.model_output.deinit(allocator);
-        self.thoughts.deinit(allocator);
-        for (self.tool_calls.items) |call| {
-            allocator.free(call.arguments);
-        }
-        self.tool_calls.deinit(allocator);
         self.parsed_response.deinit();
         self.* = undefined;
         allocator.destroy(self);
