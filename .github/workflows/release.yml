@@ -1,15 +1,39 @@
 name: Release
 
 on:
+  push:
+    branches:
+      - main
   release:
     types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name || 'nightly' }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 permissions:
   contents: read
 
 jobs:
+  test:
+    name: Run Zig Tests
+    if: github.event_name != 'release' || github.event.release.tag_name != 'nightly'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+
+      - name: Run tests
+        run: zig build test --summary all --test-timeout 30s
+
   build:
     name: Build (${{ matrix.asset_name }})
+    needs: test
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -89,11 +113,39 @@ jobs:
         working-directory: dist
         run: sha256sum *.tar.gz *.zip > checksums.txt
 
-      - name: Upload assets to release
+      - name: Publish or upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.event.release.tag_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_NAME: ${{ github.event.release.tag_name || 'nightly' }}
+          SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          gh release upload "$TAG_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber
+          if [ "$EVENT_NAME" = "release" ]; then
+            gh release upload "$TAG_NAME" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            SHORT_SHA="${SHA:0:7}"
+            NOTES=$(printf 'Rolling build from `%s` (`%s`).' "$REF_NAME" "$SHORT_SHA")
+            if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG_NAME" \
+                -f sha="$SHA" \
+                -F force=true
+              gh release edit "$TAG_NAME" \
+                --repo "$GITHUB_REPOSITORY" \
+                --prerelease \
+                --title "Nightly" \
+                --notes "$NOTES"
+              gh release upload "$TAG_NAME" dist/* \
+                --repo "$GITHUB_REPOSITORY" \
+                --clobber
+            else
+              gh release create "$TAG_NAME" dist/* \
+                --repo "$GITHUB_REPOSITORY" \
+                --target "$SHA" \
+                --prerelease \
+                --title "Nightly" \
+                --notes "$NOTES"
+            fi
+          fi
