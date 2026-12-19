@@ -244,10 +244,12 @@ fn executeTurnInternal(self: *Session, turn: types.Turn, callback_context: ?*Str
                 }
             }
         } else {
+            errdefer step_result.deinit();
+            const owned_intermediate = try intermediate_results.toOwnedSlice(allocator);
             return .{
                 .allocator = allocator,
                 .final_step = step_result,
-                .intermediate_steps = try intermediate_results.toOwnedSlice(allocator),
+                .intermediate_steps = owned_intermediate,
             };
         }
     }
@@ -1226,4 +1228,98 @@ test "Session.init cleans up cleanly on any allocation failure" {
         Helper.testInit,
         .{ std.testing.io, &tool },
     );
+}
+
+test "Session.executeTurn cleans up final_step when intermediate_results.toOwnedSlice OOMs" {
+    const base_alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const OwnedStep = struct {
+        interface: llm.types.StepResult,
+        allocator: Allocator,
+
+        const vtable: llm.types.StepResult.VTable = .{
+            .deinit = deinitImpl,
+        };
+
+        fn init(alloc: Allocator, output: []const llm.types.ModelOutput, calls: []const llm.types.ToolCall) !*llm.types.StepResult {
+            const self = try alloc.create(@This());
+            self.* = .{
+                .interface = .{
+                    .model_output = output,
+                    .thoughts = &.{},
+                    .tool_calls = calls,
+                    .vtable = &vtable,
+                },
+                .allocator = alloc,
+            };
+            return &self.interface;
+        }
+
+        fn deinitImpl(res: *llm.types.StepResult) void {
+            const self: *@This() = @fieldParentPtr("interface", res);
+            self.allocator.destroy(self);
+        }
+    };
+
+    const tool = Tool.fromFn(.{
+        .name = "noop",
+        .description = "Noop tool",
+        .parameters = &.{},
+    }, struct {
+        fn run(alloc: Allocator) ![]const u8 {
+            return alloc.dupe(u8, "ok");
+        }
+    }.run);
+
+    var fail_idx: usize = 0;
+    while (true) : (fail_idx += 1) {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_idx });
+        const alloc = failing.allocator();
+
+        const tool_calls = [_]llm.types.ToolCall{
+            .{ .id = "tc-1", .name = "noop", .arguments = &.{} },
+        };
+        const step1 = OwnedStep.init(alloc, &.{}, &tool_calls) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        const step2 = OwnedStep.init(alloc, &.{.{ .text = "done" }}, &.{}) catch |err| {
+            step1.deinit();
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+
+        var mock_provider = testing.MockProvider{};
+        defer mock_provider.deinit();
+        const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
+            .{ .result = step1, .continuation = testing.MockProvider.stepContinuation() },
+            .{ .result = step2, .continuation = testing.MockProvider.stepContinuation() },
+        };
+        mock_provider.execute_step_results = &outcomes;
+
+        var session = Session.init(alloc, io, mock_provider.provider(), .{
+            .model = .{ .id = "m", .display_name = "M" },
+            .tools = &.{&tool},
+        }) catch |err| {
+            step1.deinit();
+            step2.deinit();
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer session.deinit();
+
+        var turn_res = session.executeTurn(.{ .prompt = "hi" }) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            if (mock_provider.execute_step_calls == 0) {
+                step1.deinit();
+                step2.deinit();
+            } else if (mock_provider.execute_step_calls == 1) {
+                step2.deinit();
+            }
+            continue;
+        };
+        turn_res.deinit();
+        break;
+    }
 }

@@ -75,10 +75,10 @@ fn agentThoughtChunk(session_id: shared_api.SessionId, thought: llm.types.Though
 
 /// Constructs an `AgentNotification` for a tool call update chunk.
 ///
-/// - `allocator`: Allocator used to JSON-serialize the tool call arguments into `rawInput`.
+/// - `arena`: Arena allocator used to JSON-serialize the tool call arguments into `rawInput`.
 /// - `session_id`: The ID of the active session receiving the update.
 /// - `tool_call_delta`: The tool call delta payload containing tool ID, name, and arguments.
-fn agentToolCallUpdate(allocator: Allocator, session_id: shared_api.SessionId, tool_call_delta: llm.types.ToolCallDelta) !agent_api.AgentNotification {
+fn agentToolCallUpdate(arena: Allocator, session_id: shared_api.SessionId, tool_call_delta: llm.types.ToolCallDelta) !agent_api.AgentNotification {
     return .{
         .method = .session_update,
         .params = .{
@@ -90,7 +90,7 @@ fn agentToolCallUpdate(allocator: Allocator, session_id: shared_api.SessionId, t
                         .title = tool_call_delta.name,
                         .name = tool_call_delta.name,
                         .status = .in_progress,
-                        .rawInput = try common.json.stringifyAlloc(allocator, tool_call_delta.arguments, .{}),
+                        .rawInput = try common.json.stringifyAlloc(arena, tool_call_delta.arguments, .{}),
                         .rawOutput = null,
                     },
                 },
@@ -126,17 +126,17 @@ fn agentToolResult(session_id: shared_api.SessionId, tool_result: llm.types.Tool
 
 /// Converts a `StreamingChunk` into an optional `AgentNotification`.
 ///
-/// - `allocator`: Allocator to use when producing this chunk.
+/// - `arena`: Arena allocator used for temporary fields (such as serialized `rawInput`).
 /// - `session_id`: The ID of the active session receiving the update.
 /// - `chunk`: The streaming chunk from the agent layer to convert.
-pub fn streamingChunkToNotification(allocator: Allocator, session_id: shared_api.SessionId, chunk: agent.types.StreamingChunk) !?agent_api.AgentNotification {
+pub fn streamingChunkToNotification(arena: Allocator, session_id: shared_api.SessionId, chunk: agent.types.StreamingChunk) !?agent_api.AgentNotification {
     switch (chunk) {
         .model_chunk => {
             const delta = extractDelta(chunk) orelse return null;
             return switch (delta) {
                 .model_output => |model_output| agentMessageChunk(session_id, model_output),
                 .thought => |thought| agentThoughtChunk(session_id, thought),
-                .tool_call => |tool_call| try agentToolCallUpdate(allocator, session_id, tool_call),
+                .tool_call => |tool_call| try agentToolCallUpdate(arena, session_id, tool_call),
             };
         },
         .tool_result => |tool_result| {
