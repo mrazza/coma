@@ -72,13 +72,13 @@ fn writeInternal(self: *JsonRpcWriter, payload: []const u8, options: Options) !v
     if (options.use_headers) {
         var header_buf: [64]u8 = undefined;
         const header = try std.fmt.bufPrint(&header_buf, "Content-Length: {d}\r\n\r\n", .{payload.len});
-        _ = try self.writer.write(header);
-        _ = try self.writer.write(payload);
+        try self.writer.writeAll(header);
+        try self.writer.writeAll(payload);
     } else {
-        _ = try self.writer.write(payload);
-        _ = try self.writer.write("\n");
+        try self.writer.writeAll(payload);
+        try self.writer.writeAll("\n");
     }
-    _ = try self.writer.flush();
+    try self.writer.flush();
 }
 
 test writeJsonObject {
@@ -198,4 +198,85 @@ test "writeJsonObject - consecutive calls with headers" {
         "Content-Length: 46\r\n\r\n{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1}" ++
         "Content-Length: 47\r\n\r\n{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"id\":2}";
     try std.testing.expectEqualStrings(expected, buffer.written());
+}
+
+test "writeRawMessage - handles short writes" {
+    const allocator = std.testing.allocator;
+
+    const ShortSink = struct {
+        out: std.ArrayList(u8) = .empty,
+        allocator: Allocator,
+        writer_buf: [4]u8 = undefined,
+        interface: Io.Writer,
+        drain_calls: usize = 0,
+
+        fn init(alloc: Allocator) @This() {
+            var self: @This() = .{
+                .allocator = alloc,
+                .interface = undefined,
+            };
+            self.interface = .{
+                .vtable = &.{
+                    .drain = drain,
+                },
+                .buffer = &self.writer_buf,
+            };
+            return self;
+        }
+
+        fn deinit(self: *@This()) void {
+            self.out.deinit(self.allocator);
+        }
+
+        fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("interface", w);
+            self.drain_calls += 1;
+            if (w.end > 0) {
+                self.out.appendSlice(self.allocator, w.buffer[0..w.end]) catch return error.WriteFailed;
+                w.end = 0;
+            }
+            const max_chunk: usize = 3;
+            for (data[0 .. data.len - 1]) |slice| {
+                if (slice.len == 0) continue;
+                const n = @min(slice.len, max_chunk);
+                self.out.appendSlice(self.allocator, slice[0..n]) catch return error.WriteFailed;
+                return n;
+            }
+            const last = data[data.len - 1];
+            if (splat > 0 and last.len > 0) {
+                const n = @min(last.len, max_chunk);
+                self.out.appendSlice(self.allocator, last[0..n]) catch return error.WriteFailed;
+                return n;
+            }
+            return 0;
+        }
+    };
+
+    const payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}";
+
+    // Without headers
+    {
+        var sink = ShortSink.init(allocator);
+        defer sink.deinit();
+
+        var writer = JsonRpcWriter.init(allocator, &sink.interface);
+        defer writer.deinit();
+
+        try writer.writeRawMessage(std.testing.io, payload, .{ .use_headers = false });
+        try std.testing.expect(sink.drain_calls > 1);
+        try std.testing.expectEqualStrings(payload ++ "\n", sink.out.items);
+    }
+
+    // With headers
+    {
+        var sink = ShortSink.init(allocator);
+        defer sink.deinit();
+
+        var writer = JsonRpcWriter.init(allocator, &sink.interface);
+        defer writer.deinit();
+
+        try writer.writeRawMessage(std.testing.io, payload, .{ .use_headers = true });
+        try std.testing.expect(sink.drain_calls > 1);
+        try std.testing.expectEqualStrings("Content-Length: 46\r\n\r\n" ++ payload, sink.out.items);
+    }
 }

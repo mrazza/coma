@@ -11,8 +11,8 @@ const agent_api = @import("agent_api.zig");
 const client_api = @import("client_api.zig");
 const shared_api = @import("shared_api.zig");
 const converter = @import("converter.zig");
-const JsonRpcReader = @import("json_rpc/JsonRpcReader.zig");
-const JsonRpcWriter = @import("json_rpc/JsonRpcWriter.zig");
+const JsonRpcReader = common.json_rpc.JsonRpcReader;
+const JsonRpcWriter = common.json_rpc.JsonRpcWriter;
 const SessionStorage = @import("SessionStorage.zig");
 
 /// ACP server configuration.
