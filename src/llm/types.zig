@@ -159,7 +159,10 @@ pub const Step = union(enum) {
     tool_result: ToolResult,
 };
 
-/// Represents the result of a tool call execution.
+/// Borrowed view of the result of a tool call execution.
+///
+/// This is a passive data type with no ownership semantics. Owned instances are
+/// wrapped in `OwnedToolResult`.
 pub const ToolResult = struct {
     /// The name of the tool that was executed.
     tool_name: []const u8,
@@ -167,14 +170,16 @@ pub const ToolResult = struct {
     id: []const u8,
     /// The output or result of the tool execution as a string.
     result: []const u8,
+};
 
+/// Owning handle for a heap-allocated `ToolResult`.
+pub const OwnedToolResult = struct {
     allocator: Allocator,
+    value: ToolResult,
 
-    /// Initializes a new Agent-managed ToolResult and returns a reference to it via `llm.types.ToolResult`.
-    ///
-    /// This method duplicates `tool_name`, `id`, and `result` using the provided `allocator` and memory
-    /// must be released via `deinit()`.
-    pub fn init(allocator: Allocator, tool_name: []const u8, id: []const u8, result: []const u8) !ToolResult {
+    /// Duplicates `tool_name`, `id`, and `result` using `allocator`.
+    /// Release memory via `deinit()`.
+    pub fn init(allocator: Allocator, tool_name: []const u8, id: []const u8, result: []const u8) Allocator.Error!OwnedToolResult {
         const dupe_tool_name = try allocator.dupe(u8, tool_name);
         errdefer allocator.free(dupe_tool_name);
         const dupe_id = try allocator.dupe(u8, id);
@@ -183,39 +188,39 @@ pub const ToolResult = struct {
         errdefer allocator.free(dupe_result);
 
         return .{
-            .tool_name = dupe_tool_name,
-            .id = dupe_id,
-            .result = dupe_result,
             .allocator = allocator,
+            .value = .{
+                .tool_name = dupe_tool_name,
+                .id = dupe_id,
+                .result = dupe_result,
+            },
         };
     }
 
-    /// Initializes a new Agent-managed ToolResult and returns a reference to it via `llm.types.ToolResult`.
-    ///
-    /// This method duplicates `tool_name`, and `id` using the provided allocator but takes ownership of `result`.
-    /// Memory must be released via `deinit()` and `result` must have been allocated with the same allocator
-    /// passed to this function.
-    pub fn initTakingResultOwnership(allocator: Allocator, tool_name: []const u8, id: []const u8, result: []const u8) !ToolResult {
+    /// Duplicates `tool_name` and `id` using `allocator`, taking ownership of `result`.
+    /// `result` must have been allocated with the same `allocator`.
+    /// Release memory via `deinit()`.
+    pub fn initTakingResultOwnership(allocator: Allocator, tool_name: []const u8, id: []const u8, result: []const u8) Allocator.Error!OwnedToolResult {
         const dupe_tool_name = try allocator.dupe(u8, tool_name);
         errdefer allocator.free(dupe_tool_name);
         const dupe_id = try allocator.dupe(u8, id);
         errdefer allocator.free(dupe_id);
 
         return .{
-            .tool_name = dupe_tool_name,
-            .id = dupe_id,
-            .result = result,
             .allocator = allocator,
+            .value = .{
+                .tool_name = dupe_tool_name,
+                .id = dupe_id,
+                .result = result,
+            },
         };
     }
 
-    /// Deinitializes the ToolResult and frees all associated memory.
-    ///
-    /// This method must be called exactly once for each ToolResult when it is no longer needed.
-    pub fn deinit(self: *ToolResult) void {
-        self.allocator.free(self.tool_name);
-        self.allocator.free(self.id);
-        self.allocator.free(self.result);
+    /// Frees all memory owned by this `OwnedToolResult`.
+    pub fn deinit(self: *OwnedToolResult) void {
+        self.allocator.free(self.value.tool_name);
+        self.allocator.free(self.value.id);
+        self.allocator.free(self.value.result);
         self.* = undefined;
     }
 };

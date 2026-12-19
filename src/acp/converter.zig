@@ -260,7 +260,6 @@ test "agentToolCallUpdate and agentToolResult build expected notifications" {
         .id = "tc-1",
         .tool_name = "list_dir",
         .result = "file1.txt\nfile2.txt",
-        .allocator = allocator,
     });
     const tr_update = tool_result_notif.params.session_update.update.tool_call_update;
     try std.testing.expectEqualStrings("tc-1", tr_update.toolCallId);
@@ -347,7 +346,6 @@ test "streamingChunkToNotification converts streaming chunks correctly" {
             .id = "tc-99",
             .tool_name = "grep_search",
             .result = "match found",
-            .allocator = arena.allocator(),
         },
     };
 

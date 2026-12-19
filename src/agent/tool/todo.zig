@@ -67,9 +67,9 @@ test "Todo tool update content" {
     var result = try Tool.execute(testing_allocator, io, &session_state, "call_1", args);
     defer result.deinit();
 
-    try std.testing.expectEqualStrings("write_todo", result.tool_name);
-    try std.testing.expectEqualStrings("call_1", result.id);
-    try std.testing.expectEqualStrings("Todo list updated.", result.result);
+    try std.testing.expectEqualStrings("write_todo", result.value.tool_name);
+    try std.testing.expectEqualStrings("call_1", result.value.id);
+    try std.testing.expectEqualStrings("Todo list updated.", result.value.result);
 
     const injected = try session_state.getInjectedContext(testing_allocator, &Tool);
     defer if (injected) |ctx| testing_allocator.free(ctx);
@@ -107,7 +107,7 @@ test "Todo tool clear content with empty string" {
     var clear_res = try Tool.execute(testing_allocator, io, &session_state, "call_2", clear_args);
     defer clear_res.deinit();
 
-    try std.testing.expectEqualStrings("Todo list cleared.", clear_res.result);
+    try std.testing.expectEqualStrings("Todo list cleared.", clear_res.value.result);
     try std.testing.expectEqual(null, try session_state.getInjectedContext(testing_allocator, &Tool));
 }
 
@@ -139,7 +139,7 @@ test "Todo tool overwrite existing content" {
     var res2 = try Tool.execute(testing_allocator, io, &session_state, "call_2", args2);
     defer res2.deinit();
 
-    try std.testing.expectEqualStrings("Todo list updated.", res2.result);
+    try std.testing.expectEqualStrings("Todo list updated.", res2.value.result);
     const updated = (try session_state.getInjectedContext(testing_allocator, &Tool)).?;
     defer testing_allocator.free(updated);
     try std.testing.expectEqualStrings("Overwritten todo list", updated);

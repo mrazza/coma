@@ -8,7 +8,7 @@ const ToolCallContext = @import("ToolCallContext.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Argument = llm.types.Argument;
-const ToolResult = llm.types.ToolResult;
+const OwnedToolResult = llm.types.OwnedToolResult;
 
 pub const BuiltIn = @import("tool/root.zig");
 
@@ -80,13 +80,13 @@ pub const VTable = struct {
 /// `args` is the list of arguments to pass to the tool function. All required arguments must be present.
 /// Order is not relevant. Unexpected arguments are ignored.
 ///
-/// Returns a `ToolResult` containing the result of the tool call. The caller is responsible
-/// for freeing the `ToolResult` by calling `deinit()`.
-pub fn execute(self: *const Tool, allocator: Allocator, io: Io, session_state: *SessionState, id: []const u8, args: []const Argument) CallError!ToolResult {
+/// Returns an `OwnedToolResult` containing the result of the tool call. The caller is responsible
+/// for freeing the `OwnedToolResult` by calling `deinit()`.
+pub fn execute(self: *const Tool, allocator: Allocator, io: Io, session_state: *SessionState, id: []const u8, args: []const Argument) CallError!OwnedToolResult {
     const call_ctx: ToolCallContext = .{ .tool = self, .session_state = session_state };
     const result = try self.vtable.execute(self, allocator, io, call_ctx, args);
     errdefer allocator.free(result);
-    return ToolResult.initTakingResultOwnership(allocator, self.descriptor.name, id, result);
+    return OwnedToolResult.initTakingResultOwnership(allocator, self.descriptor.name, id, result);
 }
 
 /// Wraps an execution function into a `ToolExecuteFn` suitable for a `Tool.VTable`.
@@ -400,9 +400,9 @@ test fromFn {
     var result = try tool.execute(allocator, io, &session_state, "123", &args);
     defer result.deinit();
 
-    try std.testing.expectEqualStrings("example_function", result.tool_name);
-    try std.testing.expectEqualStrings("123", result.id);
-    try std.testing.expectEqualStrings("12hello", result.result);
+    try std.testing.expectEqualStrings("example_function", result.value.tool_name);
+    try std.testing.expectEqualStrings("123", result.value.id);
+    try std.testing.expectEqualStrings("12hello", result.value.result);
 }
 
 test "stateful tool with @fieldParentPtr" {
@@ -458,9 +458,9 @@ test "stateful tool with @fieldParentPtr" {
     var result = try stateful_tool.tool.execute(allocator, io, &session_state, "123", &args);
     defer result.deinit();
 
-    try std.testing.expectEqualStrings("example_context_function", result.tool_name);
-    try std.testing.expectEqualStrings("123", result.id);
-    try std.testing.expectEqualStrings("ctx-12hello", result.result);
+    try std.testing.expectEqualStrings("example_context_function", result.value.tool_name);
+    try std.testing.expectEqualStrings("123", result.value.id);
+    try std.testing.expectEqualStrings("ctx-12hello", result.value.result);
 }
 
 test "makeExecuteFn - ExpectedFunctionOrPointer" {
@@ -687,9 +687,9 @@ test execute {
     var result = try tool.execute(testing_allocator, io, &session_state, "id", args);
     defer result.deinit();
 
-    try std.testing.expectEqualStrings("test_tool", result.tool_name);
-    try std.testing.expectEqualStrings("id", result.id);
-    try std.testing.expectEqualStrings("value", result.result);
+    try std.testing.expectEqualStrings("test_tool", result.value.tool_name);
+    try std.testing.expectEqualStrings("id", result.value.id);
+    try std.testing.expectEqualStrings("value", result.value.result);
 }
 
 test "execute - unknown argument" {
@@ -761,7 +761,7 @@ test "execute - extra argument ignored" {
     };
     var result = try tool.execute(testing_allocator, io, &session_state, "id", args);
     defer result.deinit();
-    try std.testing.expectEqualStrings("value1", result.result);
+    try std.testing.expectEqualStrings("value1", result.value.result);
 }
 
 test "execute - missing required argument" {
@@ -821,9 +821,9 @@ test "execute - missing optional argument" {
     var result = try tool.execute(testing_allocator, io, &session_state, "id", args);
     defer result.deinit();
 
-    try std.testing.expectEqualStrings("test_tool", result.tool_name);
-    try std.testing.expectEqualStrings("id", result.id);
-    try std.testing.expectEqualStrings("default", result.result);
+    try std.testing.expectEqualStrings("test_tool", result.value.tool_name);
+    try std.testing.expectEqualStrings("id", result.value.id);
+    try std.testing.expectEqualStrings("default", result.value.result);
 }
 
 test "execute - optional argument provided" {
@@ -857,9 +857,9 @@ test "execute - optional argument provided" {
     var result = try tool.execute(testing_allocator, io, &session_state, "id", args);
     defer result.deinit();
 
-    try std.testing.expectEqualStrings("test_tool", result.tool_name);
-    try std.testing.expectEqualStrings("id", result.id);
-    try std.testing.expectEqualStrings("provided", result.result);
+    try std.testing.expectEqualStrings("test_tool", result.value.tool_name);
+    try std.testing.expectEqualStrings("id", result.value.id);
+    try std.testing.expectEqualStrings("provided", result.value.result);
 }
 
 test "execute - argument type mismatch" {
@@ -927,9 +927,9 @@ test "execute - no Allocator parameter" {
     var result = try tool.execute(allocator, io, &session_state, "abc", &args);
     defer result.deinit();
 
-    try std.testing.expectEqualStrings("no_allocator_func", result.tool_name);
-    try std.testing.expectEqualStrings("abc", result.id);
-    try std.testing.expectEqualStrings("hello", result.result);
+    try std.testing.expectEqualStrings("no_allocator_func", result.value.tool_name);
+    try std.testing.expectEqualStrings("abc", result.value.id);
+    try std.testing.expectEqualStrings("hello", result.value.result);
 }
 
 test "execute - Allocator as middle/last parameter" {
@@ -971,9 +971,9 @@ test "execute - Allocator as middle/last parameter" {
     var result = try tool.execute(allocator, io, &session_state, "xyz", &args);
     defer result.deinit();
 
-    try std.testing.expectEqualStrings("middle_last_allocator_func", result.tool_name);
-    try std.testing.expectEqualStrings("xyz", result.id);
-    try std.testing.expectEqualStrings("middle-99-test", result.result);
+    try std.testing.expectEqualStrings("middle_last_allocator_func", result.value.tool_name);
+    try std.testing.expectEqualStrings("xyz", result.value.id);
+    try std.testing.expectEqualStrings("middle-99-test", result.value.result);
 }
 
 test "execute - multiple Allocator parameters" {
@@ -1009,9 +1009,9 @@ test "execute - multiple Allocator parameters" {
     var result = try tool.execute(allocator, io, &session_state, "multi", &args);
     defer result.deinit();
 
-    try std.testing.expectEqualStrings("multi_allocator_func", result.tool_name);
-    try std.testing.expectEqualStrings("multi", result.id);
-    try std.testing.expectEqualStrings("multi-7", result.result);
+    try std.testing.expectEqualStrings("multi_allocator_func", result.value.tool_name);
+    try std.testing.expectEqualStrings("multi", result.value.id);
+    try std.testing.expectEqualStrings("multi-7", result.value.result);
 }
 
 test "execute - Io parameter" {
@@ -1047,9 +1047,9 @@ test "execute - Io parameter" {
     var result = try tool.execute(allocator, io, &session_state, "io-test", &args);
     defer result.deinit();
 
-    try std.testing.expectEqualStrings("io_func", result.tool_name);
-    try std.testing.expectEqualStrings("io-test", result.id);
-    try std.testing.expectEqualStrings("io-test", result.result);
+    try std.testing.expectEqualStrings("io_func", result.value.tool_name);
+    try std.testing.expectEqualStrings("io-test", result.value.id);
+    try std.testing.expectEqualStrings("io-test", result.value.result);
 }
 
 test "execute - multiple Io parameters" {
@@ -1086,9 +1086,9 @@ test "execute - multiple Io parameters" {
     var result = try tool.execute(allocator, io, &session_state, "multi-io", &args);
     defer result.deinit();
 
-    try std.testing.expectEqualStrings("multi_io_func", result.tool_name);
-    try std.testing.expectEqualStrings("multi-io", result.id);
-    try std.testing.expectEqualStrings("multi-io-77", result.result);
+    try std.testing.expectEqualStrings("multi_io_func", result.value.tool_name);
+    try std.testing.expectEqualStrings("multi-io", result.value.id);
+    try std.testing.expectEqualStrings("multi-io-77", result.value.result);
 }
 
 test "execute - inject *const Tool with wrapExecute" {
@@ -1116,7 +1116,7 @@ test "execute - inject *const Tool with wrapExecute" {
     };
     var res = try tool.execute(allocator, io, &session_state, "id", &.{});
     defer res.deinit();
-    try std.testing.expectEqualStrings("tool_ptr_test", res.result);
+    try std.testing.expectEqualStrings("tool_ptr_test", res.value.result);
 }
 
 test "execute with ToolCallContext" {
@@ -1162,16 +1162,16 @@ test "execute with ToolCallContext" {
     const tool_inc = fromFn(tool_descriptor, tool_impl.increment);
     var res1 = try tool_inc.execute(allocator, io, &session_state, "id1", &args);
     defer res1.deinit();
-    try std.testing.expectEqualStrings("Count: 5", res1.result);
+    try std.testing.expectEqualStrings("Count: 5", res1.value.result);
 
     var res2 = try tool_inc.execute(allocator, io, &session_state, "id2", &args);
     defer res2.deinit();
-    try std.testing.expectEqualStrings("Count: 10", res2.result);
+    try std.testing.expectEqualStrings("Count: 10", res2.value.result);
 
     const tool_read = fromFn(tool_descriptor, tool_impl.read_const);
     var res3 = try tool_read.execute(allocator, io, &session_state, "id3", &args);
     defer res3.deinit();
-    try std.testing.expectEqualStrings("ConstCount: 15", res3.result);
+    try std.testing.expectEqualStrings("ConstCount: 15", res3.value.result);
 }
 
 test "custom VTable implementation" {
@@ -1228,7 +1228,7 @@ test "custom VTable implementation" {
     defer res.deinit();
 
     try std.testing.expectEqual(@as(usize, 1), calls.load(.monotonic));
-    try std.testing.expectEqualStrings("custom vtable called", res.result);
+    try std.testing.expectEqualStrings("custom vtable called", res.value.result);
 
     try std.testing.expect(!deinited);
     custom.tool.deinit();
