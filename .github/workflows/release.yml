@@ -46,6 +46,8 @@ jobs:
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
+        with:
+          use-cache: false
 
       - name: Build binary
         run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
@@ -90,7 +92,8 @@ jobs:
       - name: Upload assets to release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
         run: |
-          gh release upload "${{ github.event.release.tag_name }}" dist/* \
-            --repo "${{ github.repository }}" \
+          gh release upload "$TAG_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
             --clobber
