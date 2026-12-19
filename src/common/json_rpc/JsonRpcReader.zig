@@ -32,11 +32,20 @@ pub fn deinit(self: *JsonRpcReader) void {
     self.read_buffer.deinit();
 }
 
-/// Reads the next raw JSON-RPC message from the stream and returns it as a raw byte slice.
+/// Reads the next raw JSON-RPC message from the stream and returns it as a raw byte slice
+/// allocated with `self.allocator`.
 ///
 /// The returned slice must be freed by the caller.
 pub fn readRawMessage(self: *JsonRpcReader) ![]const u8 {
-    return self.allocator.dupe(u8, try self.readRawMessageInternal());
+    return self.readRawMessageAlloc(self.allocator);
+}
+
+/// Reads the next raw JSON-RPC message from the stream and returns it as a raw byte slice
+/// allocated with `allocator`.
+///
+/// The returned slice must be freed by the caller using `allocator`.
+pub fn readRawMessageAlloc(self: *JsonRpcReader, allocator: Allocator) ![]u8 {
+    return allocator.dupe(u8, try self.readRawMessageInternal());
 }
 
 /// Reads the next JSON-RPC message from the stream and parses it as an ObjectType.
@@ -48,8 +57,8 @@ pub fn readJsonObject(self: *JsonRpcReader, ObjectType: type) !std.json.Parsed(O
 }
 
 fn streamLine(self: *JsonRpcReader) ![]const u8 {
+    self.read_buffer.clearRetainingCapacity();
     const line_length = self.reader.streamDelimiter(&self.read_buffer.writer, '\n');
-    defer self.read_buffer.clearRetainingCapacity();
     if (line_length) |_| {
         self.reader.toss(1);
     } else |err| switch (err) {
@@ -84,8 +93,8 @@ fn readRawMessageInternal(self: *JsonRpcReader) ![]const u8 {
             }
         }
 
+        self.read_buffer.clearRetainingCapacity();
         try self.reader.streamExact(&self.read_buffer.writer, content_length);
-        defer self.read_buffer.clearRetainingCapacity();
         return self.read_buffer.written();
     } else {
         return line;
@@ -236,6 +245,50 @@ test readRawMessage {
 
         try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", msg1);
         try std.testing.expectError(error.EndOfStream, reader.readRawMessage());
+    }
+}
+
+test readRawMessageAlloc {
+    // Allocate into a caller-supplied FixedBufferAllocator distinct from reader's allocator.
+    {
+        const input =
+            \\{"jsonrpc":"2.0","id":1,"method":"initialize"}
+            \\Content-Length: 46
+            \\
+            \\{"jsonrpc":"2.0","id":2,"method":"initialize"}
+        ;
+        var r = std.Io.Reader.fixed(input);
+        var reader: JsonRpcReader = .init(std.testing.allocator, &r);
+        defer reader.deinit();
+
+        var caller_buf: [256]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&caller_buf);
+
+        const msg1 = try reader.readRawMessageAlloc(fba.allocator());
+        const msg2 = try reader.readRawMessageAlloc(fba.allocator());
+
+        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", msg1);
+        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}", msg2);
+        try std.testing.expectEqual(msg1.len + msg2.len, fba.end_index);
+        try std.testing.expectError(error.EndOfStream, reader.readRawMessageAlloc(fba.allocator()));
+    }
+
+    // Allocate into std.testing.allocator while reader uses a separate FixedBufferAllocator.
+    {
+        const input =
+            \\{"jsonrpc":"2.0","id":3,"method":"ping"}
+        ;
+        var reader_buf: [512]u8 = undefined;
+        var reader_fba = std.heap.FixedBufferAllocator.init(&reader_buf);
+
+        var r = std.Io.Reader.fixed(input);
+        var reader: JsonRpcReader = .init(reader_fba.allocator(), &r);
+        defer reader.deinit();
+
+        const msg = try reader.readRawMessageAlloc(std.testing.allocator);
+        defer std.testing.allocator.free(msg);
+
+        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}", msg);
     }
 }
 
