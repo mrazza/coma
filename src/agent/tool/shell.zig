@@ -306,10 +306,10 @@ test "Shell tool default shell execution" {
     var result = try tool.execute(testing_allocator, io, &session_state, "call_default", args);
     defer result.deinit();
 
-    try std.testing.expectEqualStrings("shell", result.tool_name);
-    try std.testing.expectEqualStrings("call_default", result.id);
+    try std.testing.expectEqualStrings("shell", result.value.tool_name);
+    try std.testing.expectEqualStrings("call_default", result.value.id);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
@@ -335,10 +335,10 @@ test "Shell tool stdout execution" {
     var result = try tool.execute(testing_allocator, io, &session_state, "call_1", args);
     defer result.deinit();
 
-    try std.testing.expectEqualStrings("shell", result.tool_name);
-    try std.testing.expectEqualStrings("call_1", result.id);
+    try std.testing.expectEqualStrings("shell", result.value.tool_name);
+    try std.testing.expectEqualStrings("call_1", result.value.id);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
@@ -365,7 +365,7 @@ test "Shell tool stderr and non-zero exit code" {
     var result = try tool.execute(testing_allocator, io, &session_state, "call_2", args);
     defer result.deinit();
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(42, parsed.value.exit_code.?);
@@ -397,7 +397,7 @@ test "Shell tool timeout triggered" {
     var result = try tool.execute(testing_allocator, io, &session_state, "call_3", args);
     defer result.deinit();
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
     defer parsed.deinit();
 
     try std.testing.expect(parsed.value.error_message != null);
@@ -424,7 +424,7 @@ test "Shell tool line cutoff and temp file overflow" {
     var result = try tool.execute(testing_allocator, io, &session_state, "call_4", args);
     defer result.deinit();
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
@@ -496,7 +496,7 @@ test "Custom makeTool" {
     var result = try custom_tool.execute(testing_allocator, io, &session_state, "call_custom", args);
     defer result.deinit();
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqualStrings("custom tool output", parsed.value.stdout);
@@ -583,7 +583,7 @@ test "Shell tool single long line byte cap truncation" {
     var result = try tool.execute(testing_allocator, io, &session_state, "call_byte_cap", args);
     defer result.deinit();
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
@@ -612,7 +612,7 @@ test "Shell tool non-UTF8 output sanitization" {
     var result = try tool.execute(testing_allocator, io, &session_state, "call_non_utf8", args);
     defer result.deinit();
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
@@ -642,7 +642,7 @@ test "overflow files created during tool execution are automatically deleted on 
         var result = try tool.execute(testing_allocator, io, &session_state, "call_cleanup_test", args);
         defer result.deinit();
 
-        const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+        const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
         defer parsed.deinit();
 
         try std.testing.expectEqual(0, parsed.value.exit_code.?);
@@ -768,7 +768,7 @@ test "Shell tool executes inside session_state SystemEnvironment.cwd" {
     var result = try tool.execute(testing_allocator, io, &session_state, "call_cwd_test", args);
     defer result.deinit();
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
@@ -804,7 +804,7 @@ test "Shell tool with non-existent SystemEnvironment.cwd returns structured erro
     var result = try tool.execute(testing_allocator, io, &session_state, "call_missing_cwd", args);
     defer result.deinit();
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(null, parsed.value.exit_code);

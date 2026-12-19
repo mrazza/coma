@@ -48,7 +48,7 @@ pub const IntermediateStepResult = union(enum) {
     /// The result of an LLM generation step.
     step_result: *llm.types.StepResult,
     /// The result of executing a tool call requested by the model.
-    tool_result: llm.types.ToolResult,
+    tool_result: llm.types.OwnedToolResult,
 
     /// Frees the resources associated with the intermediate step result.
     pub fn deinit(self: *IntermediateStepResult) void {

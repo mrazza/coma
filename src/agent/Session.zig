@@ -143,7 +143,7 @@ fn streamingCallbackProxy(ctx: ?*anyopaque, chunk: llm.types.StreamingChunk) voi
     streaming_ctx.callback(streaming_ctx.context, .{ .model_chunk = chunk });
 }
 
-fn executeToolCall(self: *Session, tool_call: llm.types.ToolCall) ToolError!llm.types.ToolResult {
+fn executeToolCall(self: *Session, tool_call: llm.types.ToolCall) ToolError!llm.types.OwnedToolResult {
     const tool = for (self.tools) |t| {
         if (std.mem.eql(u8, t.descriptor.name, tool_call.name)) {
             break t;
@@ -216,7 +216,7 @@ fn executeTurnInternal(self: *Session, turn: types.Turn, callback_context: ?*Str
                 return err;
             };
 
-            const SingleToolResult = union(enum) { result: ToolError!llm.types.ToolResult };
+            const SingleToolResult = union(enum) { result: ToolError!llm.types.OwnedToolResult };
             const tool_futures_buf: []SingleToolResult = try allocator.alloc(SingleToolResult, step_result.tool_calls.len);
             defer allocator.free(tool_futures_buf);
             var tool_futures = Io.Select(SingleToolResult).init(io, tool_futures_buf);
@@ -231,10 +231,11 @@ fn executeTurnInternal(self: *Session, turn: types.Turn, callback_context: ?*Str
             }
             for (0..step_result.tool_calls.len) |_| {
                 const tool_result_wrapper = try tool_futures.await();
-                var tool_result = try tool_result_wrapper.result;
+                var owned_result = try tool_result_wrapper.result;
+                const tool_result = owned_result.value;
 
-                intermediate_results.append(allocator, .{ .tool_result = tool_result }) catch |err| {
-                    tool_result.deinit();
+                intermediate_results.append(allocator, .{ .tool_result = owned_result }) catch |err| {
+                    owned_result.deinit();
                     return err;
                 };
                 try next_steps.append(allocator, .{ .tool_result = tool_result });
