@@ -1231,6 +1231,75 @@ test "Session.init cleans up cleanly on any allocation failure" {
     );
 }
 
+test "Session.executeTurn - tool with nested struct, array, and enum args" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+    const prov = mock_provider.provider();
+
+    const Mode = enum { fast, thorough };
+    const Query = struct {
+        mode: Mode,
+        terms: []const []const u8,
+    };
+
+    const tool_desc = llm.types.Tool{
+        .name = "search",
+        .description = "Search with structured query",
+        .parameters = &.{
+            .{
+                .name = "query",
+                .description = "Query object",
+                .type = .{ .object = &.{
+                    .{ .name = "mode", .description = "mode", .type = .{ .enumeration = &.{ "fast", "thorough" } }, .required = true },
+                    .{ .name = "terms", .description = "terms", .type = .{ .array = &.string }, .required = true },
+                } },
+                .required = true,
+            },
+        },
+    };
+
+    const tool = Tool.fromFn(tool_desc, struct {
+        fn run(alloc: Allocator, query: Query) ![]const u8 {
+            const joined = try std.mem.join(alloc, ",", query.terms);
+            defer alloc.free(joined);
+            return std.fmt.allocPrint(alloc, "{s}:{s}", .{ @tagName(query.mode), joined });
+        }
+    }.run);
+
+    var session = try Session.init(allocator, io, prov, .{
+        .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+        .tools = &.{&tool},
+    });
+    defer session.deinit();
+
+    const args = [_]llm.types.Argument{
+        .{ .name = "query", .value = .{ .object = &.{
+            .{ .name = "mode", .value = .{ .string = "thorough" } },
+            .{ .name = "terms", .value = .{ .array = &.{ .{ .string = "zig" }, .{ .string = "mcp" } } } },
+        } } },
+    };
+    const tool_calls = [_]llm.types.ToolCall{
+        .{ .id = "call-complex", .name = "search", .arguments = &args },
+    };
+
+    var result1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
+    var result2 = testing.MockProvider.stepResult(&.{.{ .text = "Found it" }}, &.{}, &.{});
+    const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
+        .{ .result = &result1, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = &result2, .continuation = testing.MockProvider.stepContinuation() },
+    };
+    mock_provider.execute_step_results = &outcomes;
+
+    var turn_result = try session.executeTurn(.{ .prompt = "search" });
+    defer turn_result.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), mock_provider.execute_step_calls);
+    try std.testing.expectEqualStrings("thorough:zig,mcp", turn_result.intermediate_steps[1].tool_result.value.result);
+    try std.testing.expectEqualStrings("Found it", turn_result.final_step.model_output[0].text);
+}
+
 test "Session.executeTurn cleans up final_step when intermediate_results.toOwnedSlice OOMs" {
     const base_alloc = std.testing.allocator;
     const io = std.testing.io;

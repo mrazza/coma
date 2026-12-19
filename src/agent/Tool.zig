@@ -96,14 +96,6 @@ pub fn execute(self: *const Tool, allocator: Allocator, io: Io, session_state: *
 /// their `VTable.execute`.
 pub fn wrapExecute(comptime descriptor: llm.types.Tool, comptime execute_fn: anytype) ToolExecuteFn {
     return comptime blk: {
-        for (descriptor.parameters, 0..) |p1, i| {
-            for (descriptor.parameters, 0..) |p2, j| {
-                if (i != j and std.mem.eql(u8, p1.name, p2.name)) {
-                    @compileError("Duplicate parameter name: " ++ p1.name);
-                }
-            }
-        }
-
         const res = makeExecuteFn(descriptor, execute_fn);
         break :blk switch (res) {
             .ok => |f| f,
@@ -163,15 +155,18 @@ const ValidationError = error{
     ExpectedFunctionOrPointer,
     ArgumentTypeMismatch,
     ArgumentCountMismatch,
+    DuplicateParameterName,
     ReturnTypeMismatch,
+};
+
+const ValidationErr = struct {
+    code: ValidationError,
+    msg: []const u8,
 };
 
 const ValidationResult = union(enum) {
     ok: ToolExecuteFn,
-    err: struct {
-        code: ValidationError,
-        msg: []const u8,
-    },
+    err: ValidationErr,
 };
 
 fn takesToolParam(comptime FnType: type) bool {
@@ -193,45 +188,268 @@ fn takesToolParam(comptime FnType: type) bool {
     return false;
 }
 
-fn expectedTagForType(comptime T: type) ValidationError!struct { tag: std.meta.Tag(Argument.Value), required: bool } {
-    var InputT = T;
-    var is_optional = false;
-    var tag: std.meta.Tag(Argument.Value) = undefined;
-
-    if (@typeInfo(InputT) == .optional) {
-        is_optional = true;
-        InputT = @typeInfo(InputT).optional.child;
-    }
-
-    if (InputT == i64) {
-        tag = .integer;
-    } else if (InputT == f64) {
-        tag = .float;
-    } else if (InputT == []const u8) {
-        tag = .string;
-    } else if (InputT == bool) {
-        tag = .boolean;
-    } else {
-        return ValidationError.UnsupportedType;
-    }
-    return .{ .tag = tag, .required = !is_optional };
+fn joinParamPath(comptime prefix: []const u8, comptime name: []const u8) []const u8 {
+    return if (prefix.len == 0) name else prefix ++ "." ++ name;
 }
 
-fn ExpectedTypeForParam(comptime param: llm.types.Tool.Param) ValidationError!type {
-    const ExpectedType = switch (param.type) {
-        .string => []const u8,
-        .enumeration => []const u8,
-        .integer => i64,
-        .float => f64,
-        .boolean => bool,
-        .array, .object => return error.UnsupportedType,
+fn validateUniqueTypeNames(comptime param_type: llm.types.Tool.Param.Type, comptime path: []const u8) ?ValidationErr {
+    return switch (param_type) {
+        .string, .integer, .float, .boolean, .enumeration => null,
+        .array => |elem_type| validateUniqueTypeNames(elem_type.*, path ++ "[]"),
+        .object => |props| validateUniqueParamNames(props, path),
+    };
+}
+
+fn validateUniqueParamNames(comptime params: []const llm.types.Tool.Param, comptime prefix: []const u8) ?ValidationErr {
+    for (params, 0..) |p1, i| {
+        for (params[i + 1 ..]) |p2| {
+            if (std.mem.eql(u8, p1.name, p2.name)) {
+                return .{
+                    .code = ValidationError.DuplicateParameterName,
+                    .msg = "Duplicate parameter name: " ++ joinParamPath(prefix, p1.name),
+                };
+            }
+        }
+        if (validateUniqueTypeNames(p1.type, joinParamPath(prefix, p1.name))) |err| {
+            return err;
+        }
+    }
+    return null;
+}
+
+fn describeParamType(comptime param_type: llm.types.Tool.Param.Type, comptime required: bool) []const u8 {
+    const inner = switch (param_type) {
+        .string, .enumeration => "[]const u8",
+        .integer => "i64",
+        .float => "f64",
+        .boolean => "bool",
+        .array => "[]const <element>",
+        .object => |props| if (props.len == 0) "[]const Argument or struct {}" else "struct matching object properties",
+    };
+    return if (required) inner else "?" ++ inner;
+}
+
+fn typeMismatchErr(
+    comptime tool_name: []const u8,
+    comptime param_path: []const u8,
+    comptime expected: []const u8,
+    comptime ActualType: type,
+) ValidationErr {
+    return .{
+        .code = ValidationError.ArgumentTypeMismatch,
+        .msg = "Argument type mismatch in tool " ++ tool_name ++ " for argument " ++
+            param_path ++ ": expected " ++ expected ++ " but got " ++ @typeName(ActualType),
+    };
+}
+
+fn validateEnumValues(comptime values: []const []const u8, comptime tool_name: []const u8, comptime param_path: []const u8) ?ValidationErr {
+    if (values.len == 0) {
+        return .{
+            .code = ValidationError.UnsupportedType,
+            .msg = "Enumeration parameter must define at least one value (tool: " ++ tool_name ++ ", param: " ++ param_path ++ ")",
+        };
+    }
+    for (values, 0..) |v1, i| {
+        for (values[i + 1 ..]) |v2| {
+            if (std.mem.eql(u8, v1, v2)) {
+                return .{
+                    .code = ValidationError.UnsupportedType,
+                    .msg = "Duplicate enumeration value '" ++ v1 ++ "' (tool: " ++ tool_name ++ ", param: " ++ param_path ++ ")",
+                };
+            }
+        }
+    }
+    return null;
+}
+
+fn containsString(comptime haystack: []const []const u8, comptime needle: []const u8) bool {
+    for (haystack) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
+fn validateParamType(
+    comptime tool_name: []const u8,
+    comptime param_path: []const u8,
+    comptime param_type: llm.types.Tool.Param.Type,
+    comptime required: bool,
+    comptime ParamType: type,
+) ?ValidationErr {
+    const param_info = @typeInfo(ParamType);
+    const InnerT = if (!required) blk: {
+        if (param_info != .optional) {
+            return typeMismatchErr(tool_name, param_path, describeParamType(param_type, false), ParamType);
+        }
+        break :blk param_info.optional.child;
+    } else blk: {
+        if (param_info == .optional) {
+            return typeMismatchErr(tool_name, param_path, describeParamType(param_type, true), ParamType);
+        }
+        break :blk ParamType;
     };
 
-    if (!param.required) {
-        return ?ExpectedType;
+    switch (param_type) {
+        .string => if (InnerT != []const u8) {
+            return typeMismatchErr(tool_name, param_path, describeParamType(param_type, required), ParamType);
+        },
+        .integer => if (InnerT != i64) {
+            return typeMismatchErr(tool_name, param_path, describeParamType(param_type, required), ParamType);
+        },
+        .float => if (InnerT != f64) {
+            return typeMismatchErr(tool_name, param_path, describeParamType(param_type, required), ParamType);
+        },
+        .boolean => if (InnerT != bool) {
+            return typeMismatchErr(tool_name, param_path, describeParamType(param_type, required), ParamType);
+        },
+        .enumeration => |values| {
+            if (validateEnumValues(values, tool_name, param_path)) |err| return err;
+            if (InnerT == []const u8) return null;
+
+            const inner_info = @typeInfo(InnerT);
+            if (inner_info != .@"enum") {
+                return typeMismatchErr(tool_name, param_path, "[]const u8 or matching enum", ParamType);
+            }
+            const enum_names = inner_info.@"enum".field_names;
+            if (enum_names.len != values.len) {
+                return typeMismatchErr(tool_name, param_path, "enum matching descriptor values", ParamType);
+            }
+            for (enum_names) |field_name| {
+                if (!containsString(values, field_name)) {
+                    return typeMismatchErr(tool_name, param_path, "enum matching descriptor values", ParamType);
+                }
+            }
+        },
+        .array => |elem_type| {
+            const inner_info = @typeInfo(InnerT);
+            if (inner_info != .pointer) {
+                return typeMismatchErr(tool_name, param_path, describeParamType(param_type, required), ParamType);
+            }
+            const ptr = inner_info.pointer;
+            if (ptr.size != .slice or !ptr.attrs.@"const" or ptr.attrs.@"volatile" or ptr.attrs.@"allowzero" or ptr.sentinel_ptr != null) {
+                return typeMismatchErr(tool_name, param_path, "[]const <element>", ParamType);
+            }
+            return validateParamType(tool_name, param_path ++ "[]", elem_type.*, true, ptr.child);
+        },
+        .object => |properties| {
+            if (properties.len == 0) {
+                if (InnerT == []const Argument) return null;
+                const inner_info = @typeInfo(InnerT);
+                if (inner_info != .@"struct" or inner_info.@"struct".is_tuple or inner_info.@"struct".field_names.len != 0) {
+                    return typeMismatchErr(tool_name, param_path, describeParamType(param_type, required), ParamType);
+                }
+                return null;
+            }
+
+            const inner_info = @typeInfo(InnerT);
+            if (inner_info != .@"struct" or inner_info.@"struct".is_tuple) {
+                return typeMismatchErr(tool_name, param_path, describeParamType(param_type, required), ParamType);
+            }
+            if (inner_info.@"struct".field_names.len != properties.len) {
+                return typeMismatchErr(tool_name, param_path, "struct matching object properties", ParamType);
+            }
+            for (properties) |prop| {
+                if (!@hasField(InnerT, prop.name)) {
+                    return typeMismatchErr(tool_name, joinParamPath(param_path, prop.name), describeParamType(prop.type, prop.required), ParamType);
+                }
+                const FieldT = @FieldType(InnerT, prop.name);
+                if (validateParamType(tool_name, joinParamPath(param_path, prop.name), prop.type, prop.required, FieldT)) |err| {
+                    return err;
+                }
+            }
+        },
     }
 
-    return ExpectedType;
+    return null;
+}
+
+fn typeNeedsArena(comptime param_type: llm.types.Tool.Param.Type) bool {
+    return switch (param_type) {
+        .string, .integer, .float, .boolean, .enumeration => false,
+        .array => true,
+        .object => |properties| blk: {
+            for (properties) |prop| {
+                if (typeNeedsArena(prop.type)) break :blk true;
+            }
+            break :blk false;
+        },
+    };
+}
+
+fn descriptorNeedsArena(comptime descriptor: llm.types.Tool) bool {
+    for (descriptor.parameters) |param| {
+        if (typeNeedsArena(param.type)) return true;
+    }
+    return false;
+}
+
+/// Decodes a runtime `Argument.Value` into the comptime-validated Zig `TargetType`.
+///
+/// Slice containers for `.array` parameters are allocated from `arena`; string slices
+/// and freeform `[]const Argument` slices borrow directly from `value`.
+fn decodeValue(
+    comptime param_type: llm.types.Tool.Param.Type,
+    comptime required: bool,
+    comptime TargetType: type,
+    arena: Allocator,
+    value: Argument.Value,
+) CallError!TargetType {
+    if (comptime !required) {
+        if (value == .null) return null;
+        const InnerT = @typeInfo(TargetType).optional.child;
+        return try decodeValue(param_type, true, InnerT, arena, value);
+    }
+
+    if (value == .null) return CallError.ArgumentTypeMismatch;
+
+    return switch (param_type) {
+        .string => if (value == .string) value.string else CallError.ArgumentTypeMismatch,
+        .integer => if (value == .integer) value.integer else CallError.ArgumentTypeMismatch,
+        .float => switch (value) {
+            .float => |f| f,
+            .integer => |i| @floatFromInt(i),
+            else => CallError.ArgumentTypeMismatch,
+        },
+        .boolean => if (value == .boolean) value.boolean else CallError.ArgumentTypeMismatch,
+        .enumeration => |values| blk: {
+            if (value != .string) return CallError.ArgumentTypeMismatch;
+            const s = value.string;
+            if (comptime TargetType == []const u8) {
+                for (values) |allowed| {
+                    if (std.mem.eql(u8, allowed, s)) break :blk s;
+                }
+                return CallError.ArgumentTypeMismatch;
+            }
+            break :blk std.meta.stringToEnum(TargetType, s) orelse return CallError.ArgumentTypeMismatch;
+        },
+        .array => |elem_type| blk: {
+            if (value != .array) return CallError.ArgumentTypeMismatch;
+            const ElemT = @typeInfo(TargetType).pointer.child;
+            const out = try arena.alloc(ElemT, value.array.len);
+            for (value.array, 0..) |elem, i| {
+                out[i] = try decodeValue(elem_type.*, true, ElemT, arena, elem);
+            }
+            break :blk out;
+        },
+        .object => |properties| blk: {
+            if (value != .object) return CallError.ArgumentTypeMismatch;
+            if (comptime TargetType == []const Argument) {
+                break :blk value.object;
+            }
+            var out: TargetType = undefined;
+            inline for (properties) |prop| {
+                const FieldT = @FieldType(TargetType, prop.name);
+                if (findArgument(value.object, prop.name)) |arg| {
+                    @field(out, prop.name) = try decodeValue(prop.type, prop.required, FieldT, arena, arg.value);
+                } else {
+                    if (comptime prop.required) return CallError.RequiredArgumentMissing;
+                    if (comptime @typeInfo(FieldT) != .optional) unreachable;
+                    @field(out, prop.name) = null;
+                }
+            }
+            break :blk out;
+        },
+    };
 }
 
 /// Looks up an argument by name using a linear search.
@@ -267,6 +485,10 @@ fn makeExecuteFn(comptime descriptor: llm.types.Tool, comptime execute_fn: anyty
     };
     if (payload_type != []const u8) return .{ .err = .{ .code = ValidationError.ReturnTypeMismatch, .msg = "Function return type must be a string." } };
 
+    if (comptime validateUniqueParamNames(descriptor.parameters, "")) |dup_err| {
+        return .{ .err = dup_err };
+    }
+
     const types = comptime blk: {
         var param_idx: usize = 0;
         const descriptor_params = descriptor.parameters;
@@ -287,14 +509,9 @@ fn makeExecuteFn(comptime descriptor: llm.types.Tool, comptime execute_fn: anyty
                     return .{ .err = .{ .code = ValidationError.ArgumentCountMismatch, .msg = "More arguments in function than descriptor." } };
                 }
 
-                const ExpectedType = ExpectedTypeForParam(descriptor_params[param_idx]) catch |val_err| return .{ .err = .{ .code = val_err, .msg = "Failed to resolve type from descriptor (tool: " ++ descriptor.name ++ ", param: " ++ descriptor_params[param_idx].name ++ ")" } };
-                if (ExpectedType != param_type) {
-                    return .{ .err = .{
-                        .code = ValidationError.ArgumentTypeMismatch,
-                        .msg = "Argument type mismatch in tool " ++ descriptor.name ++ " for " ++
-                            "argument " ++ descriptor_params[param_idx].name ++ ": " ++
-                            "expected " ++ @typeName(ExpectedType) ++ " but got " ++ @typeName(param_type),
-                    } };
+                const curr_param = descriptor_params[param_idx];
+                if (validateParamType(descriptor.name, curr_param.name, curr_param.type, curr_param.required, param_type)) |val_err| {
+                    return .{ .err = val_err };
                 }
                 param_idx += 1;
             }
@@ -307,9 +524,14 @@ fn makeExecuteFn(comptime descriptor: llm.types.Tool, comptime execute_fn: anyty
     };
 
     const TupleType = @Tuple(&types);
+    const needs_arena = comptime descriptorNeedsArena(descriptor);
     return .{
         .ok = struct {
             pub fn call(tool: *const Tool, allocator: Allocator, io: Io, call_ctx: ToolCallContext, input_args: []const Argument) CallError![]const u8 {
+                var arg_arena = if (comptime needs_arena) std.heap.ArenaAllocator.init(allocator) else {};
+                defer if (comptime needs_arena) arg_arena.deinit();
+                const decode_alloc = if (comptime needs_arena) arg_arena.allocator() else allocator;
+
                 var args: TupleType = undefined;
                 comptime var descriptor_idx: usize = 0;
                 inline for (0..fn_info.param_types.len) |func_idx| {
@@ -326,17 +548,7 @@ fn makeExecuteFn(comptime descriptor: llm.types.Tool, comptime execute_fn: anyty
                         const curr_descriptor = comptime descriptor.parameters[descriptor_idx];
                         descriptor_idx += 1;
                         if (findArgument(input_args, curr_descriptor.name)) |argument| {
-                            const expected_tag = comptime try expectedTagForType(T);
-                            if (argument.value != expected_tag.tag) {
-                                return CallError.ArgumentTypeMismatch;
-                            }
-                            args[func_idx] = switch (expected_tag.tag) {
-                                .integer => @intCast(argument.value.integer),
-                                .float => argument.value.float,
-                                .string => argument.value.string,
-                                .boolean => argument.value.boolean,
-                                else => unreachable,
-                            };
+                            args[func_idx] = try decodeValue(curr_descriptor.type, curr_descriptor.required, T, decode_alloc, argument.value);
                         } else {
                             if (comptime curr_descriptor.required) return CallError.RequiredArgumentMissing;
                             if (comptime @typeInfo(@TypeOf(args[func_idx])) != .optional) unreachable;
@@ -537,7 +749,7 @@ test "makeExecuteFn - ArgumentCountMismatch (too few arguments)" {
     try std.testing.expectEqualStrings("Fewer arguments in function than descriptor.", res.err.msg);
 }
 
-test "makeExecuteFn - ParamTypeArrayNotSupported" {
+test "makeExecuteFn - array type mismatch" {
     const array_inner_type: llm.types.Tool.Param.Type = .integer;
     const desc: llm.types.Tool = .{
         .name = "test_tool",
@@ -557,8 +769,34 @@ test "makeExecuteFn - ParamTypeArrayNotSupported" {
         }
     };
     const res = comptime makeExecuteFn(desc, Impl.run);
-    try std.testing.expectEqual(ValidationError.UnsupportedType, res.err.code);
-    try std.testing.expectEqualStrings("Failed to resolve type from descriptor (tool: test_tool, param: arg1)", res.err.msg);
+    try std.testing.expectEqual(ValidationError.ArgumentTypeMismatch, res.err.code);
+}
+
+test "makeExecuteFn - array rejects mutable and sentinel slices" {
+    const desc: llm.types.Tool = .{
+        .name = "test_tool",
+        .description = "desc",
+        .parameters = &.{
+            .{
+                .name = "items",
+                .description = "desc",
+                .type = .{ .array = &.integer },
+                .required = true,
+            },
+        },
+    };
+    const MutableImpl = struct {
+        pub fn run(_: []i64) ![]const u8 {
+            return "";
+        }
+    };
+    const SentinelImpl = struct {
+        pub fn run(_: [:0]const i64) ![]const u8 {
+            return "";
+        }
+    };
+    try std.testing.expectEqual(ValidationError.ArgumentTypeMismatch, (comptime makeExecuteFn(desc, MutableImpl.run)).err.code);
+    try std.testing.expectEqual(ValidationError.ArgumentTypeMismatch, (comptime makeExecuteFn(desc, SentinelImpl.run)).err.code);
 }
 
 test "makeExecuteFn - ReturnTypeMismatch" {
@@ -1266,6 +1504,414 @@ test "Tool.deinit on Tool.fromFn is safe no-op" {
 
     var tool = Tool.fromFn(descriptor, tool_impl.run);
     tool.deinit();
+}
+
+test "makeExecuteFn - object validation rules" {
+    // Empty object allows []const Argument and struct {}, rejects other types.
+    const empty_desc: llm.types.Tool = .{
+        .name = "empty_obj_tool",
+        .description = "desc",
+        .parameters = &.{
+            .{
+                .name = "meta",
+                .description = "desc",
+                .type = .{ .object = &.{} },
+                .required = true,
+            },
+        },
+    };
+    const FreeformImpl = struct {
+        pub fn run(_: []const Argument) ![]const u8 {
+            return "";
+        }
+    };
+    const EmptyStructImpl = struct {
+        pub fn run(_: struct {}) ![]const u8 {
+            return "";
+        }
+    };
+    const WrongEmptyImpl = struct {
+        pub fn run(arg1: []const u8) ![]const u8 {
+            return arg1;
+        }
+    };
+    const NonEmptyStructImpl = struct {
+        pub fn run(_: struct { a: i64 }) ![]const u8 {
+            return "";
+        }
+    };
+    try std.testing.expect((comptime makeExecuteFn(empty_desc, FreeformImpl.run)) == .ok);
+    try std.testing.expect((comptime makeExecuteFn(empty_desc, EmptyStructImpl.run)) == .ok);
+    try std.testing.expectEqual(ValidationError.ArgumentTypeMismatch, (comptime makeExecuteFn(empty_desc, WrongEmptyImpl.run)).err.code);
+    try std.testing.expectEqual(ValidationError.ArgumentTypeMismatch, (comptime makeExecuteFn(empty_desc, NonEmptyStructImpl.run)).err.code);
+
+    // Structured object (properties.len > 0) requires a matching non-tuple struct (Option A).
+    const struct_desc: llm.types.Tool = .{
+        .name = "struct_tool",
+        .description = "desc",
+        .parameters = &.{
+            .{
+                .name = "cfg",
+                .description = "desc",
+                .type = .{ .object = &.{
+                    .{ .name = "host", .description = "host", .type = .string, .required = true },
+                    .{ .name = "port", .description = "port", .type = .integer, .required = false },
+                } },
+                .required = true,
+            },
+        },
+    };
+    const GoodCfg = struct { port: ?i64, host: []const u8 }; // Order-independent.
+    const MissingField = struct { host: []const u8 };
+    const ExtraField = struct { host: []const u8, port: ?i64, extra: bool };
+    const WrongOptionality = struct { host: []const u8, port: i64 };
+    const TupleCfg = struct { []const u8, ?i64 };
+
+    try std.testing.expect((comptime makeExecuteFn(struct_desc, struct {
+        pub fn run(_: GoodCfg) ![]const u8 {
+            return "";
+        }
+    }.run)) == .ok);
+    try std.testing.expectEqual(ValidationError.ArgumentTypeMismatch, (comptime makeExecuteFn(struct_desc, FreeformImpl.run)).err.code);
+    try std.testing.expectEqual(ValidationError.ArgumentTypeMismatch, (comptime makeExecuteFn(struct_desc, struct {
+        pub fn run(_: MissingField) ![]const u8 {
+            return "";
+        }
+    }.run)).err.code);
+    try std.testing.expectEqual(ValidationError.ArgumentTypeMismatch, (comptime makeExecuteFn(struct_desc, struct {
+        pub fn run(_: ExtraField) ![]const u8 {
+            return "";
+        }
+    }.run)).err.code);
+    try std.testing.expectEqual(ValidationError.ArgumentTypeMismatch, (comptime makeExecuteFn(struct_desc, struct {
+        pub fn run(_: WrongOptionality) ![]const u8 {
+            return "";
+        }
+    }.run)).err.code);
+    try std.testing.expectEqual(ValidationError.ArgumentTypeMismatch, (comptime makeExecuteFn(struct_desc, struct {
+        pub fn run(_: TupleCfg) ![]const u8 {
+            return "";
+        }
+    }.run)).err.code);
+}
+
+test "makeExecuteFn - enum validation and duplicate nested names" {
+    const Color = enum { red, green, blue };
+    const WrongCount = enum { red, green };
+    const WrongName = enum { red, green, yellow };
+
+    const enum_desc: llm.types.Tool = .{
+        .name = "enum_tool",
+        .description = "desc",
+        .parameters = &.{
+            .{
+                .name = "color",
+                .description = "desc",
+                .type = .{ .enumeration = &.{ "blue", "red", "green" } },
+                .required = true,
+            },
+        },
+    };
+    try std.testing.expect((comptime makeExecuteFn(enum_desc, struct {
+        pub fn run(_: []const u8) ![]const u8 {
+            return "";
+        }
+    }.run)) == .ok);
+    try std.testing.expect((comptime makeExecuteFn(enum_desc, struct {
+        pub fn run(_: Color) ![]const u8 {
+            return "";
+        }
+    }.run)) == .ok);
+    try std.testing.expectEqual(ValidationError.ArgumentTypeMismatch, (comptime makeExecuteFn(enum_desc, struct {
+        pub fn run(_: WrongCount) ![]const u8 {
+            return "";
+        }
+    }.run)).err.code);
+    try std.testing.expectEqual(ValidationError.ArgumentTypeMismatch, (comptime makeExecuteFn(enum_desc, struct {
+        pub fn run(_: WrongName) ![]const u8 {
+            return "";
+        }
+    }.run)).err.code);
+
+    const dup_nested_desc: llm.types.Tool = .{
+        .name = "dup_tool",
+        .description = "desc",
+        .parameters = &.{
+            .{
+                .name = "items",
+                .description = "desc",
+                .type = .{ .array = &.{ .object = &.{
+                    .{ .name = "id", .description = "first", .type = .integer, .required = true },
+                    .{ .name = "id", .description = "dup", .type = .string, .required = true },
+                } } },
+                .required = true,
+            },
+        },
+    };
+    const dup_res = comptime makeExecuteFn(dup_nested_desc, struct {
+        pub fn run(_: []const Argument) ![]const u8 {
+            return "";
+        }
+    }.run);
+    try std.testing.expectEqual(ValidationError.DuplicateParameterName, dup_res.err.code);
+    try std.testing.expectEqualStrings("Duplicate parameter name: items[].id", dup_res.err.msg);
+}
+
+test "execute - arrays, nested structs, enums, and int-to-float coercion" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var session_state = try SessionState.init(allocator, io, .{});
+    defer session_state.deinit();
+
+    const Priority = enum { low, high };
+    const TagItem = struct {
+        label: []const u8,
+        weight: f64,
+        note: ?[]const u8,
+    };
+    const desc: llm.types.Tool = .{
+        .name = "complex_tool",
+        .description = "desc",
+        .parameters = &.{
+            .{ .name = "priority", .description = "priority", .type = .{ .enumeration = &.{ "low", "high" } }, .required = true },
+            .{ .name = "mode", .description = "mode", .type = .{ .enumeration = &.{ "fast", "safe" } }, .required = true },
+            .{ .name = "matrix", .description = "2d array", .type = .{ .array = &.{ .array = &.integer } }, .required = true },
+            .{ .name = "items", .description = "items", .type = .{ .array = &.{ .object = &.{
+                .{ .name = "label", .description = "label", .type = .string, .required = true },
+                .{ .name = "weight", .description = "weight", .type = .float, .required = true },
+                .{ .name = "note", .description = "note", .type = .string, .required = false },
+            } } }, .required = true },
+            .{ .name = "meta", .description = "freeform", .type = .{ .object = &.{} }, .required = true },
+            .{ .name = "empty", .description = "empty struct", .type = .{ .object = &.{} }, .required = true },
+            .{ .name = "ratio", .description = "ratio", .type = .float, .required = true },
+        },
+    };
+    const Impl = struct {
+        pub fn run(
+            alloc: Allocator,
+            priority: Priority,
+            mode: []const u8,
+            matrix: []const []const i64,
+            items: []const TagItem,
+            meta: []const Argument,
+            empty: struct {},
+            ratio: f64,
+        ) ![]const u8 {
+            _ = empty;
+            var sum: i64 = 0;
+            for (matrix) |row| {
+                for (row) |v| sum += v;
+            }
+            return try std.fmt.allocPrint(alloc, "{s}:{s}:{d}:{s}:{d:.1}:{s}:{d}:{d:.1}", .{
+                @tagName(priority),
+                mode,
+                sum,
+                items[0].label,
+                items[0].weight,
+                items[0].note orelse "none",
+                meta.len,
+                ratio,
+            });
+        }
+    };
+    const tool = Tool.fromFn(desc, Impl.run);
+
+    const args = [_]Argument{
+        .{ .name = "priority", .value = .{ .string = "high" } },
+        .{ .name = "mode", .value = .{ .string = "fast" } },
+        .{ .name = "matrix", .value = .{ .array = &.{
+            .{ .array = &.{ .{ .integer = 1 }, .{ .integer = 2 } } },
+            .{ .array = &.{.{ .integer = 3 }} },
+        } } },
+        .{ .name = "items", .value = .{ .array = &.{
+            .{ .object = &.{
+                .{ .name = "label", .value = .{ .string = "alpha" } },
+                .{ .name = "weight", .value = .{ .integer = 4 } },
+                .{ .name = "ignored_extra", .value = .{ .boolean = true } },
+            } },
+            .{ .object = &.{
+                .{ .name = "label", .value = .{ .string = "beta" } },
+                .{ .name = "weight", .value = .{ .float = 1.5 } },
+                .{ .name = "note", .value = .null },
+            } },
+        } } },
+        .{ .name = "meta", .value = .{ .object = &.{
+            .{ .name = "k", .value = .{ .string = "v" } },
+        } } },
+        .{ .name = "empty", .value = .{ .object = &.{
+            .{ .name = "extra", .value = .{ .integer = 9 } },
+        } } },
+        .{ .name = "ratio", .value = .{ .integer = 2 } },
+    };
+
+    var result = try tool.execute(allocator, io, &session_state, "tc-1", &args);
+    defer result.deinit();
+    try std.testing.expectEqualStrings("high:fast:6:alpha:4.0:none:1:2.0", result.value.result);
+}
+
+test "execute - complex param runtime error paths" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var session_state = try SessionState.init(allocator, io, .{});
+    defer session_state.deinit();
+
+    const Item = struct { name: []const u8, count: i64 };
+    const desc: llm.types.Tool = .{
+        .name = "err_tool",
+        .description = "desc",
+        .parameters = &.{
+            .{ .name = "mode", .description = "mode", .type = .{ .enumeration = &.{ "a", "b" } }, .required = true },
+            .{ .name = "item", .description = "item", .type = .{ .object = &.{
+                .{ .name = "name", .description = "name", .type = .string, .required = true },
+                .{ .name = "count", .description = "count", .type = .integer, .required = true },
+            } }, .required = true },
+            .{ .name = "nums", .description = "nums", .type = .{ .array = &.integer }, .required = true },
+        },
+    };
+    const tool = Tool.fromFn(desc, struct {
+        pub fn run(alloc: Allocator, _: []const u8, _: Item, _: []const i64) ![]const u8 {
+            return alloc.dupe(u8, "ok");
+        }
+    }.run);
+
+    // Invalid enum value.
+    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, io, &session_state, "id", &.{
+        .{ .name = "mode", .value = .{ .string = "invalid" } },
+        .{ .name = "item", .value = .{ .object = &.{
+            .{ .name = "name", .value = .{ .string = "x" } },
+            .{ .name = "count", .value = .{ .integer = 1 } },
+        } } },
+        .{ .name = "nums", .value = .{ .array = &.{} } },
+    }));
+
+    // Missing required nested field.
+    try std.testing.expectError(CallError.RequiredArgumentMissing, tool.execute(allocator, io, &session_state, "id", &.{
+        .{ .name = "mode", .value = .{ .string = "a" } },
+        .{ .name = "item", .value = .{ .object = &.{
+            .{ .name = "name", .value = .{ .string = "x" } },
+        } } },
+        .{ .name = "nums", .value = .{ .array = &.{} } },
+    }));
+
+    // Null for required nested field.
+    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, io, &session_state, "id", &.{
+        .{ .name = "mode", .value = .{ .string = "a" } },
+        .{ .name = "item", .value = .{ .object = &.{
+            .{ .name = "name", .value = .null },
+            .{ .name = "count", .value = .{ .integer = 1 } },
+        } } },
+        .{ .name = "nums", .value = .{ .array = &.{} } },
+    }));
+
+    // Wrong array element type.
+    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, io, &session_state, "id", &.{
+        .{ .name = "mode", .value = .{ .string = "a" } },
+        .{ .name = "item", .value = .{ .object = &.{
+            .{ .name = "name", .value = .{ .string = "x" } },
+            .{ .name = "count", .value = .{ .integer = 1 } },
+        } } },
+        .{ .name = "nums", .value = .{ .array = &.{.{ .string = "bad" }} } },
+    }));
+}
+
+test "execute - nested array decoding OOM cleanup" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var session_state = try SessionState.init(allocator, io, .{});
+    defer session_state.deinit();
+
+    const desc: llm.types.Tool = .{
+        .name = "oom_array_tool",
+        .description = "desc",
+        .parameters = &.{
+            .{ .name = "matrix", .description = "matrix", .type = .{ .array = &.{ .array = &.integer } }, .required = true },
+        },
+    };
+    const tool = Tool.fromFn(desc, struct {
+        pub fn run(alloc: Allocator, matrix: []const []const i64) ![]const u8 {
+            return std.fmt.allocPrint(alloc, "{d}", .{matrix.len});
+        }
+    }.run);
+
+    const args = [_]Argument{
+        .{ .name = "matrix", .value = .{ .array = &.{
+            .{ .array = &.{ .{ .integer = 1 }, .{ .integer = 2 } } },
+            .{ .array = &.{ .{ .integer = 3 }, .{ .integer = 4 } } },
+        } } },
+    };
+
+    const Helper = struct {
+        fn run(test_alloc: Allocator, test_io: Io, t: *const Tool, ss: *SessionState, a: []const Argument) !void {
+            var res = try t.execute(test_alloc, test_io, ss, "oom-id", a);
+            res.deinit();
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(allocator, Helper.run, .{ io, &tool, &session_state, &args });
+}
+
+test "execute - null value for optional argument" {
+    const testing_allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var session_state = try SessionState.init(testing_allocator, io, .{});
+    defer session_state.deinit();
+
+    const desc: llm.types.Tool = .{
+        .name = "test_tool",
+        .description = "desc",
+        .parameters = &.{
+            .{
+                .name = "arg1",
+                .description = "desc",
+                .type = .string,
+                .required = false,
+            },
+        },
+    };
+    const Impl = struct {
+        pub fn run(allocator: Allocator, arg1: ?[]const u8) ![]const u8 {
+            if (arg1) |val| return allocator.dupe(u8, val);
+            return allocator.dupe(u8, "got_null");
+        }
+    };
+    const tool = Tool.fromFn(desc, Impl.run);
+    const args: []const Argument = &.{
+        .{ .name = "arg1", .value = .null },
+    };
+    var result = try tool.execute(testing_allocator, io, &session_state, "id", args);
+    defer result.deinit();
+
+    try std.testing.expectEqualStrings("got_null", result.value.result);
+}
+
+test "execute - null value for required argument returns ArgumentTypeMismatch" {
+    const testing_allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var session_state = try SessionState.init(testing_allocator, io, .{});
+    defer session_state.deinit();
+
+    const desc: llm.types.Tool = .{
+        .name = "test_tool",
+        .description = "desc",
+        .parameters = &.{
+            .{
+                .name = "arg1",
+                .description = "desc",
+                .type = .string,
+                .required = true,
+            },
+        },
+    };
+    const Impl = struct {
+        pub fn run(allocator: Allocator, arg1: []const u8) ![]const u8 {
+            return allocator.dupe(u8, arg1);
+        }
+    };
+    const tool = Tool.fromFn(desc, Impl.run);
+    const args: []const Argument = &.{
+        .{ .name = "arg1", .value = .null },
+    };
+    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(testing_allocator, io, &session_state, "id", args));
 }
 
 test "Tool propagates error.Canceled on execution" {
