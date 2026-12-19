@@ -32,6 +32,7 @@ pub const Tool = struct {
             boolean,
             enumeration: []const []const u8,
             array: *const Type,
+            object: []const Param,
         };
 
         /// The name of the parameter.
@@ -87,10 +88,13 @@ pub const Thought = struct {
 /// `StepResult` or `TransientDelta`).
 pub const Argument = struct {
     pub const Value = union(enum) {
+        null,
         string: []const u8,
         integer: i64,
         float: f64,
         boolean: bool,
+        array: []const Value,
+        object: []const Argument,
     };
 
     name: []const u8,

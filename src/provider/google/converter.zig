@@ -4,24 +4,18 @@ const api = @import("api.zig");
 
 const Allocator = std.mem.Allocator;
 
-fn getTypeName(t: llm.types.Tool.Param.Type) []const u8 {
-    return switch (t) {
-        .string => "string",
-        .integer => "integer",
-        .float => "number",
-        .boolean => "boolean",
-        .enumeration => "string",
-        .array => "array",
-    };
-}
-
-/// Converts a generic `llm.types.Tool` into a Gemini API-specific `api.Tool`.
-pub fn toGoogleTool(arena: Allocator, tool: llm.types.Tool) !api.Tool {
-    const properties = if (tool.parameters.len > 0) try arena.alloc(api.Function.Parameters.Property, tool.parameters.len) else null;
+fn toGoogleObjectSchema(
+    arena: Allocator,
+    params: []const llm.types.Tool.Param,
+) Allocator.Error!api.Function.Parameters.ObjectSchema {
+    const properties = if (params.len > 0)
+        try arena.alloc(api.Function.Parameters.Property, params.len)
+    else
+        null;
     errdefer if (properties) |p| arena.free(p);
 
     var required_count: usize = 0;
-    for (tool.parameters) |param| {
+    for (params) |param| {
         if (param.required) {
             required_count += 1;
         }
@@ -32,7 +26,7 @@ pub fn toGoogleTool(arena: Allocator, tool: llm.types.Tool) !api.Tool {
         const req_list = try arena.alloc([]const u8, required_count);
         errdefer arena.free(req_list);
         var req_idx: usize = 0;
-        for (tool.parameters) |param| {
+        for (params) |param| {
             if (param.required) {
                 req_list[req_idx] = param.name;
                 req_idx += 1;
@@ -42,73 +36,56 @@ pub fn toGoogleTool(arena: Allocator, tool: llm.types.Tool) !api.Tool {
     }
 
     if (properties) |p| {
-        for (tool.parameters, 0..) |param, i| {
-            switch (param.type) {
-                .string => {
-                    p[i] = .{
-                        .string = .{
-                            .name = param.name,
-                            .description = param.description,
-                            .enum_values = null,
-                        },
-                    };
-                },
-                .integer => {
-                    p[i] = .{
-                        .integer = .{
-                            .name = param.name,
-                            .description = param.description,
-                            .enum_values = null,
-                        },
-                    };
-                },
-                .float => {
-                    p[i] = .{
-                        .number = .{
-                            .name = param.name,
-                            .description = param.description,
-                            .enum_values = null,
-                        },
-                    };
-                },
-                .boolean => {
-                    p[i] = .{
-                        .boolean = .{
-                            .name = param.name,
-                            .description = param.description,
-                            .enum_values = null,
-                        },
-                    };
-                },
-                .enumeration => |values| {
-                    p[i] = .{
-                        .string = .{
-                            .name = param.name,
-                            .description = param.description,
-                            .enum_values = values,
-                        },
-                    };
-                },
-                .array => |inner| {
-                    p[i] = .{
-                        .array = .{
-                            .name = param.name,
-                            .description = param.description,
-                            .item_type = getTypeName(inner.*),
-                        },
-                    };
-                },
-            }
+        for (params, 0..) |param, i| {
+            var schema = try toGoogleSchema(arena, param.type);
+            schema.description = param.description;
+            p[i] = .{
+                .name = param.name,
+                .schema = schema,
+            };
         }
     }
+
+    return .{
+        .properties = properties,
+        .required = required,
+    };
+}
+
+/// Converts a generic `llm.types.Tool.Param.Type` into a Gemini API-specific `api.Function.Parameters.Schema`.
+pub fn toGoogleSchema(
+    arena: Allocator,
+    param_type: llm.types.Tool.Param.Type,
+) Allocator.Error!api.Function.Parameters.Schema {
+    return switch (param_type) {
+        .string => .{ .kind = .{ .string = null } },
+        .integer => .{ .kind = .integer },
+        .float => .{ .kind = .number },
+        .boolean => .{ .kind = .boolean },
+        .enumeration => |values| .{ .kind = .{ .string = values } },
+        .array => |inner| blk: {
+            const items = try arena.create(api.Function.Parameters.Schema);
+            errdefer arena.destroy(items);
+            items.* = try toGoogleSchema(arena, inner.*);
+            break :blk .{ .kind = .{ .array = items } };
+        },
+        .object => |props| .{
+            .kind = .{ .object = try toGoogleObjectSchema(arena, props) },
+        },
+    };
+}
+
+/// Converts a generic `llm.types.Tool` into a Gemini API-specific `api.Tool`.
+pub fn toGoogleTool(arena: Allocator, tool: llm.types.Tool) !api.Tool {
+    const obj = try toGoogleObjectSchema(arena, tool.parameters);
 
     return .{
         .function = .{
             .name = tool.name,
             .description = tool.description,
             .parameters = .{
-                .properties = properties,
-                .required = required,
+                .properties = obj.properties,
+                .required = obj.required,
             },
         },
     };
@@ -233,10 +210,12 @@ test toGoogleTool {
 
     const properties = google_tool.function.parameters.properties.?;
     try std.testing.expectEqual(2, properties.len);
-    try std.testing.expectEqualStrings("location", properties[0].string.name);
-    try std.testing.expectEqualStrings("The city and state, e.g. San Francisco, CA", properties[0].string.description);
-    try std.testing.expectEqualStrings("unit", properties[1].string.name);
-    try std.testing.expectEqualStrings("Temperature unit", properties[1].string.description);
+    try std.testing.expectEqualStrings("location", properties[0].name);
+    try std.testing.expectEqualStrings("The city and state, e.g. San Francisco, CA", properties[0].schema.description.?);
+    try std.testing.expect(properties[0].schema.kind == .string);
+    try std.testing.expectEqualStrings("unit", properties[1].name);
+    try std.testing.expectEqualStrings("Temperature unit", properties[1].schema.description.?);
+    try std.testing.expect(properties[1].schema.kind == .string);
 
     const required = google_tool.function.parameters.required.?;
     try std.testing.expectEqual(1, required.len);
@@ -284,8 +263,9 @@ test "toGoogleTool with integer parameter" {
     const google_tool = try toGoogleTool(arena_allocator, tool);
     const properties = google_tool.function.parameters.properties.?;
     try std.testing.expectEqual(1, properties.len);
-    try std.testing.expectEqualStrings("max_results", properties[0].integer.name);
-    try std.testing.expectEqualStrings("Maximum results limit", properties[0].integer.description);
+    try std.testing.expectEqualStrings("max_results", properties[0].name);
+    try std.testing.expectEqualStrings("Maximum results limit", properties[0].schema.description.?);
+    try std.testing.expect(properties[0].schema.kind == .integer);
 }
 
 test "toGoogleTool with float parameter" {
@@ -309,8 +289,9 @@ test "toGoogleTool with float parameter" {
     const google_tool = try toGoogleTool(arena_allocator, tool);
     const properties = google_tool.function.parameters.properties.?;
     try std.testing.expectEqual(1, properties.len);
-    try std.testing.expectEqualStrings("price_limit", properties[0].number.name);
-    try std.testing.expectEqualStrings("Max price per night", properties[0].number.description);
+    try std.testing.expectEqualStrings("price_limit", properties[0].name);
+    try std.testing.expectEqualStrings("Max price per night", properties[0].schema.description.?);
+    try std.testing.expect(properties[0].schema.kind == .number);
 }
 
 test "toGoogleTool with boolean parameter" {
@@ -334,8 +315,9 @@ test "toGoogleTool with boolean parameter" {
     const google_tool = try toGoogleTool(arena_allocator, tool);
     const properties = google_tool.function.parameters.properties.?;
     try std.testing.expectEqual(1, properties.len);
-    try std.testing.expectEqualStrings("has_pool", properties[0].boolean.name);
-    try std.testing.expectEqualStrings("Must have a pool", properties[0].boolean.description);
+    try std.testing.expectEqualStrings("has_pool", properties[0].name);
+    try std.testing.expectEqualStrings("Must have a pool", properties[0].schema.description.?);
+    try std.testing.expect(properties[0].schema.kind == .boolean);
 }
 
 test "toGoogleTool with enumeration parameter" {
@@ -359,9 +341,9 @@ test "toGoogleTool with enumeration parameter" {
     const google_tool = try toGoogleTool(arena_allocator, tool);
     const properties = google_tool.function.parameters.properties.?;
     try std.testing.expectEqual(1, properties.len);
-    try std.testing.expectEqualStrings("sort_by", properties[0].string.name);
-    try std.testing.expectEqualStrings("Sort criteria", properties[0].string.description);
-    const enum_vals = properties[0].string.enum_values.?;
+    try std.testing.expectEqualStrings("sort_by", properties[0].name);
+    try std.testing.expectEqualStrings("Sort criteria", properties[0].schema.description.?);
+    const enum_vals = properties[0].schema.kind.string.?;
     try std.testing.expectEqual(3, enum_vals.len);
     try std.testing.expectEqualStrings("price", enum_vals[0]);
     try std.testing.expectEqualStrings("rating", enum_vals[1]);
@@ -394,10 +376,85 @@ test "toGoogleTool with array parameter" {
     const google_tool = try toGoogleTool(arena_allocator, tool);
     const properties = google_tool.function.parameters.properties.?;
     try std.testing.expectEqual(2, properties.len);
-    try std.testing.expectEqualStrings("amenities", properties[0].array.name);
-    try std.testing.expectEqualStrings("string", properties[0].array.item_type);
-    try std.testing.expectEqualStrings("nested_matrix", properties[1].array.name);
-    try std.testing.expectEqualStrings("array", properties[1].array.item_type);
+    try std.testing.expectEqualStrings("amenities", properties[0].name);
+    try std.testing.expect(properties[0].schema.kind == .array);
+    try std.testing.expect(properties[0].schema.kind.array.kind == .string);
+    try std.testing.expectEqualStrings("nested_matrix", properties[1].name);
+    try std.testing.expect(properties[1].schema.kind == .array);
+    try std.testing.expect(properties[1].schema.kind.array.kind == .array);
+    try std.testing.expect(properties[1].schema.kind.array.kind.array.kind == .string);
+}
+
+test "toGoogleTool with nested object and array of objects" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_allocator = arena.allocator();
+
+    const item_type: llm.types.Tool.Param.Type = .{
+        .object = &.{
+            .{
+                .name = "id",
+                .description = "Item ID",
+                .type = .integer,
+                .required = true,
+            },
+            .{
+                .name = "label",
+                .description = "Item label",
+                .type = .string,
+                .required = false,
+            },
+        },
+    };
+    const tool = llm.types.Tool{
+        .name = "complex_tool",
+        .description = "Nested schema tool",
+        .parameters = &.{
+            .{
+                .name = "filter",
+                .description = "Filter object",
+                .type = .{
+                    .object = &.{
+                        .{
+                            .name = "tags",
+                            .description = "Tag list",
+                            .type = .{ .array = &.string },
+                            .required = true,
+                        },
+                    },
+                },
+                .required = true,
+            },
+            .{
+                .name = "items",
+                .description = "Item list",
+                .type = .{ .array = &item_type },
+                .required = false,
+            },
+        },
+    };
+
+    const google_tool = try toGoogleTool(arena_allocator, tool);
+    const props = google_tool.function.parameters.properties.?;
+    try std.testing.expectEqual(2, props.len);
+    try std.testing.expectEqualStrings("filter", props[0].name);
+    try std.testing.expect(props[0].schema.kind == .object);
+    try std.testing.expectEqualStrings("tags", props[0].schema.kind.object.properties.?[0].name);
+    try std.testing.expectEqualStrings("tags", props[0].schema.kind.object.required.?[0]);
+
+    try std.testing.expectEqualStrings("items", props[1].name);
+    try std.testing.expect(props[1].schema.kind == .array);
+    const elem_obj = props[1].schema.kind.array.kind.object;
+    try std.testing.expectEqual(2, elem_obj.properties.?.len);
+    try std.testing.expectEqual(1, elem_obj.required.?.len);
+    try std.testing.expectEqualStrings("id", elem_obj.required.?[0]);
+
+    var list: std.Io.Writer.Allocating = .init(allocator);
+    defer list.deinit();
+    var jw = std.json.Stringify{ .writer = &list.writer, .options = .{} };
+    try jw.write(google_tool);
+    try std.testing.expect(std.mem.indexOf(u8, list.written(), "\"required\":[\"id\"]") != null);
 }
 
 test toGoogleStep {
