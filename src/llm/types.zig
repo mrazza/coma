@@ -81,6 +81,10 @@ pub const Thought = struct {
 };
 
 /// An argument provided to a tool call.
+///
+/// Pure passive data type: does not own memory. Callers holding heap-allocated
+/// arguments own them through an explicit owning handle (such as an arena-backed
+/// `StepResult` or `TransientDelta`).
 pub const Argument = struct {
     pub const Value = union(enum) {
         string: []const u8,

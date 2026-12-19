@@ -95,62 +95,43 @@ pub const StepAccumulator = union(enum) {
         }
     }
 
-    /// Processes newly accumulated tool call arguments JSON and parses new complete arguments.
+    /// Processes newly accumulated tool call arguments JSON and parses new complete arguments
+    /// into `arena`.
     ///
-    /// `acc` is the active `StepAccumulator` (must be the `.tool_call` variant).
-    /// `allocator` is used to allocate the returned array of arguments.
-    ///
-    /// **Memory Alert**:
-    /// The caller takes ownership of the returned slice of `llm.types.Argument` and **MUST** free
-    /// the slice, the `name` strings, and the `value` strings when done.
-    ///
-    /// Returns a slice of newly completed `llm.types.Argument` parameters, or `null` if no new arguments
-    /// were completed or parsing failed.
+    /// Returns a slice of newly completed `llm.types.Argument` parameters allocated in `arena`,
+    /// or `null` if no new arguments were completed or parsing failed.
     pub fn handleToolCallDelta(
         acc: *StepAccumulator,
-        allocator: Allocator,
+        arena: Allocator,
     ) !?[]const llm.types.Argument {
-        const json_parsed_args = std.json.parseFromSlice(
+        const json_parsed_args = std.json.parseFromSliceLeaky(
             std.json.Value,
-            allocator,
+            arena,
             acc.tool_call.arguments_json.written(),
             .{},
         ) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return null;
         };
-        defer json_parsed_args.deinit();
 
-        if (json_parsed_args.value != .object) {
+        if (json_parsed_args != .object) {
             return null;
         }
 
-        const function_arguments = api.FunctionArgument.parseFromJsonObject(
-            allocator,
-            json_parsed_args.value,
+        const function_arguments = api.parseArgumentsFromJsonObject(
+            arena,
+            json_parsed_args,
         ) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return null;
         };
-        defer allocator.free(function_arguments);
 
         const new_count = function_arguments.len - acc.tool_call.processed_argument_count;
         if (new_count == 0) {
             return null;
         }
 
-        const arguments = try converter.dupeArguments(allocator, function_arguments[acc.tool_call.processed_argument_count..]);
-        errdefer {
-            for (arguments) |arg| {
-                allocator.free(arg.name);
-                switch (arg.value) {
-                    .string => |s| allocator.free(s),
-                    else => {},
-                }
-            }
-            allocator.free(arguments);
-        }
-
+        const arguments = function_arguments[acc.tool_call.processed_argument_count..];
         acc.tool_call.processed_argument_count = function_arguments.len;
         return arguments;
     }
@@ -158,11 +139,12 @@ pub const StepAccumulator = union(enum) {
     /// Builds a transient delta payload if new contents or completed arguments are available.
     ///
     /// `self` is the accumulator instance.
-    /// `allocator` is used to allocate new arguments for a tool call.
+    /// `allocator` backs the per-delta arena for `.tool_call` deltas (no allocation is made for
+    /// `.thought` or `.model_output` deltas).
     /// `delta` is the incoming interaction step delta.
     ///
     /// Returns a `TransientDelta` containing the mapped LLM delta if new data was produced,
-    /// or `null` if no new delta is ready to be sent (e.g. no new complete tool call arguments).
+    /// or `null` if no new delta is ready to be sent.
     pub fn buildDelta(
         self: *@This(),
         allocator: Allocator,
@@ -171,19 +153,21 @@ pub const StepAccumulator = union(enum) {
         return switch (self.*) {
             .thought => .{
                 .delta = converter.toThoughtDelta(delta.thought_summary),
-                .allocator = allocator,
             },
             .model_output => .{
                 .delta = converter.toModelOutputDelta(delta.text_delta),
-                .allocator = allocator,
             },
             .tool_call => |*tc| {
-                if (try self.handleToolCallDelta(allocator)) |args| {
+                var arena = std.heap.ArenaAllocator.init(allocator);
+                errdefer arena.deinit();
+
+                if (try self.handleToolCallDelta(arena.allocator())) |args| {
                     return .{
                         .delta = converter.toToolCallDelta(tc.id, tc.name, args),
-                        .allocator = allocator,
+                        .arena = arena,
                     };
                 }
+                arena.deinit();
                 return null;
             },
             .empty => null,
@@ -191,29 +175,20 @@ pub const StepAccumulator = union(enum) {
     }
 };
 
-/// A wrapper around `llm.types.Delta` that manages the lifetime of allocated delta fields.
-/// Holds the allocated fields and the allocator used to create them, so they can be
-/// cleanly freed on destruction via `deinit`.
+/// Owning wrapper around a transient `llm.types.Delta`.
+/// `.thought` and `.model_output` deltas borrow directly from the incoming stream event (`arena == null`);
+/// `.tool_call` deltas own all parsed JSON and argument allocations in `arena`.
 pub const TransientDelta = struct {
     /// The wrapped LLM delta payload.
     delta: llm.types.Delta,
-    /// The allocator used to allocate fields in `delta` (such as tool call arguments).
-    allocator: Allocator,
+    /// Optional arena owning heap-allocated fields in `delta`.
+    arena: ?std.heap.ArenaAllocator = null,
 
-    /// Frees the resources associated with the nested `delta` payload using the stored allocator.
-    pub fn deinit(self: @This()) void {
-        switch (self.delta) {
-            .tool_call => |tc| {
-                for (tc.arguments) |arg| {
-                    self.allocator.free(arg.name);
-                    switch (arg.value) {
-                        .string => |s| self.allocator.free(s),
-                        else => {},
-                    }
-                }
-                self.allocator.free(tc.arguments);
-            },
-            else => {},
+    /// Releases the backing arena, if any.
+    pub fn deinit(self: *TransientDelta) void {
+        if (self.arena) |*arena| {
+            arena.deinit();
+            self.arena = null;
         }
     }
 };
@@ -277,29 +252,22 @@ test "StepAccumulator mismatch delta and init tool_call" {
     };
     try std.testing.expectError(error.BadResponse, acc.appendStep(mismatch_delta));
 
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
     // Test handleToolCallDelta when json is not valid (returns null)
-    try std.testing.expect(try acc.handleToolCallDelta(allocator) == null);
+    try std.testing.expect(try acc.handleToolCallDelta(arena.allocator()) == null);
 
     // Test append valid delta and handleToolCallDelta returning null when new_count == 0
     const args_delta = api.InteractionStepDelta{
         .arguments_delta = .{ .arguments = "{\"arg1\": \"val1\"}" },
     };
     try acc.appendStep(args_delta);
-    const args = try acc.handleToolCallDelta(allocator);
+    const args = try acc.handleToolCallDelta(arena.allocator());
     try std.testing.expect(args != null);
-    defer {
-        for (args.?) |arg| {
-            allocator.free(arg.name);
-            switch (arg.value) {
-                .string => |s| allocator.free(s),
-                else => {},
-            }
-        }
-        allocator.free(args.?);
-    }
 
     // Calling handleToolCallDelta again without new changes should return null
-    try std.testing.expect(try acc.handleToolCallDelta(allocator) == null);
+    try std.testing.expect(try acc.handleToolCallDelta(arena.allocator()) == null);
 }
 
 test "StepAccumulator mismatch delta and init empty" {
@@ -323,7 +291,7 @@ test "StepAccumulator buildDelta thought" {
         },
     };
     try acc.appendStep(delta);
-    const t_delta = (try acc.buildDelta(allocator, delta)).?;
+    var t_delta = (try acc.buildDelta(allocator, delta)).?;
     defer t_delta.deinit();
 
     try std.testing.expect(t_delta.delta == .thought);
@@ -341,7 +309,7 @@ test "StepAccumulator buildDelta model_output" {
         .text_delta = .{ .type = .text, .text = "output_more" },
     };
     try acc.appendStep(delta);
-    const t_delta = (try acc.buildDelta(allocator, delta)).?;
+    var t_delta = (try acc.buildDelta(allocator, delta)).?;
     defer t_delta.deinit();
 
     try std.testing.expect(t_delta.delta == .model_output);
@@ -371,7 +339,7 @@ test "StepAccumulator buildDelta tool_call" {
 
     const t_delta_opt = try acc.buildDelta(allocator, delta);
     try std.testing.expect(t_delta_opt != null);
-    const t_delta = t_delta_opt.?;
+    var t_delta = t_delta_opt.?;
     defer t_delta.deinit();
 
     try std.testing.expect(t_delta.delta == .tool_call);
@@ -398,12 +366,15 @@ test "StepAccumulator handleToolCallDelta invalid JSON structures" {
         acc.tool_call.arguments_json.deinit();
     }
 
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
     // 1. JSON is not an object (e.g. an array, which is invalid for tool call arguments)
     const array_delta = api.InteractionStepDelta{
         .arguments_delta = .{ .arguments = "[1, 2, 3]" },
     };
     try acc.appendStep(array_delta);
-    try std.testing.expect(try acc.handleToolCallDelta(allocator) == null);
+    try std.testing.expect(try acc.handleToolCallDelta(arena.allocator()) == null);
 
     // Clear and reset state to test another scenario
     acc.tool_call.arguments_json.clearRetainingCapacity();
@@ -414,7 +385,7 @@ test "StepAccumulator handleToolCallDelta invalid JSON structures" {
         .arguments_delta = .{ .arguments = "{\"nested\": {}}" },
     };
     try acc.appendStep(nested_delta);
-    try std.testing.expect(try acc.handleToolCallDelta(allocator) == null);
+    try std.testing.expect(try acc.handleToolCallDelta(arena.allocator()) == null);
 
     // Clear and reset state to test null/unsupported arrays
     acc.tool_call.arguments_json.clearRetainingCapacity();
@@ -424,22 +395,46 @@ test "StepAccumulator handleToolCallDelta invalid JSON structures" {
         .arguments_delta = .{ .arguments = "{\"nested_arr\": [1]}" },
     };
     try acc.appendStep(nested_arr_delta);
-    try std.testing.expect(try acc.handleToolCallDelta(allocator) == null);
+    try std.testing.expect(try acc.handleToolCallDelta(arena.allocator()) == null);
+}
+
+test "StepAccumulator buildDelta tool_call OOM cleanup" {
+    const TestFn = struct {
+        fn run(allocator: Allocator) !void {
+            var acc_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer acc_arena.deinit();
+            var acc = try StepAccumulator.init(acc_arena.allocator(), .{
+                .function_call = .{
+                    .id = "tc_oom",
+                    .name = "oom_func",
+                    .arguments = &.{},
+                },
+            });
+            const delta = api.InteractionStepDelta{
+                .arguments_delta = .{
+                    .arguments = "{\"location\":\"Boston\",\"count\":2}",
+                },
+            };
+            try acc.appendStep(delta);
+            var t_delta = (try acc.buildDelta(allocator, delta)).?;
+            t_delta.deinit();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, TestFn.run, .{});
 }
 
 test "TransientDelta deinit all argument value types" {
-    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const arena_alloc = arena.allocator();
 
     // Set up standard arguments of string, integer, float, boolean
-    var args = try allocator.alloc(llm.types.Argument, 4);
-    errdefer allocator.free(args);
+    const args = try arena_alloc.alloc(llm.types.Argument, 4);
+    args[0] = .{ .name = try arena_alloc.dupe(u8, "arg_str"), .value = .{ .string = try arena_alloc.dupe(u8, "val_str") } };
+    args[1] = .{ .name = try arena_alloc.dupe(u8, "arg_int"), .value = .{ .integer = 42 } };
+    args[2] = .{ .name = try arena_alloc.dupe(u8, "arg_flt"), .value = .{ .float = 3.14 } };
+    args[3] = .{ .name = try arena_alloc.dupe(u8, "arg_bool"), .value = .{ .boolean = true } };
 
-    args[0] = .{ .name = try allocator.dupe(u8, "arg_str"), .value = .{ .string = try allocator.dupe(u8, "val_str") } };
-    args[1] = .{ .name = try allocator.dupe(u8, "arg_int"), .value = .{ .integer = 42 } };
-    args[2] = .{ .name = try allocator.dupe(u8, "arg_flt"), .value = .{ .float = 3.14 } };
-    args[3] = .{ .name = try allocator.dupe(u8, "arg_bool"), .value = .{ .boolean = true } };
-
-    const t_delta = TransientDelta{
+    var t_delta = TransientDelta{
         .delta = .{
             .tool_call = .{
                 .id = "tc_all_types",
@@ -447,9 +442,8 @@ test "TransientDelta deinit all argument value types" {
                 .arguments = args,
             },
         },
-        .allocator = allocator,
+        .arena = arena,
     };
 
-    // This should cleanly deallocate the string values, names, and the arguments slice itself.
     t_delta.deinit();
 }

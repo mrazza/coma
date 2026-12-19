@@ -184,63 +184,6 @@ pub fn toToolCallDelta(tool_id: []const u8, tool_name: []const u8, arguments: []
     };
 }
 
-/// Converts a Gemini API function argument to a generic argument without duplicating strings.
-pub fn toArgument(arg: api.FunctionArgument) llm.types.Argument {
-    return .{
-        .name = arg.name,
-        .value = arg.value,
-    };
-}
-
-/// Converts a slice of Gemini API function arguments to a generic argument slice.
-/// Caller owns the returned slice, but not the individual strings.
-pub fn toArguments(allocator: Allocator, args: []const api.FunctionArgument) ![]const llm.types.Argument {
-    const result = try allocator.alloc(llm.types.Argument, args.len);
-    for (args, 0..) |arg, i| {
-        result[i] = toArgument(arg);
-    }
-    return result;
-}
-
-/// Converts a slice of Gemini API function arguments to a generic argument slice, duplicating all strings.
-/// Caller owns the returned slice and the individual strings.
-pub fn dupeArguments(allocator: Allocator, args: []const api.FunctionArgument) ![]const llm.types.Argument {
-    const result = try allocator.alloc(llm.types.Argument, args.len);
-    var initialized: usize = 0;
-    errdefer {
-        for (result[0..initialized]) |arg| {
-            allocator.free(arg.name);
-            switch (arg.value) {
-                .string => |s| allocator.free(s),
-                else => {},
-            }
-        }
-        allocator.free(result);
-    }
-    for (args, 0..) |arg, i| {
-        const val = switch (arg.value) {
-            .string => |s| llm.types.Argument.Value{ .string = try allocator.dupe(u8, s) },
-            .integer => |v| llm.types.Argument.Value{ .integer = v },
-            .float => |v| llm.types.Argument.Value{ .float = v },
-            .boolean => |v| llm.types.Argument.Value{ .boolean = v },
-        };
-        errdefer switch (val) {
-            .string => |s| allocator.free(s),
-            else => {},
-        };
-
-        const name = try allocator.dupe(u8, arg.name);
-        errdefer allocator.free(name);
-
-        result[i] = .{
-            .name = name,
-            .value = val,
-        };
-        initialized = i + 1;
-    }
-    return result;
-}
-
 /// Converts a Gemini API model to a generic model structure.
 pub fn toModel(model: api.GeminiModel) llm.types.Model {
     return .{
@@ -249,10 +192,9 @@ pub fn toModel(model: api.GeminiModel) llm.types.Model {
     };
 }
 
-/// Converts a slice of Gemini API models to a generic model slice.
-/// Caller owns the returned slice.
-pub fn toModels(allocator: Allocator, models: []const api.GeminiModel) ![]const llm.types.Model {
-    const result = try allocator.alloc(llm.types.Model, models.len);
+/// Converts a slice of Gemini API models to a generic model slice allocated in `arena`.
+pub fn toModels(arena: Allocator, models: []const api.GeminiModel) ![]const llm.types.Model {
+    const result = try arena.alloc(llm.types.Model, models.len);
     for (models, 0..) |model, i| {
         result[i] = toModel(model);
     }
@@ -531,50 +473,6 @@ test toToolCallDelta {
     try std.testing.expectEqualStrings("arg1", delta.tool_call.arguments[0].name);
 }
 
-test toArguments {
-    const allocator = std.testing.allocator;
-    const args = &[_]api.FunctionArgument{
-        .{ .name = "param", .value = .{ .string = "value" } },
-    };
-
-    const generic_args = try toArguments(allocator, args);
-    defer allocator.free(generic_args);
-    try std.testing.expectEqual(1, generic_args.len);
-    try std.testing.expectEqualStrings("param", generic_args[0].name);
-    try std.testing.expectEqualStrings("value", generic_args[0].value.string);
-}
-
-test dupeArguments {
-    const allocator = std.testing.allocator;
-    const args = &[_]api.FunctionArgument{
-        .{ .name = "str", .value = .{ .string = "value" } },
-        .{ .name = "int", .value = .{ .integer = 42 } },
-        .{ .name = "flt", .value = .{ .float = 3.14 } },
-        .{ .name = "bl", .value = .{ .boolean = true } },
-    };
-
-    const generic_duped = try dupeArguments(allocator, args);
-    defer {
-        for (generic_duped) |arg| {
-            allocator.free(arg.name);
-            switch (arg.value) {
-                .string => |s| allocator.free(s),
-                else => {},
-            }
-        }
-        allocator.free(generic_duped);
-    }
-    try std.testing.expectEqual(4, generic_duped.len);
-    try std.testing.expectEqualStrings("str", generic_duped[0].name);
-    try std.testing.expectEqualStrings("value", generic_duped[0].value.string);
-    try std.testing.expectEqualStrings("int", generic_duped[1].name);
-    try std.testing.expectEqual(@as(i64, 42), generic_duped[1].value.integer);
-    try std.testing.expectEqualStrings("flt", generic_duped[2].name);
-    try std.testing.expectEqual(@as(f64, 3.14), generic_duped[2].value.float);
-    try std.testing.expectEqualStrings("bl", generic_duped[3].name);
-    try std.testing.expectEqual(true, generic_duped[3].value.boolean);
-}
-
 test toModels {
     const allocator = std.testing.allocator;
     const models = &[_]api.GeminiModel{
@@ -614,30 +512,6 @@ test "toGoogleTool OOM" {
 test "toGoogleStep OOM" {
     const prompt_step = llm.types.Step{ .prompt = "Hello" };
     try std.testing.expectError(error.OutOfMemory, toGoogleStep(std.testing.failing_allocator, prompt_step));
-}
-
-test "toArguments OOM" {
-    const args = &[_]api.FunctionArgument{
-        .{ .name = "param", .value = .{ .string = "val" } },
-    };
-    try std.testing.expectError(error.OutOfMemory, toArguments(std.testing.failing_allocator, args));
-}
-
-test "dupeArguments OOM" {
-    const args = &[_]api.FunctionArgument{
-        .{ .name = "param", .value = .{ .string = "val" } },
-    };
-    try std.testing.expectError(error.OutOfMemory, dupeArguments(std.testing.failing_allocator, args));
-}
-
-test "dupeArguments OOM triggered errdefer" {
-    const args = &[_]api.FunctionArgument{
-        .{ .name = "param", .value = .{ .string = "val" } },
-        .{ .name = "param2", .value = .{ .string = "val" } },
-    };
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 2 });
-    const allocator = failing.allocator();
-    try std.testing.expectError(error.OutOfMemory, dupeArguments(allocator, args));
 }
 
 test "toModels OOM" {
