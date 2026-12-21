@@ -175,9 +175,9 @@ pub const McpServerStdio = struct {
     /// Absolute path to the MCP server executable.
     command: []const u8,
     /// Command-line arguments to pass to the MCP server.
-    args: []const []const u8,
+    args: []const []const u8 = &.{},
     /// Environment variables to set when launching the MCP server.
-    env: []const EnvVariable,
+    env: []const EnvVariable = &.{},
 };
 
 /// An environment variable to set when launching an MCP server.
@@ -299,6 +299,26 @@ test "json parse McpServer stdio" {
     try std.testing.expectEqual(1, server.stdio.args.len);
     try std.testing.expectEqualStrings("--stdio", server.stdio.args[0]);
     try std.testing.expectEqual(0, server.stdio.env.len);
+}
+
+test "json parse McpServer stdio with omitted optional args and env" {
+    const allocator = std.testing.allocator;
+    const json_str =
+        \\{
+        \\  "name": "minimal",
+        \\  "command": "/usr/bin/mcp"
+        \\}
+    ;
+
+    const parsed = try std.json.parseFromSlice(McpServer, allocator, json_str, .{});
+    defer parsed.deinit();
+
+    const server = parsed.value;
+    try std.testing.expectEqual(McpServerType.stdio, @as(McpServerType, server));
+    try std.testing.expectEqualStrings("minimal", server.stdio.name);
+    try std.testing.expectEqualStrings("/usr/bin/mcp", server.stdio.command);
+    try std.testing.expectEqual(@as(usize, 0), server.stdio.args.len);
+    try std.testing.expectEqual(@as(usize, 0), server.stdio.env.len);
 }
 
 test "json parse McpServer http" {

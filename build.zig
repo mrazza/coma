@@ -84,6 +84,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "common", .module = common },
             .{ .name = "agent", .module = agent },
             .{ .name = "llm", .module = llm },
+            .{ .name = "mcp", .module = mcp },
             .{ .name = "testing", .module = testing },
         },
     });
@@ -158,6 +159,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "llm", .module = llm },
                 .{ .name = "provider", .module = provider },
                 .{ .name = "agent", .module = agent },
+                .{ .name = "mcp", .module = mcp },
                 .{ .name = "acp", .module = acp },
             },
         }),
@@ -319,6 +321,7 @@ fn createTestSuites(
             .{ .name = "common", .module = common },
             .{ .name = "agent", .module = agent },
             .{ .name = "llm", .module = llm },
+            .{ .name = "mcp", .module = mcp },
             .{ .name = "testing", .module = testing },
         },
     });
