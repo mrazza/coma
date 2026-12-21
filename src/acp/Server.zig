@@ -7,6 +7,7 @@ const std = @import("std");
 const common = @import("common");
 const agent = @import("agent");
 const llm = @import("llm");
+const mcp = @import("mcp");
 const agent_api = @import("agent_api.zig");
 const client_api = @import("client_api.zig");
 const shared_api = @import("shared_api.zig");
@@ -193,7 +194,16 @@ fn handleInitialize(self: *const Server, writer: *JsonRpcWriter, id: shared_api.
     try writer.writeResult(self.io, id, agent_api.AgentResponseResult{
         .initialize = .{
             .protocolVersion = 1,
-            .agentCapabilities = null,
+            .agentCapabilities = .{
+                .loadSession = null,
+                .promptCapabilities = null,
+                .mcpCapabilities = .{
+                    .http = false,
+                    .sse = false,
+                },
+                .sessionCapabilities = null,
+                .auth = null,
+            },
             .agentInfo = null,
             .authMethods = {},
         },
@@ -231,19 +241,104 @@ fn handleSessionNew(self: *Server, writer: *JsonRpcWriter, id: shared_api.Reques
         }
     }
 
+    // Validate all MCP server entries before spawning any subprocess.
+    for (params.mcpServers) |srv| {
+        switch (srv) {
+            .stdio => {},
+            .http, .sse, .acp => {
+                const msg = std.fmt.allocPrint(
+                    self.allocator,
+                    "Unsupported MCP server transport '{s}': only stdio is supported",
+                    .{@tagName(srv)},
+                ) catch null;
+                defer if (msg) |m| self.allocator.free(m);
+                try self.sendError(writer, id, .invalid_params, msg orelse "Unsupported MCP server transport: only stdio is supported");
+                return;
+            },
+        }
+    }
+
     var session_config = acp_config.default_session_config;
     session_config.system_environment.cwd = canonical_cwd;
     session_config.system_environment.additional_directories = canonical_additional.items;
 
-    const session_state = self.sessions.createSession(.{
+    var maybe_mcp_tool_set: ?mcp.ToolSet = null;
+    errdefer if (maybe_mcp_tool_set) |*ts| ts.deinit();
+
+    var merged_tools: ?[]const *const agent.Tool = null;
+    defer if (merged_tools) |mt| self.allocator.free(mt);
+
+    if (params.mcpServers.len > 0) {
+        const specs = try self.allocator.alloc(mcp.ToolSet.ServerSpec, params.mcpServers.len);
+        defer self.allocator.free(specs);
+
+        var converted_envs: std.ArrayList([]mcp.StdioTransport.EnvVar) = .empty;
+        defer {
+            for (converted_envs.items) |env_slice| {
+                self.allocator.free(env_slice);
+            }
+            converted_envs.deinit(self.allocator);
+        }
+        try converted_envs.ensureTotalCapacity(self.allocator, params.mcpServers.len);
+
+        for (params.mcpServers, 0..) |srv, i| {
+            const stdio_cfg = srv.stdio;
+            const env_vars = try self.allocator.alloc(mcp.StdioTransport.EnvVar, stdio_cfg.env.len);
+            converted_envs.appendAssumeCapacity(env_vars);
+            for (stdio_cfg.env, 0..) |e, j| {
+                env_vars[j] = .{ .name = e.name, .value = e.value };
+            }
+            specs[i] = .{
+                .name = stdio_cfg.name,
+                .command = stdio_cfg.command,
+                .args = stdio_cfg.args,
+                .env = env_vars,
+                .cwd = canonical_cwd,
+                .base_environ_map = session_config.system_environment.environ_map,
+            };
+        }
+
+        const default_tools = acp_config.default_session_config.tools;
+        const reserved_names = try self.allocator.alloc([]const u8, default_tools.len);
+        defer self.allocator.free(reserved_names);
+        for (default_tools, 0..) |t, i| {
+            reserved_names[i] = t.descriptor.name;
+        }
+
+        maybe_mcp_tool_set = mcp.ToolSet.init(self.allocator, self.io, specs, .{
+            .reserved_names = reserved_names,
+        }) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => {
+                const msg = std.fmt.allocPrint(self.allocator, "Failed to initialize MCP servers: {s}", .{@errorName(err)}) catch null;
+                defer if (msg) |m| self.allocator.free(m);
+                try self.sendError(writer, id, .internal_error, msg orelse "Failed to initialize MCP servers");
+                return;
+            },
+        };
+
+        const mcp_tools = maybe_mcp_tool_set.?.tools();
+        const combined = try self.allocator.alloc(*const agent.Tool, default_tools.len + mcp_tools.len);
+        @memcpy(combined[0..default_tools.len], default_tools);
+        @memcpy(combined[default_tools.len..], mcp_tools);
+        merged_tools = combined;
+        session_config.tools = combined;
+    }
+
+    const session_state = self.sessions.createSessionWithMcp(.{
         self.allocator,
         self.io,
         acp_config.provider,
         session_config,
-    }) catch {
+    }, maybe_mcp_tool_set) catch {
+        if (maybe_mcp_tool_set) |*ts| {
+            ts.deinit();
+            maybe_mcp_tool_set = null;
+        }
         try self.sendError(writer, id, .internal_error, "Failed to create session");
         return;
     };
+    maybe_mcp_tool_set = null;
 
     try writer.writeResult(self.io, id, agent_api.AgentResponseResult{
         .session_new = .{
@@ -1232,4 +1327,402 @@ test "Server aborts loop on error.MessageTooLarge instead of continuing on desyn
     try std.testing.expectEqual(@as(i64, -32600), parsed.value.object.get("error").?.object.get("code").?.integer);
     try std.testing.expectEqualStrings("Message too large", parsed.value.object.get("error").?.object.get("message").?.string);
     try std.testing.expectEqual(@as(?[]const u8, null), lines.next());
+}
+
+test "Server initialize advertises mcpCapabilities http=false sse=false" {
+    const allocator = std.testing.allocator;
+
+    const input =
+        \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}
+    ;
+    var reader_buf = std.Io.Reader.fixed(input);
+    var buffer = std.Io.Writer.Allocating.init(allocator);
+    defer buffer.deinit();
+
+    var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+    defer server.deinit();
+
+    try server.run(.{ .provider = undefined, .default_session_config = undefined });
+
+    const output = std.mem.trim(u8, buffer.written(), "\r\n");
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, output, .{});
+    defer parsed.deinit();
+
+    const result = parsed.value.object.get("result").?.object;
+    const caps = result.get("agentCapabilities").?.object;
+    const mcp_caps = caps.get("mcpCapabilities").?.object;
+    try std.testing.expect(!mcp_caps.get("http").?.bool);
+    try std.testing.expect(!mcp_caps.get("sse").?.bool);
+}
+
+test "Server session/new rejects http, sse, and acp MCP servers with -32602 without spawning" {
+    const allocator = std.testing.allocator;
+
+    var tmp_cwd = std.testing.tmpDir(.{});
+    defer tmp_cwd.cleanup();
+    const valid_cwd = try tmp_cwd.parent_dir.realPathFileAlloc(std.testing.io, &tmp_cwd.sub_path, allocator);
+    defer allocator.free(valid_cwd);
+
+    const cases = [_]struct { id: i64, transport_json: []const u8 }{
+        .{ .id = 1, .transport_json = "{\"type\":\"http\"}" },
+        .{ .id = 2, .transport_json = "{\"type\":\"sse\"}" },
+        .{ .id = 3, .transport_json = "{\"type\":\"acp\"}" },
+        // Include a bad stdio entry before an unsupported transport to confirm
+        // all entries are validated before any subprocess is spawned.
+        .{ .id = 4, .transport_json = "{\"name\":\"bad\",\"command\":\"/nonexistent/mcp/bin\"},{\"type\":\"http\"}" },
+    };
+
+    for (cases) |c| {
+        const input = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{s}]}}}}\n",
+            .{ c.id, std.json.fmt(valid_cwd, .{}), c.transport_json },
+        );
+        defer allocator.free(input);
+
+        var reader_buf = std.Io.Reader.fixed(input);
+        var buffer = std.Io.Writer.Allocating.init(allocator);
+        defer buffer.deinit();
+
+        var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+        defer server.deinit();
+
+        try server.run(.{ .provider = undefined, .default_session_config = undefined });
+
+        const output = std.mem.trim(u8, buffer.written(), "\r\n");
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, output, .{});
+        defer parsed.deinit();
+
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqual(@as(i64, -32602), err_obj.get("code").?.integer);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "only stdio is supported") != null);
+        try std.testing.expectEqual(@as(usize, 0), server.sessions.sessions.count());
+    }
+}
+
+test "Server session/new fails fast with -32603 and zero leaks on bad stdio command or failing handshake" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const testing = @import("testing");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp_cwd = std.testing.tmpDir(.{});
+    defer tmp_cwd.cleanup();
+    const valid_cwd = try tmp_cwd.parent_dir.realPathFileAlloc(io, &tmp_cwd.sub_path, allocator);
+    defer allocator.free(valid_cwd);
+
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+    const prov = mock_provider.provider();
+
+    const valid_mcp_script =
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}\n' "$id"
+        \\      ;;
+        \\    *'"method":"tools/list"'*)
+        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"ok_tool","inputSchema":{"type":"object"}}]}}\n' "$id"
+        \\      ;;
+        \\  esac
+        \\done
+    ;
+
+    // 1. Bad stdio command
+    {
+        const input = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"bad\",\"command\":\"/nonexistent/mcp/command/xyz\"}}]}}}}\n",
+            .{std.json.fmt(valid_cwd, .{})},
+        );
+        defer allocator.free(input);
+
+        var reader_buf = std.Io.Reader.fixed(input);
+        var buffer = std.Io.Writer.Allocating.init(allocator);
+        defer buffer.deinit();
+
+        var server = Server.init(allocator, io, &reader_buf, &buffer.writer);
+        defer server.deinit();
+
+        try server.run(.{
+            .provider = prov,
+            .default_session_config = .{
+                .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+            },
+        });
+
+        const output = std.mem.trim(u8, buffer.written(), "\r\n");
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, output, .{});
+        defer parsed.deinit();
+
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqual(@as(i64, -32603), err_obj.get("code").?.integer);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "Failed to initialize MCP servers") != null);
+        try std.testing.expectEqual(@as(usize, 0), server.sessions.sessions.count());
+    }
+
+    // 2. First server starts cleanly, second server exits immediately during handshake -> first server cleaned up cleanly.
+    {
+        const input = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"ok\",\"command\":\"sh\",\"args\":[\"-c\",{f}]}},{{\"name\":\"broken\",\"command\":\"sh\",\"args\":[\"-c\",\"exit 1\"]}}]}}}}\n",
+            .{ std.json.fmt(valid_cwd, .{}), std.json.fmt(valid_mcp_script, .{}) },
+        );
+        defer allocator.free(input);
+
+        var reader_buf = std.Io.Reader.fixed(input);
+        var buffer = std.Io.Writer.Allocating.init(allocator);
+        defer buffer.deinit();
+
+        var server = Server.init(allocator, io, &reader_buf, &buffer.writer);
+        defer server.deinit();
+
+        try server.run(.{
+            .provider = prov,
+            .default_session_config = .{
+                .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+            },
+        });
+
+        const output = std.mem.trim(u8, buffer.written(), "\r\n");
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, output, .{});
+        defer parsed.deinit();
+
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqual(@as(i64, -32603), err_obj.get("code").?.integer);
+        try std.testing.expectEqual(@as(usize, 0), server.sessions.sessions.count());
+    }
+
+    // 3. Invalid environment variable name -> -32603 with zero leaks.
+    {
+        const input = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"badenv\",\"command\":\"sh\",\"args\":[\"-c\",{f}],\"env\":[{{\"name\":\"BAD=KEY\",\"value\":\"v\"}}]}}]}}}}\n",
+            .{ std.json.fmt(valid_cwd, .{}), std.json.fmt(valid_mcp_script, .{}) },
+        );
+        defer allocator.free(input);
+
+        var reader_buf = std.Io.Reader.fixed(input);
+        var buffer = std.Io.Writer.Allocating.init(allocator);
+        defer buffer.deinit();
+
+        var server = Server.init(allocator, io, &reader_buf, &buffer.writer);
+        defer server.deinit();
+
+        try server.run(.{
+            .provider = prov,
+            .default_session_config = .{
+                .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+            },
+        });
+
+        const output = std.mem.trim(u8, buffer.written(), "\r\n");
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, output, .{});
+        defer parsed.deinit();
+
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqual(@as(i64, -32603), err_obj.get("code").?.integer);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "InvalidEnvVarName") != null);
+        try std.testing.expectEqual(@as(usize, 0), server.sessions.sessions.count());
+    }
+}
+
+test "Server end-to-end session/new with MCP server and session/prompt invokes MCP tool" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const testing = @import("testing");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, allocator);
+    defer allocator.free(tmp_path);
+
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+    const prov = mock_provider.provider();
+
+    const mcp_script =
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}\n' "$id"
+        \\      ;;
+        \\    *'"method":"notifications/initialized"'*)
+        \\      ;;
+        \\    *'"method":"tools/list"'*)
+        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"greet","description":"Greet a target","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}}]}}\n' "$id"
+        \\      ;;
+        \\    *'"method":"tools/call"'*)
+        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\      target=$(printf '%s' "$line" | sed -n 's/.*"target":"\([^"]*\)".*/\1/p')
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"Hello, %s! prefix=%s"}]}}\n' "$id" "$target" "${GREET_PREFIX:-none}"
+        \\      ;;
+        \\  esac
+        \\done
+    ;
+
+    const greet_args = [_]llm.types.Argument{
+        .{ .name = "target", .value = .{ .string = "ACP" } },
+    };
+    const tool_calls = [_]llm.types.ToolCall{
+        .{
+            .id = "call_mcp_1",
+            .name = "mock_srv_greet",
+            .arguments = &greet_args,
+        },
+    };
+    var step1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
+    var step2 = testing.MockProvider.stepResult(&.{.{ .text = "MCP tool completed" }}, &.{}, &.{});
+    const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
+        .{ .result = &step1, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = &step2, .continuation = testing.MockProvider.stepContinuation() },
+    };
+    mock_provider.execute_step_results = &outcomes;
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"mock_srv\",\"command\":\"sh\",\"args\":[\"-c\",{f}],\"env\":[{{\"name\":\"GREET_PREFIX\",\"value\":\"hi\"}}]}}]}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"session_0\",\"prompt\":[{{\"type\":\"text\",\"text\":\"Greet ACP\"}}]}}}}\n",
+        .{ std.json.fmt(tmp_path, .{}), std.json.fmt(mcp_script, .{}) },
+    );
+    defer allocator.free(input);
+
+    var done: Io.Event = .unset;
+
+    const SignalReader = struct {
+        reader: Io.Reader,
+        remaining: []const u8,
+        done: *Io.Event,
+        io: Io,
+        buf: [128]u8 = undefined,
+
+        fn init(data: []const u8, done_event: *Io.Event, reader_io: Io) @This() {
+            var self: @This() = .{
+                .reader = .{
+                    .vtable = &.{ .stream = stream },
+                    .buffer = &.{},
+                    .seek = 0,
+                    .end = 0,
+                },
+                .remaining = data,
+                .done = done_event,
+                .io = reader_io,
+            };
+            self.reader.buffer = &self.buf;
+            return self;
+        }
+
+        fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("reader", r);
+            if (self.remaining.len > 0) {
+                const to_take = limit.minInt(self.remaining.len);
+                const written = w.write(self.remaining[0..to_take]) catch return error.WriteFailed;
+                self.remaining = self.remaining[written..];
+                return written;
+            }
+            self.done.wait(self.io) catch return error.ReadFailed;
+            return error.EndOfStream;
+        }
+    };
+
+    const SignalWriter = struct {
+        writer: Io.Writer,
+        inner: Io.Writer.Allocating,
+        done: *Io.Event,
+        io: Io,
+
+        fn init(alloc: Allocator, done_event: *Io.Event, writer_io: Io) @This() {
+            return .{
+                .writer = .{
+                    .vtable = &.{ .drain = drain },
+                    .buffer = &.{},
+                    .end = 0,
+                },
+                .inner = Io.Writer.Allocating.init(alloc),
+                .done = done_event,
+                .io = writer_io,
+            };
+        }
+
+        fn deinit(self: *@This()) void {
+            self.inner.deinit();
+        }
+
+        fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            var total: usize = 0;
+            if (w.end > 0) {
+                self.inner.writer.writeAll(w.buffer[0..w.end]) catch return error.WriteFailed;
+                w.end = 0;
+            }
+            for (data[0 .. data.len - 1]) |slice| {
+                self.inner.writer.writeAll(slice) catch return error.WriteFailed;
+                total += slice.len;
+            }
+            const last = data[data.len - 1];
+            for (0..splat) |_| {
+                self.inner.writer.writeAll(last) catch return error.WriteFailed;
+                total += last.len;
+            }
+            if (std.mem.indexOf(u8, self.inner.written(), "stopReason") != null or
+                std.mem.indexOf(u8, self.inner.written(), "\"error\":{") != null)
+            {
+                self.done.set(self.io);
+            }
+            return total;
+        }
+    };
+
+    var sig_reader = SignalReader.init(input, &done, io);
+    var sig_writer = SignalWriter.init(allocator, &done, io);
+    defer sig_writer.deinit();
+
+    var server = Server.init(allocator, io, &sig_reader.reader, &sig_writer.writer);
+    defer server.deinit();
+
+    const default_tools = [_]*const agent.Tool{&agent.Tool.BuiltIn.Shell.default};
+    try server.run(.{
+        .provider = prov,
+        .default_session_config = .{
+            .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+            .tools = &default_tools,
+        },
+    });
+
+    const output = sig_writer.inner.written();
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"sessionId\":\"session_0\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "stopReason") != null);
+
+    // Verify session holds both built-in shell tool and MCP tool.
+    const session_entry = try server.sessions.getSession("session_0");
+    try std.testing.expectEqual(@as(usize, 2), session_entry.session.tools.len);
+    try std.testing.expectEqualStrings("shell", session_entry.session.tools[0].descriptor.name);
+    try std.testing.expectEqualStrings("mock_srv_greet", session_entry.session.tools[1].descriptor.name);
+
+    // Verify tool_call_update completed notification carries MCP tool output.
+    var raw_output: ?[]const u8 = null;
+    var notif_parsed: ?std.json.Parsed(std.json.Value) = null;
+    defer if (notif_parsed) |*p| p.deinit();
+
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "\"tool_call_update\"") != null and
+            std.mem.indexOf(u8, line, "\"completed\"") != null)
+        {
+            notif_parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+            raw_output = notif_parsed.?.value.object.get("params").?.object.get("update").?.object.get("rawOutput").?.string;
+            break;
+        }
+    }
+    try std.testing.expect(raw_output != null);
+    try std.testing.expectEqualStrings("Hello, ACP! prefix=hi", raw_output.?);
 }
