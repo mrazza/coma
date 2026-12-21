@@ -512,8 +512,7 @@ test "Server session/new stores cwd and additionalDirectories in session_state" 
     try std.testing.expectEqualStrings(extra_path, env.additional_directories[0]);
 }
 
-test "Server session/new preserves default_session_config system_environment.environ" {
-    if (std.process.Environ.Block != std.process.Environ.PosixBlock) return error.SkipZigTest;
+test "Server session/new preserves default_session_config system_environment.environ_map" {
     const testing = @import("testing");
     const allocator = std.testing.allocator;
 
@@ -529,8 +528,6 @@ test "Server session/new preserves default_session_config system_environment.env
     var map = std.process.Environ.Map.init(allocator);
     defer map.deinit();
     try map.put("TMPDIR", "/custom/acp/tmp");
-    const default_env: std.process.Environ = .{ .block = try map.createPosixBlock(allocator, .{}) };
-    defer default_env.block.deinit(allocator);
 
     const input = try std.fmt.allocPrint(
         allocator,
@@ -551,16 +548,15 @@ test "Server session/new preserves default_session_config system_environment.env
         .provider = prov,
         .default_session_config = .{
             .model = .{ .id = "mock-model", .display_name = "Mock Model" },
-            .system_environment = .{ .environ = default_env },
+            .system_environment = .{ .environ_map = &map },
         },
     });
 
     const session_entry = try server.sessions.getSession("session_0");
     const env = session_entry.session.session_state.getSystemEnvironment();
     try std.testing.expectEqualStrings(cwd_path, env.cwd.?);
-    const tmpdir = try env.environ.getAlloc(allocator, "TMPDIR");
-    defer allocator.free(tmpdir);
-    try std.testing.expectEqualStrings("/custom/acp/tmp", tmpdir);
+    try std.testing.expectEqualStrings("/custom/acp/tmp", env.environ_map.?.get("TMPDIR").?);
+    try std.testing.expectEqualStrings("/custom/acp/tmp", env.temp_dir.?);
 }
 
 test "Server session/new error handling - relative or non-existent cwd and additionalDirectories" {
