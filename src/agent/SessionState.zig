@@ -2,6 +2,8 @@
 //! of each `type`.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const common = @import("common");
 const Tool = @import("Tool.zig");
 const types = @import("types.zig");
 
@@ -45,7 +47,19 @@ pub fn init(allocator: Allocator, io: Io, env: SystemEnvironment) Allocator.Erro
         break :blk dirs;
     } else &.{};
 
-    const environ = try cloneEnviron(arena_alloc, env.environ);
+    const environ_map: ?*const std.process.Environ.Map = if (env.environ_map) |src| blk: {
+        const map_ptr = try arena_alloc.create(std.process.Environ.Map);
+        map_ptr.* = try src.clone(arena_alloc);
+        break :blk map_ptr;
+    } else null;
+
+    const temp_dir: []const u8 = if (env.temp_dir) |dir|
+        if (dir.len > 0 and std.fs.path.isAbsolute(dir))
+            try arena_alloc.dupe(u8, dir)
+        else
+            try common.fs.resolveTempDir(arena_alloc, environ_map)
+    else
+        try common.fs.resolveTempDir(arena_alloc, environ_map);
 
     return .{
         .allocator = allocator,
@@ -57,22 +71,10 @@ pub fn init(allocator: Allocator, io: Io, env: SystemEnvironment) Allocator.Erro
         .system_environment = .{
             .cwd = cwd,
             .additional_directories = additional_directories,
-            .environ = environ,
+            .temp_dir = temp_dir,
+            .environ_map = environ_map,
         },
     };
-}
-
-fn cloneEnviron(arena_alloc: Allocator, environ: std.process.Environ) Allocator.Error!std.process.Environ {
-    if (std.process.Environ.Block == std.process.Environ.PosixBlock) {
-        if (environ.block.isEmpty()) return .empty;
-        const src = environ.block.slice;
-        const dst = try arena_alloc.allocSentinel(?[*:0]const u8, src.len, null);
-        for (src, 0..) |opt_entry, i| {
-            dst[i] = if (opt_entry) |entry| (try arena_alloc.dupeSentinel(u8, std.mem.span(entry), 0)).ptr else null;
-        }
-        return .{ .block = .{ .slice = dst } };
-    }
-    return environ;
 }
 
 /// Deinitializes the `SessionState`, invoking any registered state `deinit` hooks before
@@ -502,14 +504,25 @@ test "SessionState.init default empty and deep-copied SystemEnvironment" {
         const default_env = state.getSystemEnvironment();
         try std.testing.expectEqual(null, default_env.cwd);
         try std.testing.expectEqual(@as(usize, 0), default_env.additional_directories.len);
+        try std.testing.expectEqual(null, default_env.environ_map);
+        if (builtin.os.tag == .windows) {
+            try std.testing.expectEqualStrings("C:\\Windows\\Temp", default_env.temp_dir.?);
+        } else {
+            try std.testing.expectEqualStrings("/tmp", default_env.temp_dir.?);
+        }
     }
 
-    // Deep-copies cwd and additional_directories so caller buffers can be overwritten and freed immediately
+    // Deep-copies cwd, temp_dir, and additional_directories so caller buffers can be overwritten and freed immediately
     var state = blk: {
         const cwd = try allocator.dupe(u8, "/workspace/root");
         defer {
             @memset(cwd, 'X');
             allocator.free(cwd);
+        }
+        const custom_tmp = try allocator.dupe(u8, "/custom/temp");
+        defer {
+            @memset(custom_tmp, 'X');
+            allocator.free(custom_tmp);
         }
         const dir1 = try allocator.dupe(u8, "/extra/path1");
         defer {
@@ -533,24 +546,33 @@ test "SessionState.init default empty and deep-copied SystemEnvironment" {
         break :blk try SessionState.init(allocator, io, .{
             .cwd = cwd,
             .additional_directories = extra_dirs,
+            .temp_dir = custom_tmp,
         });
     };
     defer state.deinit();
 
     const env = state.getSystemEnvironment();
     try std.testing.expectEqualStrings("/workspace/root", env.cwd.?);
+    try std.testing.expectEqualStrings("/custom/temp", env.temp_dir.?);
     try std.testing.expectEqual(@as(usize, 2), env.additional_directories.len);
     try std.testing.expectEqualStrings("/extra/path1", env.additional_directories[0]);
     try std.testing.expectEqualStrings("/extra/path2", env.additional_directories[1]);
 }
 
 test "SessionState.init cleans up cleanly on OOM" {
+    var env_map = std.process.Environ.Map.init(std.testing.allocator);
+    defer env_map.deinit();
+    try env_map.put("TMPDIR", "/oom/tmp");
+    try env_map.put("FOO", "bar");
+
     const Helper = struct {
-        fn testInit(alloc: Allocator, io: Io) !void {
+        fn testInit(alloc: Allocator, io: Io, map: *const std.process.Environ.Map) !void {
             const dirs = [_][]const u8{ "/extra/dir1", "/extra/dir2" };
             var state = try SessionState.init(alloc, io, .{
                 .cwd = "/workspace/root",
                 .additional_directories = &dirs,
+                .temp_dir = "/custom/oom/tmp",
+                .environ_map = map,
             });
             state.deinit();
         }
@@ -559,7 +581,7 @@ test "SessionState.init cleans up cleanly on OOM" {
     try std.testing.checkAllAllocationFailures(
         std.testing.allocator,
         Helper.testInit,
-        .{std.testing.io},
+        .{ std.testing.io, &env_map },
     );
 }
 
@@ -628,12 +650,17 @@ test "state with deinit(alloc) and deinit(io) variants are cleaned up on Session
 }
 
 test "getOrInitState cleans up state_store entry on OOM during create" {
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var state = try SessionState.init(failing.allocator(), std.testing.io, .{});
     defer state.deinit();
 
+    // Allow state_store.getOrPut (next allocation), then fail arena_allocator.create.
+    failing.fail_index = failing.alloc_index + 1;
+
     const FailingCleanupState = struct {
         sentinel: u64,
+        // Larger than the initial arena chunk so create() must request a new backing allocation.
+        padding: [8192]u8 = undefined,
 
         pub fn deinit(self: *@This()) void {
             // Would fail or read garbage if called on an uninitialized StateEntry
@@ -703,22 +730,82 @@ test "concurrent getOrInitState and setInjectedContext are thread-safe" {
     try std.testing.expect(final_ctx != null);
 }
 
-test "SessionState.init deep-copies SystemEnvironment.environ on POSIX" {
-    if (std.process.Environ.Block != std.process.Environ.PosixBlock) return error.SkipZigTest;
+test "SessionState.init deep-copies SystemEnvironment.environ_map" {
     const allocator = std.testing.allocator;
 
     var map = std.process.Environ.Map.init(allocator);
-    defer map.deinit();
     try map.put("TMPDIR", "/custom/session/tmp");
-    const env: std.process.Environ = .{ .block = try map.createPosixBlock(allocator, .{}) };
+    try map.put("CUSTOM_KEY", "original_value");
 
-    var state = try SessionState.init(allocator, std.testing.io, .{ .environ = env });
+    var state = try SessionState.init(allocator, std.testing.io, .{ .environ_map = &map });
     defer state.deinit();
 
-    // Free the caller's environment block immediately to confirm deep copy.
-    env.block.deinit(allocator);
+    // Mutate and free the caller's map immediately to confirm full deep copy.
+    try map.put("CUSTOM_KEY", "mutated_value");
+    map.deinit();
 
-    const copied = try state.getSystemEnvironment().environ.getAlloc(allocator, "TMPDIR");
-    defer allocator.free(copied);
-    try std.testing.expectEqualStrings("/custom/session/tmp", copied);
+    const copied_map = state.getSystemEnvironment().environ_map.?;
+    try std.testing.expectEqualStrings("/custom/session/tmp", copied_map.get("TMPDIR").?);
+    try std.testing.expectEqualStrings("original_value", copied_map.get("CUSTOM_KEY").?);
+}
+
+test "SessionState.init resolves temp_dir from explicit override, TMPDIR, and POSIX fallbacks" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Explicit absolute temp_dir takes precedence over TMPDIR
+    {
+        var map = std.process.Environ.Map.init(allocator);
+        defer map.deinit();
+        try map.put("TMPDIR", "/env/tmp/path");
+
+        var state = try SessionState.init(allocator, io, .{
+            .temp_dir = "/explicit/tmp/path",
+            .environ_map = &map,
+        });
+        defer state.deinit();
+
+        try std.testing.expectEqualStrings("/explicit/tmp/path", state.getSystemEnvironment().temp_dir.?);
+    }
+
+    // 2. Empty or relative explicit temp_dir falls back to TMPDIR
+    inline for (.{ "", "relative/tmp", "." }) |bad_dir| {
+        var map = std.process.Environ.Map.init(allocator);
+        defer map.deinit();
+        try map.put("TMPDIR", "/env/tmp/fallback");
+
+        var state = try SessionState.init(allocator, io, .{
+            .temp_dir = bad_dir,
+            .environ_map = &map,
+        });
+        defer state.deinit();
+
+        try std.testing.expectEqualStrings("/env/tmp/fallback", state.getSystemEnvironment().temp_dir.?);
+    }
+
+    // 3. Custom absolute TMPDIR without explicit temp_dir
+    {
+        var map = std.process.Environ.Map.init(allocator);
+        defer map.deinit();
+        try map.put("TMPDIR", "/custom/tmp/path");
+
+        var state = try SessionState.init(allocator, io, .{ .environ_map = &map });
+        defer state.deinit();
+
+        try std.testing.expectEqualStrings("/custom/tmp/path", state.getSystemEnvironment().temp_dir.?);
+    }
+
+    // 4. Empty, missing, or relative TMPDIR falls back to /tmp
+    const fallback_cases = [_]?[]const u8{ null, "", "relative/tmp", "." };
+    for (fallback_cases) |maybe_tmpdir| {
+        var map = std.process.Environ.Map.init(allocator);
+        defer map.deinit();
+        if (maybe_tmpdir) |val| try map.put("TMPDIR", val);
+
+        var state = try SessionState.init(allocator, io, .{ .environ_map = &map });
+        defer state.deinit();
+
+        try std.testing.expectEqualStrings("/tmp", state.getSystemEnvironment().temp_dir.?);
+    }
 }

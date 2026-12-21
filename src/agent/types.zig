@@ -10,9 +10,13 @@ pub const SystemEnvironment = struct {
     cwd: ?[]const u8 = null,
     /// Additional workspace root directories expanding the session's filesystem scope.
     additional_directories: []const []const u8 = &.{},
-    /// Host process environment variables (e.g. `init.minimal.environ`).
-    /// Defaults to `.empty`, in which case tools fall back to platform defaults (e.g. `/tmp`).
-    environ: std.process.Environ = .empty,
+    /// Directory for session-scoped temporary files (must be an absolute path if provided).
+    /// When null (or invalid), `SessionState.init` resolves a platform default from `environ_map`
+    /// (`TMPDIR` -> `/tmp` on POSIX; `TEMP`/`TMP`/`USERPROFILE`/`SystemRoot` -> `C:\Windows\Temp` on Windows).
+    temp_dir: ?[]const u8 = null,
+    /// Immutable host process environment variables (e.g. `init.environ_map`).
+    /// Deep-copied into `SessionState`'s arena on `SessionState.init`.
+    environ_map: ?*const std.process.Environ.Map = null,
 };
 
 /// Configuration for initializing a Session.

@@ -18,6 +18,43 @@ pub fn resolveDirectoryPath(allocator: Allocator, io: Io, path: []const u8) Allo
     return try allocator.dupe(u8, buf[0..len]);
 }
 
+/// Resolves the host temporary directory from `environ_map`, falling back to platform defaults.
+///
+/// - POSIX: `TMPDIR` (if non-empty and absolute), otherwise `"/tmp"`.
+/// - Windows: `TEMP`, `TMP`, `USERPROFILE\AppData\Local\Temp`, `SystemRoot\Temp`,
+///   otherwise `"C:\\Windows\\Temp"`.
+///
+/// Always returns a caller-owned slice allocated with `allocator`.
+pub fn resolveTempDir(allocator: Allocator, environ_map: ?*const std.process.Environ.Map) Allocator.Error![]u8 {
+    if (builtin.os.tag == .windows) {
+        if (environ_map) |map| {
+            inline for (.{ "TEMP", "TMP" }) |var_name| {
+                if (map.get(var_name)) |val| {
+                    if (val.len > 0 and std.fs.path.isAbsolute(val)) return try allocator.dupe(u8, val);
+                }
+            }
+            if (map.get("USERPROFILE")) |profile| {
+                if (profile.len > 0 and std.fs.path.isAbsolute(profile)) {
+                    return std.fs.path.join(allocator, &.{ profile, "AppData", "Local", "Temp" });
+                }
+            }
+            if (map.get("SystemRoot")) |sys_root| {
+                if (sys_root.len > 0 and std.fs.path.isAbsolute(sys_root)) {
+                    return std.fs.path.join(allocator, &.{ sys_root, "Temp" });
+                }
+            }
+        }
+        return try allocator.dupe(u8, "C:\\Windows\\Temp");
+    } else {
+        if (environ_map) |map| {
+            if (map.get("TMPDIR")) |val| {
+                if (val.len > 0 and std.fs.path.isAbsolute(val)) return try allocator.dupe(u8, val);
+            }
+        }
+        return try allocator.dupe(u8, "/tmp");
+    }
+}
+
 test resolveDirectoryPath {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -78,5 +115,40 @@ test resolveDirectoryPath {
         const resolved = (try resolveDirectoryPath(allocator, io, link_path)).?;
         defer allocator.free(resolved);
         try std.testing.expectEqualStrings(target_path, resolved);
+    }
+}
+
+test "resolveTempDir on POSIX honors TMPDIR and falls back on null, missing, empty, or relative values" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+
+    // Null environ_map -> /tmp
+    {
+        const dir = try resolveTempDir(allocator, null);
+        defer allocator.free(dir);
+        try std.testing.expectEqualStrings("/tmp", dir);
+    }
+
+    // Custom absolute TMPDIR
+    {
+        var map = std.process.Environ.Map.init(allocator);
+        defer map.deinit();
+        try map.put("TMPDIR", "/custom/tmp/path");
+
+        const dir = try resolveTempDir(allocator, &map);
+        defer allocator.free(dir);
+        try std.testing.expectEqualStrings("/custom/tmp/path", dir);
+    }
+
+    // Missing, empty, or relative TMPDIR -> /tmp
+    const fallback_cases = [_]?[]const u8{ null, "", "relative/tmp", "." };
+    for (fallback_cases) |maybe_tmpdir| {
+        var map = std.process.Environ.Map.init(allocator);
+        defer map.deinit();
+        if (maybe_tmpdir) |val| try map.put("TMPDIR", val);
+
+        const dir = try resolveTempDir(allocator, &map);
+        defer allocator.free(dir);
+        try std.testing.expectEqualStrings("/tmp", dir);
     }
 }

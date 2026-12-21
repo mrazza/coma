@@ -74,6 +74,7 @@ fn executeCommandWithTimeout(
     const run_res = std.process.run(allocator, io, .{
         .argv = argv,
         .cwd = cwd,
+        .environ_map = sys_env.environ_map,
         .timeout = timeout,
         .stdout_limit = std.Io.Limit.limited(MAX_PROCESS_STREAM_BYTES),
         .stderr_limit = std.Io.Limit.limited(MAX_PROCESS_STREAM_BYTES),
@@ -230,7 +231,7 @@ fn processStream(allocator: std.mem.Allocator, io: std.Io, ctx: agent.ToolCallCo
     defer allocator.free(reason_str);
 
     const tracker = ctx.getOrInitState(TempFileTracker, TempFileTracker.initInPlace) catch return error.OutOfMemory;
-    if (tracker.writeFile(io, ctx.getSystemEnvironment().environ, prefix, content)) |temp_path| {
+    if (tracker.writeFile(io, ctx.getSystemEnvironment().temp_dir.?, prefix, content)) |temp_path| {
         return try std.fmt.allocPrint(
             allocator,
             "{s}\n\n[Output truncated to {s}. Full output saved to {s}]",
@@ -409,7 +410,7 @@ test "Shell tool line cutoff and temp file overflow" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = try SessionState.init(testing_allocator, io, .{ .environ = std.testing.environ });
+    var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
     const tool = sh;
@@ -628,7 +629,7 @@ test "overflow files created during tool execution are automatically deleted on 
     defer if (temp_file_path) |p| testing_allocator.free(p);
 
     {
-        var session_state = try SessionState.init(testing_allocator, io, .{ .environ = std.testing.environ });
+        var session_state = try SessionState.init(testing_allocator, io, .{});
         defer session_state.deinit();
 
         const tool = sh;
@@ -671,7 +672,7 @@ test "processStream overflow files are tracked and cleaned up on session_state.d
     defer if (temp_path_stderr) |p| testing_allocator.free(p);
 
     {
-        var session_state = try SessionState.init(testing_allocator, io, .{ .environ = std.testing.environ });
+        var session_state = try SessionState.init(testing_allocator, io, .{});
         defer session_state.deinit();
 
         const dummy_tool = sh;
@@ -701,7 +702,7 @@ test "processStream overflow files are tracked and cleaned up on session_state.d
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, temp_path_stderr.?, .{ .mode = .read_only }));
 }
 
-test "processStream uses TMPDIR from session_state SystemEnvironment.environ and cleans up on deinit" {
+test "processStream uses TMPDIR from session_state SystemEnvironment.environ_map and cleans up on deinit" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -714,14 +715,12 @@ test "processStream uses TMPDIR from session_state SystemEnvironment.environ and
     var map = std.process.Environ.Map.init(testing_allocator);
     defer map.deinit();
     try map.put("TMPDIR", tmp_path);
-    const env: std.process.Environ = .{ .block = try map.createPosixBlock(testing_allocator, .{}) };
-    defer env.block.deinit(testing_allocator);
 
     var temp_path: ?[]const u8 = null;
     defer if (temp_path) |p| testing_allocator.free(p);
 
     {
-        var session_state = try SessionState.init(testing_allocator, io, .{ .environ = env });
+        var session_state = try SessionState.init(testing_allocator, io, .{ .environ_map = &map });
         defer session_state.deinit();
 
         const dummy_tool = sh;
@@ -740,6 +739,33 @@ test "processStream uses TMPDIR from session_state SystemEnvironment.environ and
     }
 
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, temp_path.?, .{}));
+}
+
+test "Shell tool passes session_state SystemEnvironment.environ_map to child process" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing_allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var map = std.process.Environ.Map.init(testing_allocator);
+    defer map.deinit();
+    try map.put("COMA_SESSION_TEST_VAR", "hello_session_env");
+
+    var session_state = try SessionState.init(testing_allocator, io, .{ .environ_map = &map });
+    defer session_state.deinit();
+
+    const tool = sh;
+    const args: []const llm.types.Argument = &.{
+        .{ .name = "command", .value = .{ .string = "printf '%s' \"$COMA_SESSION_TEST_VAR\"" } },
+    };
+
+    var result = try tool.execute(testing_allocator, io, &session_state, "call_env_test", args);
+    defer result.deinit();
+
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(@as(?u32, 0), parsed.value.exit_code);
+    try std.testing.expectEqualStrings("hello_session_env", parsed.value.stdout);
 }
 
 test "Shell tool executes inside session_state SystemEnvironment.cwd" {
@@ -823,7 +849,7 @@ test "Concurrent processStream overflow tracking is thread-safe and cleaned up o
     };
 
     {
-        var session_state = try SessionState.init(testing_allocator, io, .{ .environ = std.testing.environ });
+        var session_state = try SessionState.init(testing_allocator, io, .{});
         defer session_state.deinit();
 
         const dummy_tool = sh;
