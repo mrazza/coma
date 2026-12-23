@@ -212,6 +212,12 @@ fn validateUniqueTypeNames(comptime param_type: llm.types.Tool.Param.Type, compt
         .string, .integer, .float, .boolean, .enumeration => null,
         .array => |elem_type| validateUniqueTypeNames(elem_type.*, path ++ "[]"),
         .object => |props| validateUniqueParamNames(props, path),
+        .any_of => |variants| blk: {
+            for (variants) |variant| {
+                if (validateUniqueTypeNames(variant, path)) |err| break :blk err;
+            }
+            break :blk null;
+        },
     };
 }
 
@@ -240,6 +246,7 @@ fn describeParamType(comptime param_type: llm.types.Tool.Param.Type, comptime re
         .boolean => "bool",
         .array => "[]const <element>",
         .object => |props| if (props.len == 0) "[]const Argument or struct {}" else "struct matching object properties",
+        .any_of => "Argument.Value",
     };
     return if (required) inner else "?" ++ inner;
 }
@@ -282,6 +289,45 @@ fn containsString(comptime haystack: []const []const u8, comptime needle: []cons
         if (std.mem.eql(u8, item, needle)) return true;
     }
     return false;
+}
+
+fn containsStringRuntime(haystack: []const []const u8, needle: []const u8) bool {
+    for (haystack) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
+fn validateTypeSchema(
+    comptime param_type: llm.types.Tool.Param.Type,
+    comptime tool_name: []const u8,
+    comptime param_path: []const u8,
+) ?ValidationErr {
+    return switch (param_type) {
+        .string, .integer, .float, .boolean => null,
+        .enumeration => |values| validateEnumValues(values, tool_name, param_path),
+        .array => |elem_type| validateTypeSchema(elem_type.*, tool_name, param_path ++ "[]"),
+        .object => |props| blk: {
+            for (props) |prop| {
+                if (validateTypeSchema(prop.type, tool_name, joinParamPath(param_path, prop.name))) |err| {
+                    break :blk err;
+                }
+            }
+            break :blk null;
+        },
+        .any_of => |variants| blk: {
+            if (variants.len == 0) {
+                break :blk .{
+                    .code = ValidationError.UnsupportedType,
+                    .msg = "any_of parameter must define at least one variant (tool: " ++ tool_name ++ ", param: " ++ param_path ++ ")",
+                };
+            }
+            for (variants) |variant| {
+                if (validateTypeSchema(variant, tool_name, param_path)) |err| break :blk err;
+            }
+            break :blk null;
+        },
+    };
 }
 
 fn validateParamType(
@@ -373,6 +419,12 @@ fn validateParamType(
                 }
             }
         },
+        .any_of => |variants| {
+            if (validateTypeSchema(.{ .any_of = variants }, tool_name, param_path)) |err| return err;
+            if (InnerT != Argument.Value) {
+                return typeMismatchErr(tool_name, param_path, describeParamType(param_type, required), ParamType);
+            }
+        },
     }
 
     return null;
@@ -380,11 +432,50 @@ fn validateParamType(
 
 fn typeNeedsArena(comptime param_type: llm.types.Tool.Param.Type) bool {
     return switch (param_type) {
-        .string, .integer, .float, .boolean, .enumeration => false,
+        .string, .integer, .float, .boolean, .enumeration, .any_of => false,
         .array => true,
         .object => |properties| blk: {
             for (properties) |prop| {
                 if (typeNeedsArena(prop.type)) break :blk true;
+            }
+            break :blk false;
+        },
+    };
+}
+
+fn matchesParamType(param_type: llm.types.Tool.Param.Type, value: Argument.Value) bool {
+    return switch (param_type) {
+        .string => value == .string,
+        .integer => value == .integer,
+        .float => value == .float or value == .integer,
+        .boolean => value == .boolean,
+        .enumeration => |values| value == .string and containsStringRuntime(values, value.string),
+        .array => |elem_type| blk: {
+            if (value != .array) break :blk false;
+            for (value.array) |elem| {
+                if (!matchesParamType(elem_type.*, elem)) break :blk false;
+            }
+            break :blk true;
+        },
+        .object => |properties| blk: {
+            if (value != .object) break :blk false;
+            if (properties.len == 0) break :blk true;
+            for (properties) |prop| {
+                if (findArgument(value.object, prop.name)) |arg| {
+                    if (arg.value == .null) {
+                        if (prop.required) break :blk false;
+                    } else if (!matchesParamType(prop.type, arg.value)) {
+                        break :blk false;
+                    }
+                } else if (prop.required) {
+                    break :blk false;
+                }
+            }
+            break :blk true;
+        },
+        .any_of => |variants| blk: {
+            for (variants) |variant| {
+                if (matchesParamType(variant, value)) break :blk true;
             }
             break :blk false;
         },
@@ -463,6 +554,12 @@ fn decodeValue(
                 }
             }
             break :blk out;
+        },
+        .any_of => |variants| blk: {
+            for (variants) |variant| {
+                if (matchesParamType(variant, value)) break :blk value;
+            }
+            return CallError.ArgumentTypeMismatch;
         },
     };
 }
@@ -2095,4 +2192,136 @@ test "Tool propagates error.Canceled on execution" {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     try std.testing.expectError(error.Canceled, tool.execute(allocator, arena.allocator(), io, &session_state, "id_cancel", &.{}));
+}
+
+test "Tool.fromFn supports any_of parameters with Argument.Value and runtime validation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var session_state = try SessionState.init(allocator, io, .{});
+    defer session_state.deinit();
+
+    const ping_props = [_]llm.types.Tool.Param{
+        .{ .name = "kind", .description = "", .type = .{ .enumeration = &.{"ping"} }, .required = true },
+        .{ .name = "msg", .description = "", .type = .string, .required = false },
+    };
+    const num_props = [_]llm.types.Tool.Param{
+        .{ .name = "kind", .description = "", .type = .{ .enumeration = &.{"num"} }, .required = true },
+        .{ .name = "val", .description = "", .type = .integer, .required = true },
+    };
+
+    const id_variants = [_]llm.types.Tool.Param.Type{ .string, .integer };
+    const act_variants = [_]llm.types.Tool.Param.Type{
+        .{ .object = &ping_props },
+        .{ .object = &num_props },
+    };
+
+    const desc: llm.types.Tool = .{
+        .name = "union_tool",
+        .description = "Accepts union params",
+        .parameters = &.{
+            .{ .name = "identifier", .description = "str or int", .type = .{ .any_of = &id_variants }, .required = true },
+            .{ .name = "action", .description = "ping or num", .type = .{ .any_of = &act_variants }, .required = false },
+        },
+    };
+
+    const Impl = struct {
+        fn run(alloc: Allocator, identifier: Argument.Value, action: ?Argument.Value) ![]const u8 {
+            const id_str = switch (identifier) {
+                .string => |s| try std.fmt.allocPrint(alloc, "str:{s}", .{s}),
+                .integer => |i| try std.fmt.allocPrint(alloc, "int:{d}", .{i}),
+                else => unreachable,
+            };
+            defer alloc.free(id_str);
+            const act_kind: []const u8 = if (action) |a|
+                findArgument(a.object, "kind").?.value.string
+            else
+                "none";
+            return std.fmt.allocPrint(alloc, "{s}|{s}", .{ id_str, act_kind });
+        }
+    };
+
+    const tool = Tool.fromFn(desc, Impl.run);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // 1. String identifier + ping object
+    {
+        const ping_args = [_]Argument{.{ .name = "kind", .value = .{ .string = "ping" } }};
+        const res = try tool.execute(allocator, arena.allocator(), io, &session_state, "c1", &.{
+            .{ .name = "identifier", .value = .{ .string = "abc" } },
+            .{ .name = "action", .value = .{ .object = &ping_args } },
+        });
+        try std.testing.expectEqualStrings("str:abc|ping", res.result);
+    }
+
+    // 2. Integer identifier + omitted optional action
+    {
+        const res = try tool.execute(allocator, arena.allocator(), io, &session_state, "c2", &.{
+            .{ .name = "identifier", .value = .{ .integer = 42 } },
+        });
+        try std.testing.expectEqualStrings("int:42|none", res.result);
+    }
+
+    // 3. Mismatched primitive identifier (boolean) -> ArgumentTypeMismatch
+    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, arena.allocator(), io, &session_state, "c3", &.{
+        .{ .name = "identifier", .value = .{ .boolean = true } },
+    }));
+
+    // 4. Mismatched discriminated object (missing required `val` on `num`) -> ArgumentTypeMismatch
+    {
+        const bad_num = [_]Argument{.{ .name = "kind", .value = .{ .string = "num" } }};
+        try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, arena.allocator(), io, &session_state, "c4", &.{
+            .{ .name = "identifier", .value = .{ .string = "ok" } },
+            .{ .name = "action", .value = .{ .object = &bad_num } },
+        }));
+    }
+}
+
+test "makeExecuteFn rejects invalid any_of descriptors and wrong Zig param types" {
+    const ValidFn = struct {
+        fn run(_: Allocator, _: Argument.Value) ![]const u8 {
+            return "";
+        }
+    };
+    const WrongFn = struct {
+        fn run(_: Allocator, _: []const u8) ![]const u8 {
+            return "";
+        }
+    };
+
+    // 1. Empty any_of rejected
+    const empty_desc: llm.types.Tool = .{
+        .name = "t1",
+        .description = "d",
+        .parameters = &.{
+            .{ .name = "u", .description = "d", .type = .{ .any_of = &.{} }, .required = true },
+        },
+    };
+    try std.testing.expectEqual(ValidationError.UnsupportedType, (comptime makeExecuteFn(empty_desc, ValidFn.run)).err.code);
+
+    // 2. Duplicate property name inside an any_of object branch rejected
+    const dup_obj = [_]llm.types.Tool.Param{
+        .{ .name = "x", .description = "d", .type = .string, .required = true },
+        .{ .name = "x", .description = "d", .type = .integer, .required = true },
+    };
+    const dup_variants = [_]llm.types.Tool.Param.Type{.{ .object = &dup_obj }};
+    const dup_desc: llm.types.Tool = .{
+        .name = "t2",
+        .description = "d",
+        .parameters = &.{
+            .{ .name = "u", .description = "d", .type = .{ .any_of = &dup_variants }, .required = true },
+        },
+    };
+    try std.testing.expectEqual(ValidationError.DuplicateParameterName, (comptime makeExecuteFn(dup_desc, ValidFn.run)).err.code);
+
+    // 3. Non-Argument.Value Zig param rejected
+    const prim_variants = [_]llm.types.Tool.Param.Type{ .string, .integer };
+    const mismatch_desc: llm.types.Tool = .{
+        .name = "t3",
+        .description = "d",
+        .parameters = &.{
+            .{ .name = "u", .description = "d", .type = .{ .any_of = &prim_variants }, .required = true },
+        },
+    };
+    try std.testing.expectEqual(ValidationError.ArgumentTypeMismatch, (comptime makeExecuteFn(mismatch_desc, WrongFn.run)).err.code);
 }

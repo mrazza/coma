@@ -33,6 +33,8 @@ pub const Tool = struct {
             enumeration: []const []const u8,
             array: *const Type,
             object: []const Param,
+            /// Union of accepted parameter types (JSON Schema `anyOf` / `oneOf`).
+            any_of: []const Type,
         };
 
         /// The name of the parameter.

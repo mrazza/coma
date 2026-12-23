@@ -118,44 +118,69 @@ pub const Function = struct {
                 boolean,
                 array: *const Schema,
                 object: ObjectSchema,
+                /// Union of accepted schemas serialized as JSON Schema `"anyOf"` (without a sibling `"type"`).
+                any_of: []const Schema,
             };
 
             pub fn jsonStringify(self: Schema, jw: anytype) !void {
                 try jw.beginObject();
-                try jw.objectField("type");
-                try jw.write(@tagName(self.kind));
-
-                if (self.description) |desc| {
-                    try jw.objectField("description");
-                    try jw.write(desc);
-                }
-
                 switch (self.kind) {
-                    .string => |maybe_enum| {
-                        if (maybe_enum) |values| {
-                            if (values.len > 0) {
-                                try jw.objectField("enum");
-                                try jw.write(values);
+                    .any_of => |variants| {
+                        if (variants.len == 0) {
+                            // Defensive fallback: Gemini rejects empty `"anyOf": []`.
+                            try jw.objectField("type");
+                            try jw.write("string");
+                            if (self.description) |desc| {
+                                try jw.objectField("description");
+                                try jw.write(desc);
                             }
+                        } else {
+                            if (self.description) |desc| {
+                                try jw.objectField("description");
+                                try jw.write(desc);
+                            }
+                            try jw.objectField("anyOf");
+                            try jw.write(variants);
                         }
                     },
-                    .integer, .number, .boolean => {},
-                    .array => |items| {
-                        try jw.objectField("items");
-                        try jw.write(items.*);
-                    },
-                    .object => |obj| {
-                        if (obj.properties) |properties| {
-                            try jw.objectField("properties");
-                            try jw.beginObject();
-                            for (properties) |prop| {
-                                try jw.write(prop);
-                            }
-                            try jw.endObject();
+                    else => {
+                        try jw.objectField("type");
+                        try jw.write(@tagName(self.kind));
+
+                        if (self.description) |desc| {
+                            try jw.objectField("description");
+                            try jw.write(desc);
                         }
-                        if (obj.required) |required| {
-                            try jw.objectField("required");
-                            try jw.write(required);
+
+                        switch (self.kind) {
+                            .string => |maybe_enum| {
+                                if (maybe_enum) |values| {
+                                    if (values.len > 0) {
+                                        try jw.objectField("enum");
+                                        try jw.write(values);
+                                    }
+                                }
+                            },
+                            .integer, .number, .boolean => {},
+                            .array => |items| {
+                                try jw.objectField("items");
+                                try jw.write(items.*);
+                            },
+                            .object => |obj| {
+                                if (obj.properties) |properties| {
+                                    try jw.objectField("properties");
+                                    try jw.beginObject();
+                                    for (properties) |prop| {
+                                        try jw.write(prop);
+                                    }
+                                    try jw.endObject();
+                                }
+                                if (obj.required) |required| {
+                                    try jw.objectField("required");
+                                    try jw.write(required);
+                                }
+                            },
+                            .any_of => unreachable,
                         }
                     },
                 }
@@ -994,4 +1019,37 @@ test "Schema jsonStringify omits empty enum slice" {
     const json_str = try std.json.Stringify.valueAlloc(allocator, schema, .{});
     defer allocator.free(json_str);
     try std.testing.expectEqualStrings("{\"type\":\"string\"}", json_str);
+}
+
+test "Schema jsonStringify emits anyOf without type and falls back on empty any_of" {
+    const allocator = std.testing.allocator;
+
+    // 1. Multi-variant anyOf omits "type" and preserves "description"
+    {
+        const variants = [_]Function.Parameters.Schema{
+            .{ .kind = .{ .string = null } },
+            .{ .kind = .integer },
+        };
+        const schema: Function.Parameters.Schema = .{
+            .description = "String or integer",
+            .kind = .{ .any_of = &variants },
+        };
+        const json_str = try std.json.Stringify.valueAlloc(allocator, schema, .{});
+        defer allocator.free(json_str);
+        try std.testing.expectEqualStrings(
+            "{\"description\":\"String or integer\",\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}",
+            json_str,
+        );
+    }
+
+    // 2. Empty any_of falls back defensively to "type":"string"
+    {
+        const schema: Function.Parameters.Schema = .{
+            .description = "Fallback",
+            .kind = .{ .any_of = &.{} },
+        };
+        const json_str = try std.json.Stringify.valueAlloc(allocator, schema, .{});
+        defer allocator.free(json_str);
+        try std.testing.expectEqualStrings("{\"type\":\"string\",\"description\":\"Fallback\"}", json_str);
+    }
 }
