@@ -71,7 +71,7 @@ pub const McpTool = struct {
 
         const json_args = try schema.argumentsToJsonValue(temp_arena.allocator(), args);
 
-        var call_res = self.client.callTool(allocator, self.raw_name, json_args) catch |err| switch (err) {
+        const call_res = self.client.callTool(temp_arena.allocator(), self.raw_name, json_args) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             error.Timeout => {
                 return try std.fmt.allocPrint(
@@ -95,18 +95,17 @@ pub const McpTool = struct {
                 );
             },
         };
-        defer call_res.deinit();
 
         switch (call_res) {
             .rpc_error => |rpc_err| {
                 return try std.fmt.allocPrint(
                     allocator,
                     "MCP JSON-RPC error ({d}) calling '{s}': {s}",
-                    .{ rpc_err.err.code, self.raw_name, rpc_err.err.message },
+                    .{ rpc_err.code, self.raw_name, rpc_err.message },
                 );
             },
             .ok => |ok_res| {
-                return try formatCallToolResult(allocator, ok_res.value);
+                return try formatCallToolResult(allocator, ok_res);
             },
         }
     }
@@ -122,11 +121,7 @@ tool_ptrs: []const *const agent.Tool,
 const ConnectedServer = struct {
     name: []const u8,
     client: *Client,
-    listed: ?Client.ListedTools,
-
-    fn toolDefs(self: *const ConnectedServer) []const protocol.McpToolDef {
-        return if (self.listed) |l| l.tools else &.{};
-    }
+    tools: []const protocol.McpToolDef,
 };
 
 /// Spawns MCP servers, initializes connections, lists tools, converts schemas,
@@ -137,16 +132,13 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
 
+    var handshake_arena = std.heap.ArenaAllocator.init(allocator);
+    defer handshake_arena.deinit();
+
     var transports: std.ArrayList(*Transport) = .empty;
     var clients: std.ArrayList(*Client) = .empty;
     var connected: std.ArrayList(ConnectedServer) = .empty;
-
-    defer {
-        for (connected.items) |*srv| {
-            if (srv.listed) |*l| l.deinit();
-        }
-        connected.deinit(allocator);
-    }
+    defer connected.deinit(allocator);
 
     errdefer {
         for (clients.items) |c| {
@@ -183,23 +175,20 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
             return err;
         };
 
-        var init_res = try client.initialize();
-        const advertises_tools = switch (init_res.value.capabilities) {
+        const init_res = try client.initialize(handshake_arena.allocator());
+        const advertises_tools = switch (init_res.capabilities) {
             .object => |obj| if (obj.get("tools")) |t| t == .object else false,
             else => false,
         };
-        init_res.deinit();
-
-        var maybe_listed: ?Client.ListedTools = if (advertises_tools)
-            try client.listTools(allocator)
+        const listed_tools: []const protocol.McpToolDef = if (advertises_tools)
+            try client.listTools(handshake_arena.allocator())
         else
-            null;
-        errdefer if (maybe_listed) |*l| l.deinit();
+            &.{};
 
         try connected.append(allocator, .{
             .name = spec.name,
             .client = client,
-            .listed = maybe_listed,
+            .tools = listed_tools,
         });
     }
     if (options.failed_server_name) |out| out.* = null;
@@ -216,7 +205,7 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
             gop.value_ptr.* += 1;
         }
         for (connected.items) |srv| {
-            for (srv.toolDefs()) |tool_def| {
+            for (srv.tools) |tool_def| {
                 const sanitized_raw = try sanitizeToolName(arena.allocator(), tool_def.name);
                 const gop = try raw_counts.getOrPut(allocator, sanitized_raw);
                 if (!gop.found_existing) gop.value_ptr.* = 0;
@@ -238,7 +227,7 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
     const arena_alloc = arena.allocator();
 
     for (connected.items) |srv| {
-        for (srv.toolDefs()) |tool_def| {
+        for (srv.tools) |tool_def| {
             const resolved_name = switch (options.naming_policy) {
                 .prefix_server => try makePrefixedName(arena_alloc, srv.name, tool_def.name),
                 .raw => try sanitizeToolName(arena_alloc, tool_def.name),

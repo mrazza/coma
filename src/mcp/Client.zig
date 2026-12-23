@@ -29,51 +29,10 @@ pub const Error = error{
     RpcError,
 } || Transport.Error || Io.Timeout.Error;
 
-pub const InitResult = struct {
-    arena: std.heap.ArenaAllocator,
-    value: protocol.InitializeResult,
-
-    pub fn deinit(self: *InitResult) void {
-        self.arena.deinit();
-        self.* = undefined;
-    }
-};
-
-pub const ListedTools = struct {
-    arena: std.heap.ArenaAllocator,
-    tools: []const protocol.McpToolDef,
-
-    pub fn deinit(self: *ListedTools) void {
-        self.arena.deinit();
-        self.* = undefined;
-    }
-};
-
-pub const CallResult = union(enum) {
-    ok: struct {
-        arena: std.heap.ArenaAllocator,
-        value: protocol.CallToolResult,
-
-        pub fn deinit(self: *@This()) void {
-            self.arena.deinit();
-        }
-    },
-    rpc_error: struct {
-        arena: std.heap.ArenaAllocator,
-        err: json_rpc.Error,
-
-        pub fn deinit(self: *@This()) void {
-            self.arena.deinit();
-        }
-    },
-
-    pub fn deinit(self: *CallResult) void {
-        switch (self.*) {
-            .ok => |*v| v.deinit(),
-            .rpc_error => |*e| e.deinit(),
-        }
-        self.* = undefined;
-    }
+/// Passive outcome of calling an MCP tool, allocated into the caller's `arena`.
+pub const CallOutcome = union(enum) {
+    ok: protocol.CallToolResult,
+    rpc_error: json_rpc.Error,
 };
 
 const ResponseOutcome = union(enum) {
@@ -159,7 +118,10 @@ pub fn deinit(self: *Client) void {
 }
 
 /// Performs the MCP `initialize` handshake and sends `notifications/initialized`.
-pub fn initialize(self: *Client) Error!InitResult {
+///
+/// All retained strings and JSON values in the returned `InitializeResult` are allocated
+/// into the caller-provided `arena`.
+pub fn initialize(self: *Client, arena: Allocator) Error!protocol.InitializeResult {
     const outcome = try self.sendRequest(
         "initialize",
         protocol.InitializeParams{
@@ -178,13 +140,13 @@ pub fn initialize(self: *Client) Error!InitResult {
         },
         .result => |res| {
             var res_arena = res.arena;
-            errdefer res_arena.deinit();
+            defer res_arena.deinit();
 
-            const init_val = std.json.innerParseFromValue(
+            var init_val = std.json.innerParseFromValue(
                 protocol.InitializeResult,
-                res_arena.allocator(),
+                arena,
                 res.value,
-                .{ .ignore_unknown_fields = true },
+                .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.InvalidResponse,
@@ -194,52 +156,25 @@ pub fn initialize(self: *Client) Error!InitResult {
                 return error.UnsupportedProtocolVersion;
             }
 
+            init_val.capabilities = protocol.cloneJsonValue(arena, init_val.capabilities) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NestingTooDeep => return error.InvalidResponse,
+            };
+
             try self.sendNotification("notifications/initialized", @as(?struct {}, null));
 
-            return .{
-                .arena = res_arena,
-                .value = init_val,
-            };
+            return init_val;
         },
     }
 }
 
-const max_clone_depth: usize = 64;
-
-fn cloneJsonValue(arena: Allocator, val: std.json.Value, depth: usize) (Allocator.Error || error{NestingTooDeep})!std.json.Value {
-    if (depth > max_clone_depth) return error.NestingTooDeep;
-    return switch (val) {
-        .null, .bool, .integer, .float => val,
-        .string => |s| .{ .string = try arena.dupe(u8, s) },
-        .number_string => |s| .{ .number_string = try arena.dupe(u8, s) },
-        .array => |arr| blk: {
-            var cloned = try std.json.Array.initCapacity(arena, arr.items.len);
-            for (arr.items) |item| {
-                cloned.appendAssumeCapacity(try cloneJsonValue(arena, item, depth + 1));
-            }
-            break :blk .{ .array = cloned };
-        },
-        .object => |obj| blk: {
-            var cloned: std.json.ObjectMap = .empty;
-            try cloned.ensureTotalCapacity(arena, obj.count());
-            var it = obj.iterator();
-            while (it.next()) |entry| {
-                const key = try arena.dupe(u8, entry.key_ptr.*);
-                const cloned_val = try cloneJsonValue(arena, entry.value_ptr.*, depth + 1);
-                cloned.putAssumeCapacityNoClobber(key, cloned_val);
-            }
-            break :blk .{ .object = cloned };
-        },
-    };
-}
-
 /// Lists all tools exposed by the MCP server, following `nextCursor` pagination.
-pub fn listTools(self: *Client, allocator: Allocator) Error!ListedTools {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    errdefer arena.deinit();
-
-    const arena_alloc = arena.allocator();
+///
+/// All returned `McpToolDef` entries, strings, and `inputSchema` trees are allocated
+/// into the caller-provided `arena`.
+pub fn listTools(self: *Client, arena: Allocator) Error![]const protocol.McpToolDef {
     var all_tools: std.ArrayList(protocol.McpToolDef) = .empty;
+    defer all_tools.deinit(self.allocator);
     var seen_cursors: std.StringHashMapUnmanaged(void) = .empty;
     defer seen_cursors.deinit(self.allocator);
     var cursor: ?[]const u8 = null;
@@ -269,7 +204,7 @@ pub fn listTools(self: *Client, allocator: Allocator) Error!ListedTools {
 
                 const page_res = std.json.innerParseFromValue(
                     protocol.ListToolsResult,
-                    arena_alloc,
+                    arena,
                     res.value,
                     .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
                 ) catch |err| switch (err) {
@@ -277,10 +212,10 @@ pub fn listTools(self: *Client, allocator: Allocator) Error!ListedTools {
                     else => return error.InvalidResponse,
                 };
 
-                try all_tools.ensureUnusedCapacity(arena_alloc, page_res.tools.len);
+                try all_tools.ensureUnusedCapacity(self.allocator, page_res.tools.len);
                 for (page_res.tools) |tool_def| {
                     var cloned = tool_def;
-                    cloned.inputSchema = cloneJsonValue(arena_alloc, tool_def.inputSchema, 0) catch |err| switch (err) {
+                    cloned.inputSchema = protocol.cloneJsonValue(arena, tool_def.inputSchema) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.NestingTooDeep => return error.InvalidResponse,
                     };
@@ -299,22 +234,17 @@ pub fn listTools(self: *Client, allocator: Allocator) Error!ListedTools {
         }
     }
 
-    const owned_tools = try all_tools.toOwnedSlice(arena_alloc);
-
-    return .{
-        .arena = arena,
-        .tools = owned_tools,
-    };
+    return try arena.dupe(protocol.McpToolDef, all_tools.items);
 }
 
-/// Calls an MCP tool by name with JSON arguments and returns the parsed `CallResult`.
+/// Calls an MCP tool by name with JSON arguments and returns the passive `CallOutcome`
+/// allocated into the caller-provided `arena`.
 pub fn callTool(
     self: *Client,
-    allocator: Allocator,
+    arena: Allocator,
     name: []const u8,
     arguments: std.json.Value,
-) Error!CallResult {
-    _ = allocator;
+) Error!CallOutcome {
     const args_opt: ?std.json.Value = if (arguments == .null) null else arguments;
     const outcome = try self.sendRequest(
         "tools/call",
@@ -327,32 +257,48 @@ pub fn callTool(
 
     switch (outcome) {
         .transport_closed => return error.TransportClosed,
-        .rpc_error => |e| return .{
-            .rpc_error = .{
-                .arena = e.arena,
-                .err = e.err,
-            },
+        .rpc_error => |e| {
+            var err_arena = e.arena;
+            defer err_arena.deinit();
+
+            const cloned_msg = try arena.dupe(u8, e.err.message);
+            const cloned_data: ?std.json.Value = if (e.err.data) |d|
+                protocol.cloneJsonValue(arena, d) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.NestingTooDeep => return error.InvalidResponse,
+                }
+            else
+                null;
+            return .{
+                .rpc_error = .{
+                    .code = e.err.code,
+                    .message = cloned_msg,
+                    .data = cloned_data,
+                },
+            };
         },
         .result => |res| {
             var res_arena = res.arena;
-            errdefer res_arena.deinit();
+            defer res_arena.deinit();
 
-            const call_val = std.json.innerParseFromValue(
+            var call_val = std.json.innerParseFromValue(
                 protocol.CallToolResult,
-                res_arena.allocator(),
+                arena,
                 res.value,
-                .{ .ignore_unknown_fields = true },
+                .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.InvalidResponse,
             };
 
-            return .{
-                .ok = .{
-                    .arena = res_arena,
-                    .value = call_val,
-                },
-            };
+            if (call_val.structuredContent) |sc| {
+                call_val.structuredContent = protocol.cloneJsonValue(arena, sc) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.NestingTooDeep => return error.InvalidResponse,
+                };
+            }
+
+            return .{ .ok = call_val };
         },
     }
 }
@@ -559,10 +505,12 @@ test "Client initialize handshake negotiates supported version and rejects unsup
         var server_fut = try io.concurrent(ServerTask.run, .{ &mock, io, allocator });
         defer _ = server_fut.cancel(io) catch {};
 
-        var init_res = try client.initialize();
-        defer init_res.deinit();
-        try std.testing.expectEqualStrings("2024-11-05", init_res.value.protocolVersion);
-        try std.testing.expectEqualStrings("mock", init_res.value.serverInfo.?.name);
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+
+        const init_res = try client.initialize(arena.allocator());
+        try std.testing.expectEqualStrings("2024-11-05", init_res.protocolVersion);
+        try std.testing.expectEqualStrings("mock", init_res.serverInfo.?.name);
         try server_fut.await(io);
     }
 
@@ -593,7 +541,10 @@ test "Client initialize handshake negotiates supported version and rejects unsup
         var server_fut = try io.concurrent(ServerTask.run, .{ &mock, io, allocator });
         defer _ = server_fut.cancel(io) catch {};
 
-        try std.testing.expectError(error.UnsupportedProtocolVersion, client.initialize());
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+
+        try std.testing.expectError(error.UnsupportedProtocolVersion, client.initialize(arena.allocator()));
         try server_fut.await(io);
     }
 }
@@ -646,14 +597,16 @@ test "Client listTools paginates across pages via nextCursor" {
     var server_fut = try io.concurrent(ServerTask.run, .{ &mock, io, allocator });
     defer _ = server_fut.cancel(io) catch {};
 
-    var listed = try client.listTools(allocator);
-    defer listed.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const tools = try client.listTools(arena.allocator());
 
     try server_fut.await(io);
-    try std.testing.expectEqual(@as(usize, 2), listed.tools.len);
-    try std.testing.expectEqualStrings("t1", listed.tools[0].name);
-    try std.testing.expectEqualStrings("t2", listed.tools[1].name);
-    try std.testing.expect(listed.tools[0].inputSchema.object.get("properties") != null);
+    try std.testing.expectEqual(@as(usize, 2), tools.len);
+    try std.testing.expectEqualStrings("t1", tools[0].name);
+    try std.testing.expectEqualStrings("t2", tools[1].name);
+    try std.testing.expect(tools[0].inputSchema.object.get("properties") != null);
 }
 
 test "Client multiplexes concurrent tools/call out-of-order and handles ping, unknown request, notifications" {
@@ -736,9 +689,10 @@ test "Client multiplexes concurrent tools/call out-of-order and handles ping, un
 
     const Caller = struct {
         fn call(c: *Client, alloc: Allocator, tool_name: []const u8) ![]u8 {
-            var res = try c.callTool(alloc, tool_name, .{ .object = .empty });
-            defer res.deinit();
-            return try alloc.dupe(u8, res.ok.value.content[0].text.text);
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const res = try c.callTool(arena.allocator(), tool_name, .{ .object = .empty });
+            return try alloc.dupe(u8, res.ok.content[0].text.text);
         }
     };
 
@@ -778,7 +732,10 @@ test "Client request timeout cleans up pending map and late response without lea
     });
     defer client.deinit();
 
-    try std.testing.expectError(error.Timeout, client.callTool(allocator, "slow", .null));
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    try std.testing.expectError(error.Timeout, client.callTool(arena.allocator(), "slow", .null));
 
     // Late response arriving after timeout must be discarded cleanly without leaking
     const req_raw = try mock.popSentWait(io);
@@ -811,8 +768,9 @@ test "Client abrupt transport EOF wakes pending callers with error.TransportClos
 
     const Caller = struct {
         fn call(c: *Client, alloc: Allocator) !void {
-            var res = try c.callTool(alloc, "wait_forever", .null);
-            res.deinit();
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            _ = try c.callTool(arena.allocator(), "wait_forever", .null);
         }
     };
 
@@ -874,10 +832,10 @@ test "Client listTools OOM FailingAllocator sweep across 2-page pagination leaks
         defer server_fut.await(io);
 
         var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
-        if (client.listTools(failing.allocator())) |listed_val| {
-            var listed = listed_val;
-            defer listed.deinit();
-            try std.testing.expectEqual(@as(usize, 2), listed.tools.len);
+        var arena = std.heap.ArenaAllocator.init(failing.allocator());
+        defer arena.deinit();
+        if (client.listTools(arena.allocator())) |tools| {
+            try std.testing.expectEqual(@as(usize, 2), tools.len);
             reached_success = true;
             break;
         } else |err| {
@@ -925,7 +883,10 @@ test "Client readerLoop OOM during parseFromSlice fails pending calls immediatel
     defer _ = server_fut.cancel(io) catch {};
 
     const start_ts = Io.Clock.awake.now(io);
-    try std.testing.expectError(error.TransportClosed, client.callTool(allocator, "oom_test", .null));
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    try std.testing.expectError(error.TransportClosed, client.callTool(arena.allocator(), "oom_test", .null));
     const elapsed_ms = start_ts.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
 
     try server_fut.await(io);
@@ -968,7 +929,9 @@ test "Client listTools rejects length-2 cursor cycle, enforces page cap, and rej
             fut.await(io);
         }
 
-        try std.testing.expectError(error.InvalidResponse, client.listTools(allocator));
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        try std.testing.expectError(error.InvalidResponse, client.listTools(arena.allocator()));
     }
 
     // 2. Exceeding max_list_tools_pages
@@ -1002,7 +965,9 @@ test "Client listTools rejects length-2 cursor cycle, enforces page cap, and rej
             fut.await(io);
         }
 
-        try std.testing.expectError(error.InvalidResponse, client.listTools(allocator));
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        try std.testing.expectError(error.InvalidResponse, client.listTools(arena.allocator()));
     }
 
     // 3. Deeply nested inputSchema exceeds cloneJsonValue depth cap
@@ -1042,6 +1007,8 @@ test "Client listTools rejects length-2 cursor cycle, enforces page cap, and rej
             fut.await(io);
         }
 
-        try std.testing.expectError(error.InvalidResponse, client.listTools(allocator));
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        try std.testing.expectError(error.InvalidResponse, client.listTools(arena.allocator()));
     }
 }
