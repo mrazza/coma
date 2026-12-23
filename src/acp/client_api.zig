@@ -140,7 +140,7 @@ pub const McpServerType = enum {
 /// See protocol docs: [MCP Servers](https://agentclientprotocol.com/protocol/session-setup#mcp-servers)
 pub const McpServer = union(McpServerType) {
     /// HTTP-based MCP server.
-    http: void,
+    http: McpServerHttp,
     /// Server-Sent Events (SSE) based MCP server.
     sse: void,
     /// ACP-based MCP server.
@@ -159,13 +159,36 @@ pub const McpServer = union(McpServerType) {
             try std.json.innerParseFromValue(McpServerType, allocator, type_val, options)
         else
             McpServerType.stdio;
+
+        // Ignore the discriminator `"type"` and optional ACP `"_meta"` fields inside the variant object.
+        var variant_opts = options;
+        variant_opts.ignore_unknown_fields = true;
+
         return switch (server_type) {
-            .http => .{ .http = {} },
+            .http => .{ .http = try std.json.innerParseFromValue(McpServerHttp, allocator, source, variant_opts) },
             .sse => .{ .sse = {} },
             .acp => .{ .acp = {} },
-            .stdio => .{ .stdio = try std.json.innerParseFromValue(McpServerStdio, allocator, source, options) },
+            .stdio => .{ .stdio = try std.json.innerParseFromValue(McpServerStdio, allocator, source, variant_opts) },
         };
     }
+};
+
+/// HTTP (Streamable HTTP) transport configuration for an MCP server.
+pub const McpServerHttp = struct {
+    /// Human-readable name identifying this MCP server.
+    name: []const u8,
+    /// Target URL of the MCP server endpoint.
+    url: []const u8,
+    /// Optional custom HTTP headers to send with requests.
+    headers: []const HttpHeader = &.{},
+};
+
+/// An HTTP header to include when connecting to an HTTP MCP server.
+pub const HttpHeader = struct {
+    /// The name of the HTTP header.
+    name: []const u8,
+    /// The value of the HTTP header.
+    value: []const u8,
 };
 
 /// Stdio transport configuration for an MCP server.
@@ -323,17 +346,62 @@ test "json parse McpServer stdio with omitted optional args and env" {
 
 test "json parse McpServer http" {
     const allocator = std.testing.allocator;
-    const json_str =
-        \\{
-        \\  "type": "http"
-        \\}
-    ;
 
-    const parsed = try std.json.parseFromSlice(McpServer, allocator, json_str, .{});
-    defer parsed.deinit();
+    // 1. Full HTTP config with headers and ACP `_meta`
+    {
+        const json_str =
+            \\{
+            \\  "type": "http",
+            \\  "name": "mattermost-bridge",
+            \\  "url": "http://127.0.0.1:8000/mcp",
+            \\  "headers": [
+            \\    {"name": "Authorization", "value": "Bearer secret", "_meta": {"source": "env"}}
+            \\  ],
+            \\  "_meta": {"origin": "bridge"}
+            \\}
+        ;
 
-    const server = parsed.value;
-    try std.testing.expectEqual(McpServerType.http, @as(McpServerType, server));
+        const parsed = try std.json.parseFromSlice(McpServer, allocator, json_str, .{});
+        defer parsed.deinit();
+
+        const server = parsed.value;
+        try std.testing.expectEqual(McpServerType.http, @as(McpServerType, server));
+        try std.testing.expectEqualStrings("mattermost-bridge", server.http.name);
+        try std.testing.expectEqualStrings("http://127.0.0.1:8000/mcp", server.http.url);
+        try std.testing.expectEqual(@as(usize, 1), server.http.headers.len);
+        try std.testing.expectEqualStrings("Authorization", server.http.headers[0].name);
+        try std.testing.expectEqualStrings("Bearer secret", server.http.headers[0].value);
+    }
+
+    // 2. Omitted optional `headers` defaults to empty slice
+    {
+        const json_str =
+            \\{
+            \\  "type": "http",
+            \\  "name": "minimal-http",
+            \\  "url": "https://mcp.example.com/mcp"
+            \\}
+        ;
+
+        const parsed = try std.json.parseFromSlice(McpServer, allocator, json_str, .{});
+        defer parsed.deinit();
+
+        const server = parsed.value;
+        try std.testing.expectEqual(McpServerType.http, @as(McpServerType, server));
+        try std.testing.expectEqualStrings("minimal-http", server.http.name);
+        try std.testing.expectEqualStrings("https://mcp.example.com/mcp", server.http.url);
+        try std.testing.expectEqual(@as(usize, 0), server.http.headers.len);
+    }
+
+    // 3. Missing required `url` or `name` fails parsing
+    try std.testing.expectError(
+        error.MissingField,
+        std.json.parseFromSlice(McpServer, allocator, "{\"type\":\"http\",\"name\":\"no-url\"}", .{}),
+    );
+    try std.testing.expectError(
+        error.MissingField,
+        std.json.parseFromSlice(McpServer, allocator, "{\"type\":\"http\",\"url\":\"http://127.0.0.1:8000/mcp\"}", .{}),
+    );
 }
 
 test "json parse NewSessionRequest with McpServer" {
