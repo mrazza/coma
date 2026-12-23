@@ -67,40 +67,8 @@ pub fn stringifyEnum(value: anytype) []const u8 {
     }
 }
 
-/// JSON RPC Request ID
-///
-/// An identifier established by the Client that MUST contain a string, an integer, or null.
-/// If it is not included, the request is assumed to be a notification.
-///
-/// See the [JSON RPC spec](https://www.jsonrpc.org/specification).
-pub const RequestId = union(enum) {
-    integer: i64,
-    string: []const u8,
-    null,
-
-    pub fn jsonStringify(self: RequestId, jw: anytype) !void {
-        switch (self) {
-            .null => try jw.write(null),
-            inline else => |payload| {
-                try jw.write(payload);
-            },
-        }
-    }
-
-    pub fn jsonParse(allocator: Allocator, source: anytype, options: std.json.ParseOptions) !RequestId {
-        const json_value = try std.json.innerParse(std.json.Value, allocator, source, options);
-        return jsonParseFromValue(allocator, json_value, options);
-    }
-
-    pub fn jsonParseFromValue(_: Allocator, source: std.json.Value, _: std.json.ParseOptions) !RequestId {
-        switch (source) {
-            .integer => |i| return .{ .integer = i },
-            .string => |s| return .{ .string = s },
-            .null => return .{ .null = {} },
-            else => return error.InvalidEnumTag,
-        }
-    }
-};
+/// JSON-RPC 2.0 Request ID.
+pub const RequestId = common.json_rpc.RequestId;
 
 /// Metadata about the implementation of the client or agent.
 ///
@@ -187,28 +155,6 @@ pub const ContentBlock = union(ContentType) {
         try jw.endObject();
     }
 };
-
-test "RequestId json parsing - integer" {
-    const allocator = std.testing.allocator;
-    const parsed = try std.json.parseFromSlice(RequestId, allocator, "42", .{});
-    defer parsed.deinit();
-    try std.testing.expectEqual(RequestId{ .integer = 42 }, parsed.value);
-}
-
-test "RequestId json parsing - string" {
-    const allocator = std.testing.allocator;
-    const parsed = try std.json.parseFromSlice(RequestId, allocator, "\"abc\"", .{});
-    defer parsed.deinit();
-    try std.testing.expect(parsed.value == .string);
-    try std.testing.expectEqualStrings("abc", parsed.value.string);
-}
-
-test "RequestId json parsing - null" {
-    const allocator = std.testing.allocator;
-    const parsed = try std.json.parseFromSlice(RequestId, allocator, "null", .{});
-    defer parsed.deinit();
-    try std.testing.expectEqual(RequestId.null, parsed.value);
-}
 
 test "Implementation json parsing - without title" {
     const allocator = std.testing.allocator;

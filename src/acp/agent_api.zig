@@ -7,82 +7,32 @@ const common = @import("common");
 const shared_api = @import("shared_api.zig");
 
 /// A JSON-RPC response sent by the agent to the client.
-pub const AgentResponse = struct {
-    /// The ID of the request this response answers.
-    id: shared_api.RequestId,
-    /// Method-specific response data.
-    result: AgentResponseResult,
-
-    /// Stringify the response as a JSON object.
-    ///
-    /// Prepends `"jsonrpc": "2.0"` to the response.
-    ///
-    /// See https://www.jsonrpc.org/specification#response_object
-    pub fn jsonStringify(self: AgentResponse, jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("jsonrpc");
-        try jw.write("2.0");
-        try common.json.stringifyFields(self, jw);
-        try jw.endObject();
-    }
-};
+pub const AgentResponse = common.json_rpc.ResultResponse(AgentResponseResult);
 
 /// JSON-RPC 2.0 error codes used in agent error responses.
 ///
 /// See https://www.jsonrpc.org/specification#error_object
-pub const JsonRpcErrorCode = enum(i32) {
+pub const JsonRpcErrorCode = enum(i64) {
     /// Invalid JSON was received by the server. An error occurred on the server while parsing the JSON text.
-    parse_error = -32700,
+    parse_error = common.json_rpc.ErrorCode.parse_error,
     /// The JSON sent is not a valid Request object.
-    invalid_request = -32600,
+    invalid_request = common.json_rpc.ErrorCode.invalid_request,
     /// The method does not exist / is not available.
-    method_not_found = -32601,
+    method_not_found = common.json_rpc.ErrorCode.method_not_found,
     /// Invalid method parameter(s).
-    invalid_params = -32602,
+    invalid_params = common.json_rpc.ErrorCode.invalid_params,
     /// Internal JSON-RPC error.
-    internal_error = -32603,
+    internal_error = common.json_rpc.ErrorCode.internal_error,
     /// The requested session ID was not found.
     session_not_found = -32001,
     /// The session is not in a state where the requested action can be performed.
     invalid_state = -32003,
-
-    pub fn jsonStringify(self: JsonRpcErrorCode, jw: anytype) !void {
-        try jw.write(@intFromEnum(self));
-    }
-};
-
-/// Represents a JSON-RPC 2.0 error payload.
-///
-/// See https://www.jsonrpc.org/specification#error_object
-pub const JsonRpcError = struct {
-    /// Error code indicating the error type that occurred.
-    code: JsonRpcErrorCode,
-    /// A short description of the error.
-    message: []const u8,
 };
 
 /// A JSON-RPC error response sent by the agent to the client.
 ///
 /// See https://www.jsonrpc.org/specification#error_object
-pub const AgentErrorResponse = struct {
-    /// The ID of the request this error response answers (or null if parsing failed).
-    id: shared_api.RequestId,
-    /// Error payload describing the failure.
-    @"error": JsonRpcError,
-
-    /// Stringify the response as a JSON object.
-    ///
-    /// Prepends `"jsonrpc": "2.0"` to the response.
-    ///
-    /// See https://www.jsonrpc.org/specification#response_object
-    pub fn jsonStringify(self: AgentErrorResponse, jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("jsonrpc");
-        try jw.write("2.0");
-        try common.json.stringifyFields(self, jw);
-        try jw.endObject();
-    }
-};
+pub const AgentErrorResponse = common.json_rpc.ErrorResponse;
 
 /// Union of all possible response data types.
 ///
@@ -219,12 +169,7 @@ pub const AgentNotificationMethod = enum {
 };
 
 /// A JSON-RPC notification object.
-pub const AgentNotification = struct {
-    /// The notification method name.
-    method: AgentNotificationMethod,
-    /// Method-specific notification parameters.
-    params: AgentNotificationParams,
-};
+pub const AgentNotification = common.json_rpc.Notification(AgentNotificationMethod, AgentNotificationParams);
 
 /// Union for method-specific notification parameters; split by method type.
 pub const AgentNotificationParams = union(AgentNotificationMethod) {
@@ -540,6 +485,7 @@ test "json stringify AgentNotification session_update message chunk" {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
     defer parsed.deinit();
 
+    try std.testing.expectEqualStrings("2.0", parsed.value.object.get("jsonrpc").?.string);
     try std.testing.expectEqualStrings("session/update", parsed.value.object.get("method").?.string);
 
     const params = parsed.value.object.get("params").?.object;
@@ -578,6 +524,7 @@ test "json stringify AgentNotification session_update thought chunk" {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
     defer parsed.deinit();
 
+    try std.testing.expectEqualStrings("2.0", parsed.value.object.get("jsonrpc").?.string);
     try std.testing.expectEqualStrings("session/update", parsed.value.object.get("method").?.string);
 
     const params = parsed.value.object.get("params").?.object;
@@ -616,6 +563,7 @@ test "json stringify AgentNotification session_update tool_call_update" {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
     defer parsed.deinit();
 
+    try std.testing.expectEqualStrings("2.0", parsed.value.object.get("jsonrpc").?.string);
     try std.testing.expectEqualStrings("session/update", parsed.value.object.get("method").?.string);
 
     const params = parsed.value.object.get("params").?.object;

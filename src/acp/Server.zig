@@ -153,7 +153,7 @@ fn sendError(self: *const Server, writer: *JsonRpcWriter, id: shared_api.Request
     try writer.writeJsonObject(self.io, agent_api.AgentErrorResponse{
         .id = id,
         .@"error" = .{
-            .code = code,
+            .code = @backingInt(code),
             .message = message,
         },
     }, .{});
