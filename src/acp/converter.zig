@@ -424,14 +424,14 @@ test mcpServersFromAcp {
 
     // 2. Valid stdio entries convert name, command, args, and env
     {
-        const args = [_][]const u8{ "-c", "echo hi" };
+        const args = [_][]const u8{ "--flag", "value" };
         const env = [_]client_api.EnvVariable{
             .{ .name = "FOO", .value = "bar" },
         };
         const res = try mcpServersFromAcp(alloc, &.{.{
             .stdio = .{
                 .name = "srv1",
-                .command = "sh",
+                .command = "mock-mcp-server",
                 .args = &args,
                 .env = &env,
             },
@@ -440,9 +440,9 @@ test mcpServersFromAcp {
         try std.testing.expectEqual(@as(usize, 1), res.ok.len);
         const s = res.ok[0].stdio;
         try std.testing.expectEqualStrings("srv1", s.name);
-        try std.testing.expectEqualStrings("sh", s.command);
+        try std.testing.expectEqualStrings("mock-mcp-server", s.command);
         try std.testing.expectEqual(@as(usize, 2), s.args.len);
-        try std.testing.expectEqualStrings("-c", s.args[0]);
+        try std.testing.expectEqualStrings("--flag", s.args[0]);
         try std.testing.expectEqual(@as(usize, 1), s.env.len);
         try std.testing.expectEqualStrings("FOO", s.env[0].name);
         try std.testing.expectEqualStrings("bar", s.env[0].value);
@@ -452,7 +452,7 @@ test mcpServersFromAcp {
     // 3. Unsupported transports fail fast before returning partial results
     {
         const res = try mcpServersFromAcp(alloc, &.{
-            .{ .stdio = .{ .name = "ok", .command = "sh" } },
+            .{ .stdio = .{ .name = "ok", .command = "mock-mcp-server" } },
             .{ .http = {} },
         });
         try std.testing.expect(res == .unsupported_transport);

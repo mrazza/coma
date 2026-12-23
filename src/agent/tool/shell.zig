@@ -266,6 +266,11 @@ fn findCutoff(content: []const u8, max_lines: usize, max_bytes: usize) ?CutoffRe
 }
 
 const llm = @import("llm");
+const testing = @import("testing");
+
+fn testShellTool() agent.Tool {
+    return makeTool("test_helper", testing.helper_exe.makeArgv);
+}
 
 fn extractTempFilePath(output: []const u8) ?[]const u8 {
     const prefix = "Full output saved to ";
@@ -290,43 +295,13 @@ test "Shell tool descriptor metadata" {
     try std.testing.expect(std.mem.indexOf(u8, tool.descriptor.parameters[1].description, "defaults to 30 seconds") != null);
 }
 
-test "Shell tool default shell execution" {
-    const testing_allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var session_state = try SessionState.init(testing_allocator, io, .{});
-    defer session_state.deinit();
-
-    const tool = default;
-    const args: []const llm.types.Argument = &.{
-        .{
-            .name = "command",
-            .value = .{ .string = "echo hello coma" },
-        },
-    };
-
-    var arena = std.heap.ArenaAllocator.init(testing_allocator);
-    defer arena.deinit();
-    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_default", args);
-
-    try std.testing.expectEqualStrings("shell", result.tool_name);
-    try std.testing.expectEqualStrings("call_default", result.id);
-
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
-    defer parsed.deinit();
-
-    try std.testing.expectEqual(0, parsed.value.exit_code.?);
-    try std.testing.expectEqual(null, parsed.value.error_message);
-    try std.testing.expect(std.mem.indexOf(u8, parsed.value.stdout, "hello coma") != null);
-}
-
 test "Shell tool stdout execution" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
-    const tool = sh;
+    const tool = testShellTool();
     const args: []const llm.types.Argument = &.{
         .{
             .name = "command",
@@ -351,17 +326,16 @@ test "Shell tool stdout execution" {
 }
 
 test "Shell tool stderr and non-zero exit code" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
-    const tool = sh;
+    const tool = testShellTool();
     const args: []const llm.types.Argument = &.{
         .{
             .name = "command",
-            .value = .{ .string = "echo error message >&2; exit 42" },
+            .value = .{ .string = "stderr-exit 42 error message" },
         },
     };
 
@@ -379,18 +353,17 @@ test "Shell tool stderr and non-zero exit code" {
 }
 
 test "Shell tool timeout triggered" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
-    const tool = sh;
+    const tool = testShellTool();
     // Run a sleep command that exceeds a small timeout
     const args: []const llm.types.Argument = &.{
         .{
             .name = "command",
-            .value = .{ .string = "sleep 5" },
+            .value = .{ .string = "sleep 5000" },
         },
         .{
             .name = "timeout_secs",
@@ -411,18 +384,17 @@ test "Shell tool timeout triggered" {
 }
 
 test "Shell tool line cutoff and temp file overflow" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
-    const tool = sh;
+    const tool = testShellTool();
     // Generate 2005 lines of output
     const args: []const llm.types.Argument = &.{
         .{
             .name = "command",
-            .value = .{ .string = "i=1; while [ $i -le 2005 ]; do echo line $i; i=$((i+1)); done" },
+            .value = .{ .string = "lines 2005" },
         },
     };
 
@@ -487,17 +459,16 @@ test "Argv builders" {
 }
 
 test "Custom makeTool" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
-    const custom_tool = makeTool("sh", makePosixArgv("sh"));
+    const custom_tool = makeTool("test_helper", testing.helper_exe.makeArgv);
     const args: []const llm.types.Argument = &.{
         .{
             .name = "command",
-            .value = .{ .string = "printf 'custom tool output'" },
+            .value = .{ .string = "echo --no-newline custom tool output" },
         },
     };
 
@@ -539,20 +510,18 @@ test "findCutoff helper" {
 }
 
 test "Shell tool chatty command total timeout" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
-    const dummy_tool = sh;
+    const dummy_tool = testShellTool();
     const call_ctx: agent.ToolCallContext = .{
         .tool = &dummy_tool,
         .session_state = &session_state,
     };
 
-    const command = "for i in 1 2 3 4 5 6 7 8 9 10; do echo $i; sleep 0.03; done";
-    const argv = try makePosixArgv("sh")(testing_allocator, command);
+    const argv = try testing.helper_exe.makeArgv(testing_allocator, "chatty-sleep 10 30");
     defer testing_allocator.free(argv);
 
     const result_json = try executeCommandWithTimeout(
@@ -574,18 +543,17 @@ test "Shell tool chatty command total timeout" {
 }
 
 test "Shell tool single long line byte cap truncation" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
-    const tool = sh;
+    const tool = testShellTool();
     // Generate a single 70 KiB string without newlines
     const args: []const llm.types.Argument = &.{
         .{
             .name = "command",
-            .value = .{ .string = "printf '%*s' 70000 '' | tr ' ' 'a'" },
+            .value = .{ .string = "bytes 70000 a" },
         },
     };
 
@@ -605,17 +573,16 @@ test "Shell tool single long line byte cap truncation" {
 }
 
 test "Shell tool non-UTF8 output sanitization" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
     var session_state = try SessionState.init(testing_allocator, io, .{});
     defer session_state.deinit();
 
-    const tool = sh;
+    const tool = testShellTool();
     const args: []const llm.types.Argument = &.{
         .{
             .name = "command",
-            .value = .{ .string = "printf 'hello \\377\\376 world'" },
+            .value = .{ .string = "non-utf8" },
         },
     };
 
@@ -631,7 +598,6 @@ test "Shell tool non-UTF8 output sanitization" {
 }
 
 test "overflow files created during tool execution are automatically deleted on session_state.deinit" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -642,11 +608,11 @@ test "overflow files created during tool execution are automatically deleted on 
         var session_state = try SessionState.init(testing_allocator, io, .{});
         defer session_state.deinit();
 
-        const tool = sh;
+        const tool = testShellTool();
         const args: []const llm.types.Argument = &.{
             .{
                 .name = "command",
-                .value = .{ .string = "i=1; while [ $i -le 2005 ]; do echo line $i; i=$((i+1)); done" },
+                .value = .{ .string = "lines 2005" },
             },
         };
 
@@ -673,7 +639,6 @@ test "overflow files created during tool execution are automatically deleted on 
 }
 
 test "processStream overflow files are tracked and cleaned up on session_state.deinit" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -686,7 +651,7 @@ test "processStream overflow files are tracked and cleaned up on session_state.d
         var session_state = try SessionState.init(testing_allocator, io, .{});
         defer session_state.deinit();
 
-        const dummy_tool = sh;
+        const dummy_tool = default;
         const call_ctx: agent.ToolCallContext = .{
             .tool = &dummy_tool,
             .session_state = &session_state,
@@ -753,7 +718,6 @@ test "processStream uses TMPDIR from session_state SystemEnvironment.environ_map
 }
 
 test "Shell tool passes session_state SystemEnvironment.environ_map to child process" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -764,9 +728,9 @@ test "Shell tool passes session_state SystemEnvironment.environ_map to child pro
     var session_state = try SessionState.init(testing_allocator, io, .{ .environ_map = &map });
     defer session_state.deinit();
 
-    const tool = sh;
+    const tool = testShellTool();
     const args: []const llm.types.Argument = &.{
-        .{ .name = "command", .value = .{ .string = "printf '%s' \"$COMA_SESSION_TEST_VAR\"" } },
+        .{ .name = "command", .value = .{ .string = "print-env COMA_SESSION_TEST_VAR" } },
     };
 
     var arena = std.heap.ArenaAllocator.init(testing_allocator);
@@ -781,7 +745,6 @@ test "Shell tool passes session_state SystemEnvironment.environ_map to child pro
 }
 
 test "Shell tool environ_map replaces host environment instead of merging" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -792,9 +755,9 @@ test "Shell tool environ_map replaces host environment instead of merging" {
     var session_state = try SessionState.init(testing_allocator, io, .{ .environ_map = &map });
     defer session_state.deinit();
 
-    const tool = sh;
+    const tool = testShellTool();
     const args: []const llm.types.Argument = &.{
-        .{ .name = "command", .value = .{ .string = "printf '%s|%s' \"$COMA_ONLY_VAR\" \"${HOME:-unset}\"" } },
+        .{ .name = "command", .value = .{ .string = "print-env COMA_ONLY_VAR PATH" } },
     };
 
     var arena = std.heap.ArenaAllocator.init(testing_allocator);
@@ -822,12 +785,11 @@ test "Shell tool executes inside session_state SystemEnvironment.cwd" {
     });
     defer session_state.deinit();
 
-    const tool = default;
-    const cmd_str = if (builtin.os.tag == .windows) "cd" else "pwd -P";
+    const tool = testShellTool();
     const args: []const llm.types.Argument = &.{
         .{
             .name = "command",
-            .value = .{ .string = cmd_str },
+            .value = .{ .string = "print-cwd" },
         },
     };
 
@@ -860,7 +822,7 @@ test "Shell tool with non-existent SystemEnvironment.cwd returns structured erro
     });
     defer session_state.deinit();
 
-    const tool = default;
+    const tool = testShellTool();
     const args: []const llm.types.Argument = &.{
         .{
             .name = "command",
@@ -881,7 +843,6 @@ test "Shell tool with non-existent SystemEnvironment.cwd returns structured erro
 }
 
 test "Concurrent processStream overflow tracking is thread-safe and cleaned up on session_state.deinit" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -894,7 +855,7 @@ test "Concurrent processStream overflow tracking is thread-safe and cleaned up o
         var session_state = try SessionState.init(testing_allocator, io, .{});
         defer session_state.deinit();
 
-        const dummy_tool = sh;
+        const dummy_tool = default;
         const call_ctx: agent.ToolCallContext = .{
             .tool = &dummy_tool,
             .session_state = &session_state,

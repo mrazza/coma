@@ -1464,22 +1464,29 @@ test "Session.executeTurn arena-only OOM cleanup leaks nothing on Session.alloca
     }
 }
 
-test "Session.executeTurn scratch-isolation bounds turn_arena capacity for large shell output" {
-    const builtin = @import("builtin");
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
+test "Session.executeTurn scratch-isolation bounds turn_arena capacity for large tool scratch allocations" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
     var mock_provider = testing.MockProvider{};
     defer mock_provider.deinit();
 
-    // Generate 512 KiB of raw stdout (524,288 newlines); shell tool truncates at 2000 lines (~4 KiB JSON).
-    const shell_args = [_]llm.types.Argument{
-        .{ .name = "command", .value = .{ .string = "dd if=/dev/zero bs=4096 count=128 2>/dev/null | tr '\\0' '\\n'" } },
-    };
+    // Allocate a 512 KiB transient scratch buffer on Session.allocator and return a compact summary.
+    const large_scratch_tool = Tool.fromFn(.{
+        .name = "large_scratch",
+        .description = "Allocates a large transient scratch buffer",
+        .parameters = &.{},
+    }, struct {
+        fn run(alloc: Allocator) Allocator.Error![]const u8 {
+            const buf = try alloc.alloc(u8, 512 * 1024);
+            defer alloc.free(buf);
+            @memset(buf, 'a');
+            return try std.fmt.allocPrint(alloc, "processed {d} bytes", .{buf.len});
+        }
+    }.run);
+
     const tool_calls = [_]llm.types.ToolCall{
-        .{ .id = "tc-large", .name = "shell", .arguments = &shell_args },
+        .{ .id = "tc-large", .name = "large_scratch", .arguments = &.{} },
     };
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
         .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
@@ -1489,20 +1496,20 @@ test "Session.executeTurn scratch-isolation bounds turn_arena capacity for large
 
     var session = try Session.init(allocator, io, mock_provider.provider(), .{
         .model = .{ .id = "m", .display_name = "M" },
-        .tools = &.{&Tool.BuiltIn.Shell.sh},
+        .tools = &.{&large_scratch_tool},
     });
     defer session.deinit();
 
     var turn_arena = std.heap.ArenaAllocator.init(allocator);
     defer turn_arena.deinit();
 
-    const turn_result = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "run big cmd" });
+    const turn_result = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "run big tool" });
     try std.testing.expectEqual(@as(usize, 2), turn_result.intermediate_steps.len);
     const tool_output = turn_result.intermediate_steps[1].tool_result.result;
-    try std.testing.expect(std.mem.indexOf(u8, tool_output, "[Output truncated to 2000 lines.") != null);
+    try std.testing.expectEqualStrings("processed 524288 bytes", tool_output);
 
-    // Raw 512 KiB stdout buffer must have been allocated and freed on Session.allocator (scratch),
-    // leaving turn_arena holding only the compact truncated ToolResult.
+    // Transient 512 KiB buffer must have been allocated and freed on Session.allocator (scratch),
+    // leaving turn_arena holding only the compact ToolResult.
     try std.testing.expect(turn_arena.queryCapacity() < 64 * 1024);
 }
 
@@ -1635,9 +1642,6 @@ test "Session.executeTurn arena reset between turns preserves prev_continuation"
 }
 
 test "Session.init manages MCP server lifecycle, filters host secrets, inherits cwd, and merges tools" {
-    const builtin = @import("builtin");
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1651,26 +1655,6 @@ test "Session.init manages MCP server lifecycle, filters host secrets, inherits 
     try host_env.put("PATH", "/usr/bin:/bin");
     try host_env.put("GEMINI_API_KEY", "secret-should-not-leak");
     try host_env.put("GOOGLE_API_KEY", "secret-2-should-not-leak");
-
-    const mcp_script =
-        \\while IFS= read -r line; do
-        \\  case "$line" in
-        \\    *'"method":"initialize"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}\n' "$id"
-        \\      ;;
-        \\    *'"method":"tools/list"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"inspect","description":"Inspect env and cwd","inputSchema":{"type":"object"}}]}}\n' "$id"
-        \\      ;;
-        \\    *'"method":"tools/call"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      cwd_now=$(pwd -P)
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"cwd=%s explicit=%s secret=%s"}]}}\n' "$id" "$cwd_now" "${EXPLICIT_VAR:-unset}" "${GEMINI_API_KEY:-unset}"
-        \\      ;;
-        \\  esac
-        \\done
-    ;
 
     var mock_provider = testing.MockProvider{};
     defer mock_provider.deinit();
@@ -1691,8 +1675,8 @@ test "Session.init manages MCP server lifecycle, filters host secrets, inherits 
         .mcp_servers = &.{.{
             .stdio = .{
                 .name = "srv",
-                .command = "sh",
-                .args = &.{ "-c", mcp_script },
+                .command = testing.helper_exe.path(),
+                .args = &.{ "mcp-mock", "inspect" },
                 .env = &.{.{ .name = "EXPLICIT_VAR", .value = "visible" }},
                 .stderr = .ignore,
             },
@@ -1728,26 +1712,8 @@ test "Session.init manages MCP server lifecycle, filters host secrets, inherits 
 }
 
 test "Session.init enforces reserved tool names and cleans up MCP servers on failure" {
-    const builtin = @import("builtin");
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-
-    const colliding_script =
-        \\while IFS= read -r line; do
-        \\  case "$line" in
-        \\    *'"method":"initialize"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}\n' "$id"
-        \\      ;;
-        \\    *'"method":"tools/list"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"shell","inputSchema":{"type":"object"}}]}}\n' "$id"
-        \\      ;;
-        \\  esac
-        \\done
-    ;
 
     const builtin_shell = Tool.fromFn(.{
         .name = "shell",
@@ -1769,8 +1735,8 @@ test "Session.init enforces reserved tool names and cleans up MCP servers on fai
         .mcp_servers = &.{.{
             .stdio = .{
                 .name = "srv",
-                .command = "sh",
-                .args = &.{ "-c", colliding_script },
+                .command = testing.helper_exe.path(),
+                .args = &.{ "mcp-mock", "colliding-shell" },
                 .stderr = .ignore,
             },
         }},
@@ -1784,8 +1750,8 @@ test "Session.init enforces reserved tool names and cleans up MCP servers on fai
         .mcp_servers = &.{.{
             .stdio = .{
                 .name = "srv",
-                .command = "sh",
-                .args = &.{ "-c", colliding_script },
+                .command = testing.helper_exe.path(),
+                .args = &.{ "mcp-mock", "colliding-shell" },
                 .stderr = .ignore,
             },
         }},

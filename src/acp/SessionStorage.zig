@@ -3,7 +3,6 @@
 //! This struct is NOT thread-safe.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const agent = @import("agent");
 
 const Allocator = std.mem.Allocator;
@@ -129,31 +128,14 @@ test getSession {
 }
 
 test "createSession cleans up Session-owned MCP servers on deinit and on sessions.put OOM" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-
-    const script =
-        \\while IFS= read -r line; do
-        \\  case "$line" in
-        \\    *'"method":"initialize"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}\n' "$id"
-        \\      ;;
-        \\    *'"method":"tools/list"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"ping_tool","inputSchema":{"type":"object"}}]}}\n' "$id"
-        \\      ;;
-        \\  esac
-        \\done
-    ;
 
     const mcp_servers = [_]agent.types.McpServerConfig{.{
         .stdio = .{
             .name = "srv",
-            .command = "sh",
-            .args = &.{ "-c", script },
+            .command = testing.helper_exe.path(),
+            .args = &.{ "mcp-mock", "ping", "ping_tool" },
             .stderr = .ignore,
         },
     }};

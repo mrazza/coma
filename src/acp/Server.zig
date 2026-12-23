@@ -839,7 +839,6 @@ test "Server session/new canonicalizes cwd and additionalDirectories" {
 }
 
 test "Server session/new cwd is used by shell tool during session/prompt" {
-    const builtin = @import("builtin");
     const testing = @import("testing");
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -853,9 +852,8 @@ test "Server session/new cwd is used by shell tool during session/prompt" {
     defer mock_provider.deinit();
     const prov = mock_provider.provider();
 
-    const cmd_str = if (builtin.os.tag == .windows) "cd" else "pwd -P";
     const shell_args = [_]llm.types.Argument{
-        .{ .name = "command", .value = .{ .string = cmd_str } },
+        .{ .name = "command", .value = .{ .string = "print-cwd" } },
     };
     const tool_calls = [_]llm.types.ToolCall{
         .{
@@ -971,7 +969,8 @@ test "Server session/new cwd is used by shell tool during session/prompt" {
     var server = Server.init(allocator, io, &sig_reader.reader, &sig_writer.writer);
     defer server.deinit();
 
-    const tools = [_]*const agent.Tool{&agent.Tool.BuiltIn.Shell.default};
+    const test_shell_tool = agent.Tool.BuiltIn.Shell.makeTool("test_helper", testing.helper_exe.makeArgv);
+    const tools = [_]*const agent.Tool{&test_shell_tool};
     try server.run(.{
         .provider = prov,
         .default_session_config = .{
@@ -1324,9 +1323,6 @@ test "Server session/new rejects http, sse, and acp MCP servers with -32602 with
 }
 
 test "Server session/new fails fast with -32603 and zero leaks on bad stdio command or failing handshake" {
-    const builtin = @import("builtin");
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const testing = @import("testing");
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -1340,20 +1336,7 @@ test "Server session/new fails fast with -32603 and zero leaks on bad stdio comm
     defer mock_provider.deinit();
     const prov = mock_provider.provider();
 
-    const valid_mcp_script =
-        \\while IFS= read -r line; do
-        \\  case "$line" in
-        \\    *'"method":"initialize"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}\n' "$id"
-        \\      ;;
-        \\    *'"method":"tools/list"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"ok_tool","inputSchema":{"type":"object"}}]}}\n' "$id"
-        \\      ;;
-        \\  esac
-        \\done
-    ;
+    const helper_cmd = testing.helper_exe.path();
 
     // 1. Bad stdio command
     {
@@ -1392,8 +1375,8 @@ test "Server session/new fails fast with -32603 and zero leaks on bad stdio comm
     {
         const input = try std.fmt.allocPrint(
             allocator,
-            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"ok\",\"command\":\"sh\",\"args\":[\"-c\",{f}]}},{{\"name\":\"broken\",\"command\":\"sh\",\"args\":[\"-c\",\"exit 1\"]}}]}}}}\n",
-            .{ std.json.fmt(valid_cwd, .{}), std.json.fmt(valid_mcp_script, .{}) },
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"ok\",\"command\":{f},\"args\":[\"mcp-mock\",\"ping\",\"ok_tool\"]}},{{\"name\":\"broken\",\"command\":{f},\"args\":[\"exit\",\"1\"]}}]}}}}\n",
+            .{ std.json.fmt(valid_cwd, .{}), std.json.fmt(helper_cmd, .{}), std.json.fmt(helper_cmd, .{}) },
         );
         defer allocator.free(input);
 
@@ -1424,8 +1407,8 @@ test "Server session/new fails fast with -32603 and zero leaks on bad stdio comm
     {
         const input = try std.fmt.allocPrint(
             allocator,
-            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"badenv\",\"command\":\"sh\",\"args\":[\"-c\",{f}],\"env\":[{{\"name\":\"BAD=KEY\",\"value\":\"v\"}}]}}]}}}}\n",
-            .{ std.json.fmt(valid_cwd, .{}), std.json.fmt(valid_mcp_script, .{}) },
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"badenv\",\"command\":{f},\"args\":[\"mcp-mock\",\"ping\",\"ok_tool\"],\"env\":[{{\"name\":\"BAD=KEY\",\"value\":\"v\"}}]}}]}}}}\n",
+            .{ std.json.fmt(valid_cwd, .{}), std.json.fmt(helper_cmd, .{}) },
         );
         defer allocator.free(input);
 
@@ -1455,9 +1438,6 @@ test "Server session/new fails fast with -32603 and zero leaks on bad stdio comm
 }
 
 test "Server end-to-end session/new with MCP server and session/prompt invokes MCP tool" {
-    const builtin = @import("builtin");
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const testing = @import("testing");
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -1470,28 +1450,6 @@ test "Server end-to-end session/new with MCP server and session/prompt invokes M
     var mock_provider = testing.MockProvider{};
     defer mock_provider.deinit();
     const prov = mock_provider.provider();
-
-    const mcp_script =
-        \\while IFS= read -r line; do
-        \\  case "$line" in
-        \\    *'"method":"initialize"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}\n' "$id"
-        \\      ;;
-        \\    *'"method":"notifications/initialized"'*)
-        \\      ;;
-        \\    *'"method":"tools/list"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"greet","description":"Greet a target","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}}]}}\n' "$id"
-        \\      ;;
-        \\    *'"method":"tools/call"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      target=$(printf '%s' "$line" | sed -n 's/.*"target":"\([^"]*\)".*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"Hello, %s! prefix=%s"}]}}\n' "$id" "$target" "${GREET_PREFIX:-none}"
-        \\      ;;
-        \\  esac
-        \\done
-    ;
 
     const greet_args = [_]llm.types.Argument{
         .{ .name = "target", .value = .{ .string = "ACP" } },
@@ -1511,9 +1469,9 @@ test "Server end-to-end session/new with MCP server and session/prompt invokes M
 
     const input = try std.fmt.allocPrint(
         allocator,
-        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"mock_srv\",\"command\":\"sh\",\"args\":[\"-c\",{f}],\"env\":[{{\"name\":\"GREET_PREFIX\",\"value\":\"hi\"}}]}}]}}}}\n" ++
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"mock_srv\",\"command\":{f},\"args\":[\"mcp-mock\",\"greet\"],\"env\":[{{\"name\":\"GREET_PREFIX\",\"value\":\"hi\"}}]}}]}}}}\n" ++
             "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"session_0\",\"prompt\":[{{\"type\":\"text\",\"text\":\"Greet ACP\"}}]}}}}\n",
-        .{ std.json.fmt(tmp_path, .{}), std.json.fmt(mcp_script, .{}) },
+        .{ std.json.fmt(tmp_path, .{}), std.json.fmt(testing.helper_exe.path(), .{}) },
     );
     defer allocator.free(input);
 
@@ -1649,9 +1607,6 @@ test "Server end-to-end session/new with MCP server and session/prompt invokes M
 }
 
 test "Server reports -32603 when MCP server exits during initialization" {
-    const builtin = @import("builtin");
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const testing = @import("testing");
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -1672,8 +1627,8 @@ test "Server reports -32603 when MCP server exits during initialization" {
 
     const input = try std.fmt.allocPrint(
         allocator,
-        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"failing_srv\",\"command\":\"sh\",\"args\":[\"-c\",\"exit 1\"],\"env\":[]}}]}}}}\n",
-        .{std.json.fmt(tmp_path, .{})},
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"failing_srv\",\"command\":{f},\"args\":[\"exit\",\"1\"],\"env\":[]}}]}}}}\n",
+        .{ std.json.fmt(tmp_path, .{}), std.json.fmt(testing.helper_exe.path(), .{}) },
     );
     defer allocator.free(input);
 
@@ -1824,9 +1779,6 @@ test "Server OOM cleanup for msg_arena and handleSessionPrompt" {
 }
 
 test "Server concatenates default_session_config.mcp_servers with session/new mcpServers" {
-    const builtin = @import("builtin");
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const testing = @import("testing");
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -1836,37 +1788,24 @@ test "Server concatenates default_session_config.mcp_servers with session/new mc
     const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, allocator);
     defer allocator.free(tmp_path);
 
-    const tool_script =
-        \\while IFS= read -r line; do
-        \\  case "$line" in
-        \\    *'"method":"initialize"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}\n' "$id"
-        \\      ;;
-        \\    *'"method":"tools/list"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"ping","inputSchema":{"type":"object"}}]}}\n' "$id"
-        \\      ;;
-        \\  esac
-        \\done
-    ;
-
     var mock_provider = testing.MockProvider{};
     defer mock_provider.deinit();
+
+    const helper_cmd = testing.helper_exe.path();
 
     const default_servers = [_]agent.types.McpServerConfig{.{
         .stdio = .{
             .name = "default_srv",
-            .command = "sh",
-            .args = &.{ "-c", tool_script },
+            .command = helper_cmd,
+            .args = &.{ "mcp-mock", "ping" },
             .stderr = .ignore,
         },
     }};
 
     const input = try std.fmt.allocPrint(
         allocator,
-        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"req_srv\",\"command\":\"sh\",\"args\":[\"-c\",{f}]}}]}}}}\n",
-        .{ std.json.fmt(tmp_path, .{}), std.json.fmt(tool_script, .{}) },
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"req_srv\",\"command\":{f},\"args\":[\"mcp-mock\",\"ping\"]}}]}}}}\n",
+        .{ std.json.fmt(tmp_path, .{}), std.json.fmt(helper_cmd, .{}) },
     );
     defer allocator.free(input);
 

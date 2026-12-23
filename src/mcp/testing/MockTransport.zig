@@ -68,7 +68,6 @@ fn sendImpl(t: *Transport, io: Io, payload: Transport.JsonPayload) Transport.Err
     self.mutex.lockUncancelable(io);
     defer self.mutex.unlock(io);
     if (self.closed) {
-        self.allocator.free(copy);
         return error.TransportClosed;
     }
     try self.sent.append(self.allocator, copy);
