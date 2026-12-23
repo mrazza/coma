@@ -7,8 +7,9 @@ const Transport = @import("Transport.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const JsonRpcReader = common.json_rpc.JsonRpcReader;
-const JsonRpcWriter = common.json_rpc.JsonRpcWriter;
+const json_rpc = common.json_rpc;
+const JsonRpcReader = json_rpc.JsonRpcReader;
+const JsonRpcWriter = json_rpc.JsonRpcWriter;
 
 const StdioTransport = @This();
 
@@ -112,8 +113,8 @@ pub fn asTransport(self: *StdioTransport) *Transport {
     return &self.transport;
 }
 
-/// Sends a single JSON-RPC message over the subprocess stdin pipe.
-pub fn send(self: *StdioTransport, io: Io, message: []const u8) Transport.Error!void {
+/// Serializes and sends a single JSON-RPC message over the subprocess stdin pipe.
+pub fn send(self: *StdioTransport, io: Io, payload: Transport.JsonPayload) Transport.Error!void {
     if (@atomicLoad(bool, &self.closed, .acquire)) return error.TransportClosed;
 
     try self.stdin_mutex.lock(io);
@@ -123,15 +124,15 @@ pub fn send(self: *StdioTransport, io: Io, message: []const u8) Transport.Error!
         return error.TransportClosed;
     }
 
-    self.json_writer.writeRawMessage(io, message, .{ .use_headers = false }) catch |err| switch (err) {
+    self.json_writer.writeJsonObject(io, payload, .{ .use_headers = false }) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return error.SendFailed,
     };
 }
 
-/// Receives a single JSON-RPC message from the subprocess stdout pipe.
-pub fn receive(self: *StdioTransport, allocator: Allocator) Transport.Error![]u8 {
-    return self.json_reader.readRawMessageAlloc(allocator) catch |err| switch (err) {
+/// Receives and parses a single JSON-RPC 2.0 message from the subprocess stdout pipe.
+pub fn receive(self: *StdioTransport, allocator: Allocator) Transport.Error!json_rpc.ParsedMessage {
+    return self.json_reader.readMessageAlloc(allocator) catch |err| switch (err) {
         error.EndOfStream => return error.TransportClosed,
         error.ReadFailed => {
             if (self.stdout_reader.err) |read_err| {
@@ -140,7 +141,7 @@ pub fn receive(self: *StdioTransport, allocator: Allocator) Transport.Error![]u8
             return error.ReceiveFailed;
         },
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.ReceiveFailed,
+        else => return error.InvalidMessage,
     };
 }
 
@@ -289,12 +290,12 @@ pub fn deinit(self: *StdioTransport, io: Io) void {
     self.allocator.destroy(self);
 }
 
-fn sendImpl(transport: *Transport, io: Io, message: []const u8) Transport.Error!void {
+fn sendImpl(transport: *Transport, io: Io, payload: Transport.JsonPayload) Transport.Error!void {
     const self: *StdioTransport = @fieldParentPtr("transport", transport);
-    return self.send(io, message);
+    return self.send(io, payload);
 }
 
-fn receiveImpl(transport: *Transport, allocator: Allocator) Transport.Error![]u8 {
+fn receiveImpl(transport: *Transport, allocator: Allocator) Transport.Error!json_rpc.ParsedMessage {
     const self: *StdioTransport = @fieldParentPtr("transport", transport);
     return self.receive(allocator);
 }
@@ -347,7 +348,8 @@ test "StdioTransport env inheritance, overrides, cwd, and clean EOF shutdown" {
     const script =
         \\IFS= read -r line || exit 0
         \\cwd_now=$(pwd -P)
-        \\printf '{"base":"%s","ovr":"%s","cwd":"%s","echo":%s}\n' "$BASE_ONLY" "$OVERRIDE_ME" "$cwd_now" "$line"
+        \\printf 'not valid json\n'
+        \\printf '{"jsonrpc":"2.0","id":1,"result":{"base":"%s","ovr":"%s","cwd":"%s","echo":%s}}\n' "$BASE_ONLY" "$OVERRIDE_ME" "$cwd_now" "$line"
     ;
 
     const transport = try StdioTransport.init(allocator, io, .{
@@ -360,17 +362,25 @@ test "StdioTransport env inheritance, overrides, cwd, and clean EOF shutdown" {
     });
     defer transport.deinit(io);
 
-    try transport.send(io, "{\"hello\":\"world\"}");
+    const EchoParams = struct { hello: []const u8 };
+    try transport.asTransport().sendRequest(io, .{ .integer = 1 }, @as([]const u8, "echo"), EchoParams{ .hello = "world" });
+
+    // First line is non-JSON -> InvalidMessage without closing transport
+    try std.testing.expectError(error.InvalidMessage, transport.receive(allocator));
+
     const reply = try transport.receive(allocator);
-    defer allocator.free(reply);
+    defer reply.deinit();
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, reply, .{});
-    defer parsed.deinit();
+    try std.testing.expect(reply.message == .response);
+    try std.testing.expect(reply.message.response.id.eql(.{ .integer = 1 }));
+    const res_obj = reply.message.response.payload.result.object;
 
-    try std.testing.expectEqualStrings("from_base", parsed.value.object.get("base").?.string);
-    try std.testing.expectEqualStrings("new", parsed.value.object.get("ovr").?.string);
-    try std.testing.expectEqualStrings(tmp_path, parsed.value.object.get("cwd").?.string);
-    try std.testing.expectEqualStrings("world", parsed.value.object.get("echo").?.object.get("hello").?.string);
+    try std.testing.expectEqualStrings("from_base", res_obj.get("base").?.string);
+    try std.testing.expectEqualStrings("new", res_obj.get("ovr").?.string);
+    try std.testing.expectEqualStrings(tmp_path, res_obj.get("cwd").?.string);
+    const echo_obj = res_obj.get("echo").?.object;
+    try std.testing.expectEqualStrings("echo", echo_obj.get("method").?.string);
+    try std.testing.expectEqualStrings("world", echo_obj.get("params").?.object.get("hello").?.string);
 
     // Clean EOF after child exits
     try std.testing.expectError(error.TransportClosed, transport.receive(allocator));
@@ -438,7 +448,7 @@ test "StdioTransport close unblocks concurrent send on full pipe to SIGTERM-igno
 
     const Sender = struct {
         fn run(t: *StdioTransport, task_io: Io, data: []const u8) Transport.Error!void {
-            return t.send(task_io, data);
+            return t.asTransport().sendNotification(task_io, @as([]const u8, "blob"), struct { data: []const u8 }{ .data = data });
         }
     };
 

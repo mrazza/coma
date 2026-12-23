@@ -1,9 +1,11 @@
-//! Pluggable message-oriented transport interface for MCP clients.
+//! Pluggable JSON-RPC message transport interface for MCP clients.
 
 const std = @import("std");
+const common = @import("common");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const json_rpc = common.json_rpc;
 
 const Transport = @This();
 
@@ -11,25 +13,104 @@ pub const Error = error{
     TransportClosed,
     SendFailed,
     ReceiveFailed,
+    /// Received frame was malformed JSON or not a valid JSON-RPC 2.0 message.
+    InvalidMessage,
 } || Allocator.Error || Io.Cancelable;
+
+/// Type-erased JSON-serializable payload passed across the internal `Transport.VTable` boundary.
+pub const JsonPayload = struct {
+    ptr: *const anyopaque,
+    stringify_fn: *const fn (ptr: *const anyopaque, jw: *std.json.Stringify) std.json.Stringify.Error!void,
+
+    pub fn init(ptr: anytype) JsonPayload {
+        const Ptr = @TypeOf(ptr);
+        return .{
+            .ptr = ptr,
+            .stringify_fn = struct {
+                fn call(raw: *const anyopaque, jw: *std.json.Stringify) std.json.Stringify.Error!void {
+                    const typed: Ptr = @ptrCast(@alignCast(raw));
+                    try jw.write(typed.*);
+                }
+            }.call,
+        };
+    }
+
+    pub fn jsonStringify(self: JsonPayload, jw: *std.json.Stringify) std.json.Stringify.Error!void {
+        try self.stringify_fn(self.ptr, jw);
+    }
+};
 
 vtable: *const VTable,
 
 pub const VTable = struct {
-    send: *const fn (self: *Transport, io: Io, message: []const u8) Error!void,
-    receive: *const fn (self: *Transport, allocator: Allocator) Error![]u8,
+    send: *const fn (self: *Transport, io: Io, payload: JsonPayload) Error!void,
+    receive: *const fn (self: *Transport, allocator: Allocator) Error!json_rpc.ParsedMessage,
     close: *const fn (self: *Transport, io: Io) void,
     deinit: *const fn (self: *Transport, io: Io) void,
 };
 
-/// Sends a single serialized JSON-RPC message over the transport.
-pub fn send(self: *Transport, io: Io, message: []const u8) Error!void {
-    return self.vtable.send(self, io, message);
+/// Sends a JSON-RPC 2.0 request envelope over the transport.
+pub fn sendRequest(
+    self: *Transport,
+    io: Io,
+    id: json_rpc.RequestId,
+    method: anytype,
+    params: anytype,
+) Error!void {
+    const req = json_rpc.Request(@TypeOf(method), @TypeOf(params)){
+        .id = id,
+        .method = method,
+        .params = params,
+    };
+    return self.vtable.send(self, io, JsonPayload.init(&req));
 }
 
-/// Receives the next raw JSON-RPC message, allocating it with `allocator`.
-/// Returns `error.TransportClosed` on clean EOF.
-pub fn receive(self: *Transport, allocator: Allocator) Error![]u8 {
+/// Sends a JSON-RPC 2.0 notification envelope over the transport.
+pub fn sendNotification(
+    self: *Transport,
+    io: Io,
+    method: anytype,
+    params: anytype,
+) Error!void {
+    const notif = json_rpc.Notification(@TypeOf(method), @TypeOf(params)){
+        .method = method,
+        .params = params,
+    };
+    return self.vtable.send(self, io, JsonPayload.init(&notif));
+}
+
+/// Sends a JSON-RPC 2.0 success response envelope over the transport.
+pub fn sendResult(
+    self: *Transport,
+    io: Io,
+    id: json_rpc.RequestId,
+    result: anytype,
+) Error!void {
+    const resp = json_rpc.ResultResponse(@TypeOf(result)){
+        .id = id,
+        .result = result,
+    };
+    return self.vtable.send(self, io, JsonPayload.init(&resp));
+}
+
+/// Sends a JSON-RPC 2.0 error response envelope over the transport.
+pub fn sendError(
+    self: *Transport,
+    io: Io,
+    id: json_rpc.RequestId,
+    err: json_rpc.Error,
+) Error!void {
+    const resp = json_rpc.ErrorResponse{
+        .id = id,
+        .@"error" = err,
+    };
+    return self.vtable.send(self, io, JsonPayload.init(&resp));
+}
+
+/// Receives and parses the next JSON-RPC 2.0 message using `allocator`.
+/// Returns `error.TransportClosed` on clean EOF and `error.InvalidMessage` on malformed frames.
+/// The caller must release the returned `ParsedMessage` by calling `deinit()`.
+pub fn receive(self: *Transport, allocator: Allocator) Error!json_rpc.ParsedMessage {
     return self.vtable.receive(self, allocator);
 }
 

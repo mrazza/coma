@@ -154,7 +154,6 @@ pub fn deinit(self: *Client) void {
 /// Performs the MCP `initialize` handshake and sends `notifications/initialized`.
 pub fn initialize(self: *Client) Error!InitResult {
     const outcome = try self.sendRequest(
-        self.allocator,
         "initialize",
         protocol.InitializeParams{
             .protocolVersion = protocol.latest_protocol_version,
@@ -189,7 +188,7 @@ pub fn initialize(self: *Client) Error!InitResult {
                 return error.UnsupportedProtocolVersion;
             }
 
-            try self.sendNotification(self.allocator, "notifications/initialized", @as(?struct {}, null));
+            try self.sendNotification("notifications/initialized", @as(?struct {}, null));
 
             return .{
                 .parsed = parsed,
@@ -236,7 +235,6 @@ pub fn listTools(self: *Client, allocator: Allocator) Error!ListedTools {
 
     while (true) {
         const outcome = try self.sendRequest(
-            allocator,
             "tools/list",
             protocol.ListToolsParams{ .cursor = cursor },
             self.options.list_timeout_ms,
@@ -298,9 +296,9 @@ pub fn callTool(
     name: []const u8,
     arguments: std.json.Value,
 ) Error!CallResult {
+    _ = allocator;
     const args_opt: ?std.json.Value = if (arguments == .null) null else arguments;
     const outcome = try self.sendRequest(
-        allocator,
         "tools/call",
         protocol.CallToolParams{
             .name = name,
@@ -342,35 +340,20 @@ pub fn callTool(
     }
 }
 
-fn sendNotification(self: *Client, allocator: Allocator, method: []const u8, params: anytype) Transport.Error!void {
-    const notif = json_rpc.Notification([]const u8, @TypeOf(params)){
-        .method = method,
-        .params = params,
-    };
-    const msg = try common.json.stringifyAlloc(allocator, notif, .{});
-    defer allocator.free(msg);
-
+fn sendNotification(self: *Client, method: []const u8, params: anytype) Transport.Error!void {
     try self.send_mutex.lock(self.io);
     defer self.send_mutex.unlock(self.io);
 
-    try self.transport.send(self.io, msg);
+    try self.transport.sendNotification(self.io, method, params);
 }
 
 fn sendRequest(
     self: *Client,
-    allocator: Allocator,
     method: []const u8,
     params: anytype,
     timeout_ms: ?u64,
 ) (Transport.Error || Io.Timeout.Error)!ResponseOutcome {
     const id = self.next_id.fetchAdd(1, .monotonic);
-    const req = json_rpc.Request([]const u8, @TypeOf(params)){
-        .id = .{ .integer = @intCast(id) },
-        .method = method,
-        .params = params,
-    };
-    const msg = try common.json.stringifyAlloc(allocator, req, .{});
-    defer allocator.free(msg);
 
     var pending_req: PendingRequest = .{};
     var registered = false;
@@ -399,7 +382,7 @@ fn sendRequest(
     {
         try self.send_mutex.lock(self.io);
         defer self.send_mutex.unlock(self.io);
-        try self.transport.send(self.io, msg);
+        try self.transport.sendRequest(self.io, .{ .integer = @intCast(id) }, method, params);
     }
 
     if (timeout_ms) |ms| {
@@ -425,14 +408,18 @@ fn sendRequest(
     return outcome;
 }
 
-fn sendReply(self: *Client, reply: anytype) Transport.Error!void {
-    const msg = try common.json.stringifyAlloc(self.allocator, reply, .{});
-    defer self.allocator.free(msg);
-
+fn sendResultReply(self: *Client, id: json_rpc.RequestId, result: anytype) Transport.Error!void {
     try self.send_mutex.lock(self.io);
     defer self.send_mutex.unlock(self.io);
 
-    try self.transport.send(self.io, msg);
+    try self.transport.sendResult(self.io, id, result);
+}
+
+fn sendErrorReply(self: *Client, id: json_rpc.RequestId, err: json_rpc.Error) Transport.Error!void {
+    try self.send_mutex.lock(self.io);
+    defer self.send_mutex.unlock(self.io);
+
+    try self.transport.sendError(self.io, id, err);
 }
 
 fn failAllPending(self: *Client) void {
@@ -453,26 +440,15 @@ fn readerLoop(self: *Client) Io.Cancelable!void {
     defer self.failAllPending();
 
     while (true) {
-        const raw = self.transport.receive(self.allocator) catch |err| switch (err) {
+        const parsed_msg = self.transport.receive(self.allocator) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
+            error.InvalidMessage => continue,
             error.TransportClosed, error.SendFailed, error.ReceiveFailed, error.OutOfMemory => return,
         };
-        defer self.allocator.free(raw);
-
-        var parsed = std.json.parseFromSlice(
-            std.json.Value,
-            self.allocator,
-            raw,
-            .{ .allocate = .alloc_always },
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return,
-            else => continue,
-        };
         var parsed_consumed = false;
-        defer if (!parsed_consumed) parsed.deinit();
+        defer if (!parsed_consumed) parsed_msg.deinit();
 
-        const msg = json_rpc.parseIncomingMessage(parsed.value) catch continue;
-        switch (msg) {
+        switch (parsed_msg.message) {
             .response => |resp| {
                 if (resp.id != .integer or resp.id.integer < 0) continue;
                 const req_id: u64 = @intCast(resp.id.integer);
@@ -483,10 +459,10 @@ fn readerLoop(self: *Client) Io.Cancelable!void {
                 if (self.pending.fetchRemove(req_id)) |kv| {
                     const req = kv.value;
                     switch (resp.payload) {
-                        .result => req.outcome = .{ .result = parsed },
+                        .result => req.outcome = .{ .result = parsed_msg.parsed },
                         .@"error" => |rpc_err| req.outcome = .{
                             .rpc_error = .{
-                                .parsed = parsed,
+                                .parsed = parsed_msg.parsed,
                                 .err = rpc_err,
                             },
                         },
@@ -497,20 +473,14 @@ fn readerLoop(self: *Client) Io.Cancelable!void {
             },
             .request => |req| {
                 if (std.mem.eql(u8, req.method, "ping")) {
-                    self.sendReply(json_rpc.ResultResponse(struct {}){
-                        .id = req.id,
-                        .result = .{},
-                    }) catch |err| switch (err) {
+                    self.sendResultReply(req.id, struct {}{}) catch |err| switch (err) {
                         error.Canceled => return error.Canceled,
                         else => {},
                     };
                 } else {
-                    self.sendReply(json_rpc.ErrorResponse{
-                        .id = req.id,
-                        .@"error" = .{
-                            .code = json_rpc.ErrorCode.method_not_found,
-                            .message = "Method not found",
-                        },
+                    self.sendErrorReply(req.id, .{
+                        .code = json_rpc.ErrorCode.method_not_found,
+                        .message = "Method not found",
                     }) catch |err| switch (err) {
                         error.Canceled => return error.Canceled,
                         else => {},
@@ -568,9 +538,9 @@ const MockTransport = struct {
         return self.sent.orderedRemove(0);
     }
 
-    fn sendImpl(t: *Transport, io: Io, message: []const u8) Transport.Error!void {
+    fn sendImpl(t: *Transport, io: Io, payload: Transport.JsonPayload) Transport.Error!void {
         const self: *MockTransport = @fieldParentPtr("transport", t);
-        const copy = try self.allocator.dupe(u8, message);
+        const copy = try common.json.stringifyAlloc(self.allocator, payload, .{});
         errdefer self.allocator.free(copy);
 
         self.mutex.lockUncancelable(io);
@@ -583,7 +553,7 @@ const MockTransport = struct {
         self.sent_cond.signal(io);
     }
 
-    fn receiveImpl(t: *Transport, allocator: Allocator) Transport.Error![]u8 {
+    fn receiveImpl(t: *Transport, allocator: Allocator) Transport.Error!json_rpc.ParsedMessage {
         const self: *MockTransport = @fieldParentPtr("transport", t);
         const io = std.testing.io;
 
@@ -597,7 +567,23 @@ const MockTransport = struct {
 
         const raw = self.inbox.orderedRemove(0);
         defer self.allocator.free(raw);
-        return try allocator.dupe(u8, raw);
+
+        var parsed = std.json.parseFromSlice(
+            std.json.Value,
+            allocator,
+            raw,
+            .{ .allocate = .alloc_always },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidMessage,
+        };
+        errdefer parsed.deinit();
+
+        const message = json_rpc.parseIncomingMessage(parsed.value) catch return error.InvalidMessage;
+        return .{
+            .parsed = parsed,
+            .message = message,
+        };
     }
 
     fn closeImpl(t: *Transport, io: Io) void {
@@ -997,9 +983,8 @@ test "Client readerLoop OOM during parseFromSlice fails pending calls immediatel
     // Allocations using client's allocator:
     // 0: allocator.create(Client)
     // 1: self.pending.put(self.allocator, ...)
-    // 2: self.transport.receive(self.allocator)
-    // 3+: std.json.parseFromSlice(std.json.Value, self.allocator, ...) -> triggers OOM
-    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 3 });
+    // 2+: self.transport.receive(self.allocator) -> std.json.parseFromSlice triggers OOM
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 2 });
     const client = try Client.init(failing.allocator(), io, &mock.transport, .{
         .call_timeout_ms = 30_000,
     });
