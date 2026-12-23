@@ -6,6 +6,9 @@ const llm = @import("llm");
 
 const Allocator = std.mem.Allocator;
 
+const max_resolve_depth: usize = 32;
+const max_schema_nodes: usize = 1024;
+
 const ResolvedType = struct {
     param_type: llm.types.Tool.Param.Type,
     nullable: bool = false,
@@ -26,7 +29,8 @@ pub fn convertInputSchema(
     var active_refs: std.ArrayList([]const u8) = .empty;
     defer active_refs.deinit(arena);
 
-    const resolved = try resolveSchema(arena, input_schema, input_schema, &active_refs);
+    var remaining_nodes: usize = max_schema_nodes;
+    const resolved = try resolveSchema(arena, input_schema, input_schema, &active_refs, 0, &remaining_nodes);
     const parameters: []const llm.types.Tool.Param = switch (resolved.param_type) {
         .object => |props| props,
         else => &.{},
@@ -185,11 +189,20 @@ fn cycleFallbackType(arena: Allocator, root: std.json.Value, ref_str: []const u8
     return .string;
 }
 
+fn containsString(list: []const []const u8, needle: []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
 fn resolveSchema(
     arena: Allocator,
     root: std.json.Value,
     node: std.json.Value,
     active_refs: *std.ArrayList([]const u8),
+    depth: usize,
+    remaining_nodes: *usize,
 ) Allocator.Error!ResolvedType {
     if (node != .object) {
         return .{ .param_type = .string };
@@ -197,6 +210,21 @@ fn resolveSchema(
 
     const obj = node.object;
     const outer_desc = getOptionalDescription(obj);
+
+    // Guard against stack overflow (deeply nested schemas) and exponential $ref DAG expansion.
+    if (depth > max_resolve_depth or remaining_nodes.* == 0) {
+        const fallback: llm.types.Tool.Param.Type = if (obj.get("properties") != null)
+            .{ .object = &.{} }
+        else if (obj.get("type")) |t|
+            if (t == .string and std.mem.eql(u8, t.string, "object")) .{ .object = &.{} } else .string
+        else
+            .string;
+        return .{
+            .param_type = fallback,
+            .description = outer_desc,
+        };
+    }
+    remaining_nodes.* -= 1;
 
     // 1. Handle local JSON Pointer $ref with cycle guard.
     if (obj.get("$ref")) |ref_val| {
@@ -212,7 +240,7 @@ fn resolveSchema(
                 try active_refs.append(arena, ref_str);
                 defer _ = active_refs.pop();
 
-                var resolved = try resolveSchema(arena, root, target, active_refs);
+                var resolved = try resolveSchema(arena, root, target, active_refs, depth + 1, remaining_nodes);
                 if (outer_desc) |d| {
                     resolved.description = d;
                 }
@@ -243,7 +271,7 @@ fn resolveSchema(
             }
 
             if (non_null_branches.items.len == 1) {
-                var resolved = try resolveSchema(arena, root, non_null_branches.items[0], active_refs);
+                var resolved = try resolveSchema(arena, root, non_null_branches.items[0], active_refs, depth + 1, remaining_nodes);
                 resolved.nullable = resolved.nullable or nullable;
                 if (outer_desc) |d| {
                     resolved.description = d;
@@ -259,33 +287,7 @@ fn resolveSchema(
         }
     }
 
-    // 3. Handle string `enum` values (when type is "string" or omitted).
-    if (obj.get("enum")) |enum_val| {
-        if (enum_val == .array) {
-            const type_is_string_or_omitted = if (obj.get("type")) |t|
-                t == .string and std.mem.eql(u8, t.string, "string")
-            else
-                true;
-
-            if (type_is_string_or_omitted) {
-                var values: std.ArrayList([]const u8) = .empty;
-                for (enum_val.array.items) |item| {
-                    if (item == .string) {
-                        try values.append(arena, try arena.dupe(u8, item.string));
-                    }
-                }
-                if (values.items.len > 0) {
-                    return .{
-                        .param_type = .{ .enumeration = try values.toOwnedSlice(arena) },
-                        .description = outer_desc,
-                    };
-                }
-                values.deinit(arena);
-            }
-        }
-    }
-
-    // 4. Determine effective JSON Schema type string (supporting array `type` like `["string", "null"]`).
+    // 3. Determine effective JSON Schema type string (supporting array `type` like `["string", "null"]`).
     var nullable = false;
     var type_name: ?[]const u8 = null;
 
@@ -324,6 +326,39 @@ fn resolveSchema(
         }
     }
 
+    // 4. Handle string `enum` values (when effective type is "string" or omitted, including `["string", "null"]`).
+    if (obj.get("enum")) |enum_val| {
+        if (enum_val == .array) {
+            const type_is_string_or_omitted = if (type_name) |t|
+                std.mem.eql(u8, t, "string")
+            else
+                true;
+
+            if (type_is_string_or_omitted) {
+                var values: std.ArrayList([]const u8) = .empty;
+                for (enum_val.array.items) |item| {
+                    switch (item) {
+                        .string => |s| {
+                            if (!containsString(values.items, s)) {
+                                try values.append(arena, try arena.dupe(u8, s));
+                            }
+                        },
+                        .null => nullable = true,
+                        else => {},
+                    }
+                }
+                if (values.items.len > 0) {
+                    return .{
+                        .param_type = .{ .enumeration = try values.toOwnedSlice(arena) },
+                        .nullable = nullable,
+                        .description = outer_desc,
+                    };
+                }
+                values.deinit(arena);
+            }
+        }
+    }
+
     // 5. Infer object when "properties" is present even if "type" is omitted.
     if (type_name == null and obj.get("properties") != null) {
         type_name = "object";
@@ -356,7 +391,7 @@ fn resolveSchema(
         const item_ptr = try arena.create(llm.types.Tool.Param.Type);
         if (obj.get("items")) |items_val| {
             if (items_val == .object) {
-                const resolved_item = try resolveSchema(arena, root, items_val, active_refs);
+                const resolved_item = try resolveSchema(arena, root, items_val, active_refs, depth + 1, remaining_nodes);
                 item_ptr.* = resolved_item.param_type;
             } else {
                 item_ptr.* = .string;
@@ -380,7 +415,7 @@ fn resolveSchema(
             var idx: usize = 0;
             while (it.next()) |entry| : (idx += 1) {
                 const prop_name = try arena.dupe(u8, entry.key_ptr.*);
-                const resolved_prop = try resolveSchema(arena, root, entry.value_ptr.*, active_refs);
+                const resolved_prop = try resolveSchema(arena, root, entry.value_ptr.*, active_refs, depth + 1, remaining_nodes);
                 const prop_desc = if (resolved_prop.description) |d| try arena.dupe(u8, d) else "";
                 const in_required = isNameInRequired(req_val, entry.key_ptr.*);
 
@@ -653,4 +688,60 @@ test "argumentsToJsonValue preserves null, array, object, and primitives" {
     try std.testing.expect(arr.items[0] == .null);
     try std.testing.expectEqualStrings("x", arr.items[1].string);
     try std.testing.expectEqual(@as(i64, 9), arr.items[2].integer);
+}
+
+test "convertInputSchema bounds recursion depth, $ref DAG expansion, and preserves nullable deduplicated enums" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // 1. Nullable array type enum + duplicate values
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+            \\{"type":"object","properties":{"color":{"type":["string","null"],"enum":["red","blue","red",null]}},"required":["color"]}
+        , .{});
+        const tool = try convertInputSchema(alloc, "enum_test", "", parsed.value);
+        try std.testing.expectEqual(@as(usize, 1), tool.parameters.len);
+        try std.testing.expect(!tool.parameters[0].required);
+        try std.testing.expect(tool.parameters[0].type == .enumeration);
+        try std.testing.expectEqual(@as(usize, 2), tool.parameters[0].type.enumeration.len);
+        try std.testing.expectEqualStrings("red", tool.parameters[0].type.enumeration[0]);
+        try std.testing.expectEqualStrings("blue", tool.parameters[0].type.enumeration[1]);
+    }
+
+    // 2. Deeply nested inline schema (> max_resolve_depth) degrades cleanly without stack overflow
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(std.testing.allocator);
+        for (0..80) |_| {
+            try buf.appendSlice(std.testing.allocator, "{\"type\":\"object\",\"properties\":{\"x\":");
+        }
+        try buf.appendSlice(std.testing.allocator, "{\"type\":\"string\"}");
+        for (0..80) |_| {
+            try buf.appendSlice(std.testing.allocator, "}}");
+        }
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, buf.items, .{});
+        const tool = try convertInputSchema(alloc, "deep", "", parsed.value);
+        try std.testing.expectEqual(@as(usize, 1), tool.parameters.len);
+    }
+
+    // 3. Exponential diamond $ref DAG (2^24 leaves) terminates rapidly within node budget
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(std.testing.allocator);
+        try buf.appendSlice(std.testing.allocator, "{\"$defs\":{");
+        for (0..24) |i| {
+            var line_buf: [160]u8 = undefined;
+            const entry = if (i == 23)
+                std.fmt.bufPrint(&line_buf, "\"L{d}\":{{\"type\":\"string\"}}", .{i}) catch unreachable
+            else
+                std.fmt.bufPrint(&line_buf, "\"L{d}\":{{\"type\":\"object\",\"properties\":{{\"a\":{{\"$ref\":\"#/$defs/L{d}\"}},\"b\":{{\"$ref\":\"#/$defs/L{d}\"}}}}}},", .{ i, i + 1, i + 1 }) catch unreachable;
+            try buf.appendSlice(std.testing.allocator, entry);
+        }
+        try buf.appendSlice(std.testing.allocator, "},\"type\":\"object\",\"properties\":{\"root\":{\"$ref\":\"#/$defs/L0\"}}}");
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, buf.items, .{});
+        const tool = try convertInputSchema(alloc, "dag", "", parsed.value);
+        try std.testing.expectEqual(@as(usize, 1), tool.parameters.len);
+    }
 }

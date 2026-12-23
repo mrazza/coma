@@ -210,6 +210,43 @@ fn handleInitialize(self: *const Server, writer: *JsonRpcWriter, id: shared_api.
     }, .{});
 }
 
+const mcp_base_env_allowlist = [_][]const u8{
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TERM",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+};
+
+/// Builds a filtered base environment map for MCP server subprocesses from `src_map`,
+/// forwarding only standard runtime environment variables so host secrets (such as
+/// `GEMINI_API_KEY` or `GOOGLE_API_KEY`) are not implicitly exposed to third-party servers.
+fn buildMcpBaseEnvironMap(
+    allocator: Allocator,
+    src_map: ?*const std.process.Environ.Map,
+) Allocator.Error!?std.process.Environ.Map {
+    const src = src_map orelse return null;
+    var filtered = std.process.Environ.Map.init(allocator);
+    errdefer filtered.deinit();
+
+    for (mcp_base_env_allowlist) |key| {
+        if (src.get(key)) |val| {
+            try filtered.put(key, val);
+        }
+    }
+    return filtered;
+}
+
 /// Creates a new session storage entry using `acp_config` and responds with the new `sessionId`.
 fn handleSessionNew(self: *Server, writer: *JsonRpcWriter, id: shared_api.RequestId, params: client_api.NewSessionRequest, acp_config: Config) !void {
     const canonical_cwd = (try common.fs.resolveDirectoryPath(self.allocator, self.io, params.cwd)) orelse {
@@ -272,6 +309,10 @@ fn handleSessionNew(self: *Server, writer: *JsonRpcWriter, id: shared_api.Reques
         const specs = try self.allocator.alloc(mcp.ToolSet.ServerSpec, params.mcpServers.len);
         defer self.allocator.free(specs);
 
+        var filtered_mcp_env = try buildMcpBaseEnvironMap(self.allocator, session_config.system_environment.environ_map);
+        defer if (filtered_mcp_env) |*m| m.deinit();
+        const mcp_base_env: ?*const std.process.Environ.Map = if (filtered_mcp_env) |*m| m else null;
+
         var converted_envs: std.ArrayList([]mcp.StdioTransport.EnvVar) = .empty;
         defer {
             for (converted_envs.items) |env_slice| {
@@ -294,7 +335,7 @@ fn handleSessionNew(self: *Server, writer: *JsonRpcWriter, id: shared_api.Reques
                 .args = stdio_cfg.args,
                 .env = env_vars,
                 .cwd = canonical_cwd,
-                .base_environ_map = session_config.system_environment.environ_map,
+                .base_environ_map = mcp_base_env,
             };
         }
 
@@ -305,12 +346,17 @@ fn handleSessionNew(self: *Server, writer: *JsonRpcWriter, id: shared_api.Reques
             reserved_names[i] = t.descriptor.name;
         }
 
+        var failed_server_name: ?[]const u8 = null;
         maybe_mcp_tool_set = mcp.ToolSet.init(self.allocator, self.io, specs, .{
             .reserved_names = reserved_names,
+            .failed_server_name = &failed_server_name,
         }) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             else => {
-                const msg = std.fmt.allocPrint(self.allocator, "Failed to initialize MCP servers: {s}", .{@errorName(err)}) catch null;
+                const msg = if (failed_server_name) |srv_name|
+                    std.fmt.allocPrint(self.allocator, "Failed to initialize MCP server '{s}': {s}", .{ srv_name, @errorName(err) }) catch null
+                else
+                    std.fmt.allocPrint(self.allocator, "Failed to initialize MCP servers: {s}", .{@errorName(err)}) catch null;
                 defer if (msg) |m| self.allocator.free(m);
                 try self.sendError(writer, id, .internal_error, msg orelse "Failed to initialize MCP servers");
                 return;
@@ -1461,7 +1507,7 @@ test "Server session/new fails fast with -32603 and zero leaks on bad stdio comm
 
         const err_obj = parsed.value.object.get("error").?.object;
         try std.testing.expectEqual(@as(i64, -32603), err_obj.get("code").?.integer);
-        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "Failed to initialize MCP servers") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "Failed to initialize MCP server 'bad'") != null);
         try std.testing.expectEqual(@as(usize, 0), server.sessions.sessions.count());
     }
 
@@ -1725,4 +1771,69 @@ test "Server end-to-end session/new with MCP server and session/prompt invokes M
     }
     try std.testing.expect(raw_output != null);
     try std.testing.expectEqualStrings("Hello, ACP! prefix=hi", raw_output.?);
+}
+
+test "Server filters host secrets from MCP base environment and reports failing server name" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const testing = @import("testing");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin");
+    try host_env.put("HOME", "/tmp/fake-home");
+    try host_env.put("GEMINI_API_KEY", "super-secret-key");
+    try host_env.put("GOOGLE_API_KEY", "another-secret");
+
+    // 1. Unit check on buildMcpBaseEnvironMap allowlist
+    {
+        var filtered = (try buildMcpBaseEnvironMap(allocator, &host_env)).?;
+        defer filtered.deinit();
+        try std.testing.expectEqualStrings("/usr/bin:/bin", filtered.get("PATH").?);
+        try std.testing.expectEqualStrings("/tmp/fake-home", filtered.get("HOME").?);
+        try std.testing.expectEqual(@as(?[]const u8, null), filtered.get("GEMINI_API_KEY"));
+        try std.testing.expectEqual(@as(?[]const u8, null), filtered.get("GOOGLE_API_KEY"));
+    }
+
+    // 2. Failing MCP server error response includes the failing server name
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, allocator);
+        defer allocator.free(tmp_path);
+
+        var mock_provider = testing.MockProvider{};
+        defer mock_provider.deinit();
+
+        const input = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"failing_srv\",\"command\":\"sh\",\"args\":[\"-c\",\"exit 1\"],\"env\":[]}}]}}}}\n",
+            .{std.json.fmt(tmp_path, .{})},
+        );
+        defer allocator.free(input);
+
+        var reader_buf = std.Io.Reader.fixed(input);
+        var buffer = std.Io.Writer.Allocating.init(allocator);
+        defer buffer.deinit();
+
+        var server = Server.init(allocator, io, &reader_buf, &buffer.writer);
+        defer server.deinit();
+
+        try server.run(.{
+            .provider = mock_provider.provider(),
+            .default_session_config = .{
+                .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+                .system_environment = .{ .environ_map = &host_env },
+            },
+        });
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, buffer.written(), .{});
+        defer parsed.deinit();
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqual(@as(i64, -32603), err_obj.get("code").?.integer);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "failing_srv") != null);
+    }
 }

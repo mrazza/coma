@@ -5,7 +5,10 @@ const common = @import("common");
 
 const Allocator = std.mem.Allocator;
 
-/// Preferred MCP protocol version advertised by COMA during `initialize`.
+/// Target MCP protocol version requested by COMA during `initialize`.
+/// COMA requests `"2025-06-18"` (matching the baseline client features implemented here)
+/// while also accepting `"2025-11-25"` in `supported_protocol_versions` for forward
+/// compatibility with newer servers during version negotiation.
 pub const latest_protocol_version = "2025-06-18";
 
 /// MCP protocol versions supported by this client.

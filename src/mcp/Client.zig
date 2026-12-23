@@ -19,6 +19,8 @@ pub const Options = struct {
     init_timeout_ms: ?u64 = 30_000,
     list_timeout_ms: ?u64 = 30_000,
     call_timeout_ms: ?u64 = 60_000,
+    /// Maximum number of `tools/list` pages to follow before rejecting with `error.InvalidResponse`.
+    max_list_tools_pages: usize = 100,
 };
 
 pub const Error = error{
@@ -198,7 +200,10 @@ pub fn initialize(self: *Client) Error!InitResult {
     }
 }
 
-fn cloneJsonValue(arena: Allocator, val: std.json.Value) Allocator.Error!std.json.Value {
+const max_clone_depth: usize = 64;
+
+fn cloneJsonValue(arena: Allocator, val: std.json.Value, depth: usize) (Allocator.Error || error{NestingTooDeep})!std.json.Value {
+    if (depth > max_clone_depth) return error.NestingTooDeep;
     return switch (val) {
         .null, .bool, .integer, .float => val,
         .string => |s| .{ .string = try arena.dupe(u8, s) },
@@ -206,7 +211,7 @@ fn cloneJsonValue(arena: Allocator, val: std.json.Value) Allocator.Error!std.jso
         .array => |arr| blk: {
             var cloned = try std.json.Array.initCapacity(arena, arr.items.len);
             for (arr.items) |item| {
-                cloned.appendAssumeCapacity(try cloneJsonValue(arena, item));
+                cloned.appendAssumeCapacity(try cloneJsonValue(arena, item, depth + 1));
             }
             break :blk .{ .array = cloned };
         },
@@ -216,7 +221,7 @@ fn cloneJsonValue(arena: Allocator, val: std.json.Value) Allocator.Error!std.jso
             var it = obj.iterator();
             while (it.next()) |entry| {
                 const key = try arena.dupe(u8, entry.key_ptr.*);
-                const cloned_val = try cloneJsonValue(arena, entry.value_ptr.*);
+                const cloned_val = try cloneJsonValue(arena, entry.value_ptr.*, depth + 1);
                 cloned.putAssumeCapacityNoClobber(key, cloned_val);
             }
             break :blk .{ .object = cloned };
@@ -231,9 +236,17 @@ pub fn listTools(self: *Client, allocator: Allocator) Error!ListedTools {
 
     const arena_alloc = arena.allocator();
     var all_tools: std.ArrayList(protocol.McpToolDef) = .empty;
+    var seen_cursors: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_cursors.deinit(self.allocator);
     var cursor: ?[]const u8 = null;
+    var page_count: usize = 0;
 
     while (true) {
+        if (page_count >= self.options.max_list_tools_pages) {
+            return error.InvalidResponse;
+        }
+        page_count += 1;
+
         const outcome = try self.sendRequest(
             "tools/list",
             protocol.ListToolsParams{ .cursor = cursor },
@@ -264,15 +277,17 @@ pub fn listTools(self: *Client, allocator: Allocator) Error!ListedTools {
                 try all_tools.ensureUnusedCapacity(arena_alloc, page_res.tools.len);
                 for (page_res.tools) |tool_def| {
                     var cloned = tool_def;
-                    cloned.inputSchema = try cloneJsonValue(arena_alloc, tool_def.inputSchema);
+                    cloned.inputSchema = cloneJsonValue(arena_alloc, tool_def.inputSchema, 0) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.NestingTooDeep => return error.InvalidResponse,
+                    };
                     all_tools.appendAssumeCapacity(cloned);
                 }
 
                 if (page_res.nextCursor) |next| {
                     if (next.len == 0) break;
-                    if (cursor) |prev| {
-                        if (std.mem.eql(u8, prev, next)) return error.InvalidResponse;
-                    }
+                    const gop = try seen_cursors.getOrPut(self.allocator, next);
+                    if (gop.found_existing) return error.InvalidResponse;
                     cursor = next;
                 } else {
                     break;
@@ -906,4 +921,118 @@ test "Client readerLoop OOM during parseFromSlice fails pending calls immediatel
 
     try server_fut.await(io);
     try std.testing.expect(elapsed_ms < 5_000);
+}
+
+test "Client listTools rejects length-2 cursor cycle, enforces page cap, and rejects deeply nested inputSchema" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Length-2 cursor cycle ("a" -> "b" -> "a")
+    {
+        var mock = MockTransport.init(allocator, io);
+        defer mock.transport.deinit(io);
+
+        const client = try Client.init(allocator, io, &mock.transport, .{});
+        defer client.deinit();
+
+        const CycleServer = struct {
+            fn run(m: *MockTransport, task_io: Io, alloc: Allocator) void {
+                const cursors = [_][]const u8{ "a", "b", "a" };
+                for (cursors) |next_cursor| {
+                    const req = m.popSentWait(task_io) catch return;
+                    defer alloc.free(req);
+                    const p = std.json.parseFromSlice(std.json.Value, alloc, req, .{}) catch return;
+                    defer p.deinit();
+                    const id = p.value.object.get("id").?.integer;
+                    const reply = std.fmt.allocPrint(alloc,
+                        \\{{"jsonrpc":"2.0","id":{d},"result":{{"tools":[],"nextCursor":"{s}"}}}}
+                    , .{ id, next_cursor }) catch return;
+                    defer alloc.free(reply);
+                    m.pushIncoming(task_io, reply) catch return;
+                }
+            }
+        };
+
+        var fut = try io.concurrent(CycleServer.run, .{ &mock, io, allocator });
+        defer {
+            mock.transport.close(io);
+            fut.await(io);
+        }
+
+        try std.testing.expectError(error.InvalidResponse, client.listTools(allocator));
+    }
+
+    // 2. Exceeding max_list_tools_pages
+    {
+        var mock = MockTransport.init(allocator, io);
+        defer mock.transport.deinit(io);
+
+        const client = try Client.init(allocator, io, &mock.transport, .{ .max_list_tools_pages = 2 });
+        defer client.deinit();
+
+        const EndlessServer = struct {
+            fn run(m: *MockTransport, task_io: Io, alloc: Allocator) void {
+                for (0..3) |page| {
+                    const req = m.popSentWait(task_io) catch return;
+                    defer alloc.free(req);
+                    const p = std.json.parseFromSlice(std.json.Value, alloc, req, .{}) catch return;
+                    defer p.deinit();
+                    const id = p.value.object.get("id").?.integer;
+                    const reply = std.fmt.allocPrint(alloc,
+                        \\{{"jsonrpc":"2.0","id":{d},"result":{{"tools":[],"nextCursor":"p{d}"}}}}
+                    , .{ id, page }) catch return;
+                    defer alloc.free(reply);
+                    m.pushIncoming(task_io, reply) catch return;
+                }
+            }
+        };
+
+        var fut = try io.concurrent(EndlessServer.run, .{ &mock, io, allocator });
+        defer {
+            mock.transport.close(io);
+            fut.await(io);
+        }
+
+        try std.testing.expectError(error.InvalidResponse, client.listTools(allocator));
+    }
+
+    // 3. Deeply nested inputSchema exceeds cloneJsonValue depth cap
+    {
+        var mock = MockTransport.init(allocator, io);
+        defer mock.transport.deinit(io);
+
+        const client = try Client.init(allocator, io, &mock.transport, .{});
+        defer client.deinit();
+
+        const DeepServer = struct {
+            fn run(m: *MockTransport, task_io: Io, alloc: Allocator) void {
+                const req = m.popSentWait(task_io) catch return;
+                defer alloc.free(req);
+                const p = std.json.parseFromSlice(std.json.Value, alloc, req, .{}) catch return;
+                defer p.deinit();
+                const id = p.value.object.get("id").?.integer;
+
+                var buf: std.ArrayList(u8) = .empty;
+                defer buf.deinit(alloc);
+                var id_buf: [32]u8 = undefined;
+                const prefix = std.fmt.bufPrint(&id_buf, "{d}", .{id}) catch return;
+                buf.appendSlice(alloc, "{\"jsonrpc\":\"2.0\",\"id\":") catch return;
+                buf.appendSlice(alloc, prefix) catch return;
+                buf.appendSlice(alloc, ",\"result\":{\"tools\":[{\"name\":\"deep\",\"inputSchema\":") catch return;
+                for (0..70) |_| buf.appendSlice(alloc, "{\"a\":") catch return;
+                buf.appendSlice(alloc, "1") catch return;
+                for (0..70) |_| buf.append(alloc, '}') catch return;
+                buf.appendSlice(alloc, "}]}}") catch return;
+                m.pushIncoming(task_io, buf.items) catch return;
+            }
+        };
+
+        var fut = try io.concurrent(DeepServer.run, .{ &mock, io, allocator });
+        defer {
+            mock.transport.close(io);
+            fut.await(io);
+        }
+
+        try std.testing.expectError(error.InvalidResponse, client.listTools(allocator));
+    }
 }
