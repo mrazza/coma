@@ -13,9 +13,13 @@ pub const SystemEnvironment = struct {
     /// Directory for session-scoped temporary files (must be an absolute path if provided).
     /// When null (or invalid), `SessionState.init` resolves a platform default from `environ_map`
     /// (`TMPDIR` -> `/tmp` on POSIX; `TEMP`/`TMP`/`USERPROFILE`/`SystemRoot` -> `C:\Windows\Temp` on Windows).
+    /// Guaranteed to be non-null (and a non-empty absolute path) once stored in `SessionState`.
     temp_dir: ?[]const u8 = null,
     /// Immutable host process environment variables (e.g. `init.environ_map`).
     /// Deep-copied into `SessionState`'s arena on `SessionState.init`.
+    /// Follows `std.process.RunOptions.environ_map` semantics: `null` inherits the host process
+    /// environment, whereas a non-null empty `Environ.Map` gives child processes an empty environment
+    /// (with `argv[0]` resolution still using the parent `PATH`).
     environ_map: ?*const std.process.Environ.Map = null,
 };
 
