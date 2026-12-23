@@ -207,21 +207,36 @@ fn joinParamPath(comptime prefix: []const u8, comptime name: []const u8) []const
     return if (prefix.len == 0) name else prefix ++ "." ++ name;
 }
 
-fn validateUniqueTypeNames(comptime param_type: llm.types.Tool.Param.Type, comptime path: []const u8) ?ValidationErr {
+fn validateDescriptorType(
+    comptime tool_name: []const u8,
+    comptime param_type: llm.types.Tool.Param.Type,
+    comptime path: []const u8,
+) ?ValidationErr {
     return switch (param_type) {
-        .string, .integer, .float, .boolean, .enumeration => null,
-        .array => |elem_type| validateUniqueTypeNames(elem_type.*, path ++ "[]"),
-        .object => |props| validateUniqueParamNames(props, path),
+        .string, .integer, .float, .boolean => null,
+        .enumeration => |values| validateEnumValues(values, tool_name, path),
+        .array => |elem_type| validateDescriptorType(tool_name, elem_type.*, path ++ "[]"),
+        .object => |props| validateDescriptorParams(tool_name, props, path),
         .any_of => |variants| blk: {
+            if (variants.len == 0) {
+                break :blk .{
+                    .code = ValidationError.UnsupportedType,
+                    .msg = "any_of parameter must define at least one variant (tool: " ++ tool_name ++ ", param: " ++ path ++ ")",
+                };
+            }
             for (variants) |variant| {
-                if (validateUniqueTypeNames(variant, path)) |err| break :blk err;
+                if (validateDescriptorType(tool_name, variant, path)) |err| break :blk err;
             }
             break :blk null;
         },
     };
 }
 
-fn validateUniqueParamNames(comptime params: []const llm.types.Tool.Param, comptime prefix: []const u8) ?ValidationErr {
+fn validateDescriptorParams(
+    comptime tool_name: []const u8,
+    comptime params: []const llm.types.Tool.Param,
+    comptime prefix: []const u8,
+) ?ValidationErr {
     for (params, 0..) |p1, i| {
         for (params[i + 1 ..]) |p2| {
             if (std.mem.eql(u8, p1.name, p2.name)) {
@@ -231,7 +246,7 @@ fn validateUniqueParamNames(comptime params: []const llm.types.Tool.Param, compt
                 };
             }
         }
-        if (validateUniqueTypeNames(p1.type, joinParamPath(prefix, p1.name))) |err| {
+        if (validateDescriptorType(tool_name, p1.type, joinParamPath(prefix, p1.name))) |err| {
             return err;
         }
     }
@@ -284,50 +299,11 @@ fn validateEnumValues(comptime values: []const []const u8, comptime tool_name: [
     return null;
 }
 
-fn containsString(comptime haystack: []const []const u8, comptime needle: []const u8) bool {
+fn containsString(haystack: []const []const u8, needle: []const u8) bool {
     for (haystack) |item| {
         if (std.mem.eql(u8, item, needle)) return true;
     }
     return false;
-}
-
-fn containsStringRuntime(haystack: []const []const u8, needle: []const u8) bool {
-    for (haystack) |item| {
-        if (std.mem.eql(u8, item, needle)) return true;
-    }
-    return false;
-}
-
-fn validateTypeSchema(
-    comptime param_type: llm.types.Tool.Param.Type,
-    comptime tool_name: []const u8,
-    comptime param_path: []const u8,
-) ?ValidationErr {
-    return switch (param_type) {
-        .string, .integer, .float, .boolean => null,
-        .enumeration => |values| validateEnumValues(values, tool_name, param_path),
-        .array => |elem_type| validateTypeSchema(elem_type.*, tool_name, param_path ++ "[]"),
-        .object => |props| blk: {
-            for (props) |prop| {
-                if (validateTypeSchema(prop.type, tool_name, joinParamPath(param_path, prop.name))) |err| {
-                    break :blk err;
-                }
-            }
-            break :blk null;
-        },
-        .any_of => |variants| blk: {
-            if (variants.len == 0) {
-                break :blk .{
-                    .code = ValidationError.UnsupportedType,
-                    .msg = "any_of parameter must define at least one variant (tool: " ++ tool_name ++ ", param: " ++ param_path ++ ")",
-                };
-            }
-            for (variants) |variant| {
-                if (validateTypeSchema(variant, tool_name, param_path)) |err| break :blk err;
-            }
-            break :blk null;
-        },
-    };
 }
 
 fn validateParamType(
@@ -364,7 +340,6 @@ fn validateParamType(
             return typeMismatchErr(tool_name, param_path, describeParamType(param_type, required), ParamType);
         },
         .enumeration => |values| {
-            if (validateEnumValues(values, tool_name, param_path)) |err| return err;
             if (InnerT == []const u8) return null;
 
             const inner_info = @typeInfo(InnerT);
@@ -393,21 +368,19 @@ fn validateParamType(
             return validateParamType(tool_name, param_path ++ "[]", elem_type.*, true, ptr.child);
         },
         .object => |properties| {
-            if (properties.len == 0) {
-                if (InnerT == []const Argument) return null;
-                const inner_info = @typeInfo(InnerT);
-                if (inner_info != .@"struct" or inner_info.@"struct".is_tuple or inner_info.@"struct".field_names.len != 0) {
-                    return typeMismatchErr(tool_name, param_path, describeParamType(param_type, required), ParamType);
-                }
-                return null;
-            }
+            if (properties.len == 0 and InnerT == []const Argument) return null;
 
             const inner_info = @typeInfo(InnerT);
             if (inner_info != .@"struct" or inner_info.@"struct".is_tuple) {
                 return typeMismatchErr(tool_name, param_path, describeParamType(param_type, required), ParamType);
             }
             if (inner_info.@"struct".field_names.len != properties.len) {
-                return typeMismatchErr(tool_name, param_path, "struct matching object properties", ParamType);
+                return typeMismatchErr(
+                    tool_name,
+                    param_path,
+                    if (properties.len == 0) describeParamType(param_type, required) else "struct matching object properties",
+                    ParamType,
+                );
             }
             for (properties) |prop| {
                 if (!@hasField(InnerT, prop.name)) {
@@ -419,11 +392,8 @@ fn validateParamType(
                 }
             }
         },
-        .any_of => |variants| {
-            if (validateTypeSchema(.{ .any_of = variants }, tool_name, param_path)) |err| return err;
-            if (InnerT != Argument.Value) {
-                return typeMismatchErr(tool_name, param_path, describeParamType(param_type, required), ParamType);
-            }
+        .any_of => if (InnerT != Argument.Value) {
+            return typeMismatchErr(tool_name, param_path, describeParamType(param_type, required), ParamType);
         },
     }
 
@@ -449,7 +419,7 @@ fn matchesParamType(param_type: llm.types.Tool.Param.Type, value: Argument.Value
         .integer => value == .integer,
         .float => value == .float or value == .integer,
         .boolean => value == .boolean,
-        .enumeration => |values| value == .string and containsStringRuntime(values, value.string),
+        .enumeration => |values| value == .string and containsString(values, value.string),
         .array => |elem_type| blk: {
             if (value != .array) break :blk false;
             for (value.array) |elem| {
@@ -521,10 +491,7 @@ fn decodeValue(
             if (value != .string) return CallError.ArgumentTypeMismatch;
             const s = value.string;
             if (comptime TargetType == []const u8) {
-                for (values) |allowed| {
-                    if (std.mem.eql(u8, allowed, s)) break :blk s;
-                }
-                return CallError.ArgumentTypeMismatch;
+                break :blk if (containsString(values, s)) s else CallError.ArgumentTypeMismatch;
             }
             break :blk std.meta.stringToEnum(TargetType, s) orelse return CallError.ArgumentTypeMismatch;
         },
@@ -555,12 +522,7 @@ fn decodeValue(
             }
             break :blk out;
         },
-        .any_of => |variants| blk: {
-            for (variants) |variant| {
-                if (matchesParamType(variant, value)) break :blk value;
-            }
-            return CallError.ArgumentTypeMismatch;
-        },
+        .any_of => if (matchesParamType(param_type, value)) value else CallError.ArgumentTypeMismatch,
     };
 }
 
@@ -597,8 +559,8 @@ fn makeExecuteFn(comptime descriptor: llm.types.Tool, comptime execute_fn: anyty
     };
     if (payload_type != []const u8) return .{ .err = .{ .code = ValidationError.ReturnTypeMismatch, .msg = "Function return type must be a string." } };
 
-    if (comptime validateUniqueParamNames(descriptor.parameters, "")) |dup_err| {
-        return .{ .err = dup_err };
+    if (comptime validateDescriptorParams(descriptor.name, descriptor.parameters, "")) |desc_err| {
+        return .{ .err = desc_err };
     }
 
     const types = comptime blk: {
