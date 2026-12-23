@@ -13,6 +13,7 @@ const shared_api = @import("shared_api.zig");
 const converter = @import("converter.zig");
 const JsonRpcReader = common.json_rpc.JsonRpcReader;
 const JsonRpcWriter = common.json_rpc.JsonRpcWriter;
+const ParsedMessage = common.json_rpc.ParsedMessage;
 const SessionStorage = @import("SessionStorage.zig");
 
 /// ACP server configuration.
@@ -21,13 +22,6 @@ pub const Config = @import("Config.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const SessionError = agent.Session.SessionError;
-
-/// Protocol errors encountered when decoding or validating ACP JSON-RPC requests.
-pub const AcpProtocolError = error{
-    InvalidJsonRpcVersion,
-    MissingId,
-    MethodParamsMismatch,
-} || std.json.Error;
 
 /// Internal context payload passed to session streaming callbacks.
 const ServerSessionContext = struct {
@@ -93,50 +87,80 @@ pub fn run(self: *Server, acp_config: Config) !void {
     while (true) {
         try self.io.checkCancel();
 
-        const parse_result = json_rpc_reader.readJsonObject(client_api.ClientRequest) catch |err| {
-            if (err == error.EndOfStream) return;
-            try self.sendError(&json_rpc_writer, .null, .parse_error, "Parse error");
-            continue;
-        };
-
-        const client_request = parse_result.value;
-        checkClientRequestValid(client_request) catch |err| {
-            parse_result.deinit();
-            const msg = switch (err) {
-                AcpProtocolError.InvalidJsonRpcVersion => "Invalid JSON-RPC version (must be 2.0)",
-                AcpProtocolError.MissingId => "Missing request ID",
-                AcpProtocolError.MethodParamsMismatch => "Request method does not match request parameters",
-                else => "Invalid request",
-            };
-            try self.sendError(&json_rpc_writer, client_request.id, .invalid_request, msg);
-            continue;
-        };
-
-        switch (client_request.params) {
-            .initialize => |params| {
-                defer parse_result.deinit();
-                try self.handleInitialize(&json_rpc_writer, client_request.id, params);
+        const parsed_msg = json_rpc_reader.readMessage() catch |err| switch (err) {
+            error.EndOfStream => return,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidJsonRpcVersion => {
+                try self.sendError(&json_rpc_writer, .null, .invalid_request, "Invalid JSON-RPC version (must be 2.0)");
+                continue;
             },
-            .session_new => |params| {
-                defer parse_result.deinit();
-                try self.handleSessionNew(&json_rpc_writer, client_request.id, params, acp_config);
+            error.InvalidMessage => {
+                try self.sendError(&json_rpc_writer, .null, .invalid_request, "Invalid request");
+                continue;
+            },
+            else => {
+                try self.sendError(&json_rpc_writer, .null, .parse_error, "Parse error");
+                continue;
+            },
+        };
+
+        const req = switch (parsed_msg.message) {
+            .request => |r| r,
+            // Per JSON-RPC 2.0 §4.1, notifications never receive a reply; unsolicited responses are ignored.
+            .notification, .response => {
+                parsed_msg.deinit();
+                continue;
+            },
+        };
+
+        if (req.id == .null) {
+            parsed_msg.deinit();
+            try self.sendError(&json_rpc_writer, .null, .invalid_request, "Missing request ID");
+            continue;
+        }
+
+        const arena = parsed_msg.parsed.arena.allocator();
+        switch (client_api.RequestMethod.fromWire(req.method)) {
+            .initialize => {
+                defer parsed_msg.deinit();
+                const params = (try parseRequestParams(client_api.InitializeRequest, arena, req.params)) orelse {
+                    try self.sendError(&json_rpc_writer, req.id, .invalid_params, "Invalid initialize parameters");
+                    continue;
+                };
+                try self.handleInitialize(&json_rpc_writer, req.id, params);
+            },
+            .session_new => {
+                defer parsed_msg.deinit();
+                const params = (try parseRequestParams(client_api.NewSessionRequest, arena, req.params)) orelse {
+                    try self.sendError(&json_rpc_writer, req.id, .invalid_params, "Invalid session/new parameters");
+                    continue;
+                };
+                try self.handleSessionNew(&json_rpc_writer, req.id, params, acp_config);
             },
             .session_prompt => {
-                task_group.async(self.io, handleSessionPromptFireAndForget, .{ self, &json_rpc_writer, parse_result });
+                const params = (try parseRequestParams(client_api.PromptRequest, arena, req.params)) orelse {
+                    parsed_msg.deinit();
+                    try self.sendError(&json_rpc_writer, req.id, .invalid_params, "Invalid session/prompt parameters");
+                    continue;
+                };
+                task_group.async(self.io, handleSessionPromptFireAndForget, .{ self, &json_rpc_writer, parsed_msg, req.id, params });
             },
             .unknown => {
-                defer parse_result.deinit();
-                try self.sendError(&json_rpc_writer, client_request.id, .method_not_found, "Method not found");
+                defer parsed_msg.deinit();
+                try self.sendError(&json_rpc_writer, req.id, .method_not_found, "Method not found");
             },
         }
     }
 }
 
-/// Validates basic ACP JSON-RPC request structure (protocol version, request ID presence, and method/params alignment).
-fn checkClientRequestValid(request: client_api.ClientRequest) AcpProtocolError!void {
-    if (!std.mem.eql(u8, request.jsonrpc, "2.0")) return AcpProtocolError.InvalidJsonRpcVersion;
-    if (request.id == .null) return AcpProtocolError.MissingId;
-    if (std.meta.activeTag(request.params) != request.method) return AcpProtocolError.MethodParamsMismatch;
+/// Parses optional JSON-RPC request `params` into `T` using `arena`.
+/// Returns `null` on missing/malformed params so callers can reply with `-32602 Invalid params`.
+fn parseRequestParams(comptime T: type, arena: Allocator, maybe_params: ?std.json.Value) Allocator.Error!?T {
+    const params_val = maybe_params orelse return null;
+    return std.json.innerParseFromValue(T, arena, params_val, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
 }
 
 /// Callback handler for streaming turn updates, converting agent streaming chunks into JSON-RPC notifications.
@@ -145,36 +169,28 @@ fn handleTurnUpdate(ctx: ?*anyopaque, chunk: agent.types.StreamingChunk) void {
     var arena = std.heap.ArenaAllocator.init(stream_ctx.allocator);
     defer arena.deinit();
     const notification = converter.streamingChunkToNotification(arena.allocator(), stream_ctx.session_state.id, chunk) catch return orelse return;
-    stream_ctx.json_rpc_writer.writeJsonObject(stream_ctx.io, notification, .{ .use_headers = false }) catch {};
+    stream_ctx.json_rpc_writer.writeNotification(stream_ctx.io, notification.method, notification.params, .{ .use_headers = false }) catch {};
 }
 
 /// Formats and writes a JSON-RPC error response using the provided JSON-RPC writer.
 fn sendError(self: *const Server, writer: *JsonRpcWriter, id: shared_api.RequestId, code: agent_api.JsonRpcErrorCode, message: []const u8) !void {
-    try writer.writeJsonObject(self.io, agent_api.AgentErrorResponse{
-        .id = id,
-        .@"error" = .{
-            .code = @backingInt(code),
-            .message = message,
-        },
+    try writer.writeError(self.io, id, .{
+        .code = @backingInt(code),
+        .message = message,
     }, .{});
 }
 
 /// Handles `initialize` request negotiation and writes JSON-RPC `initialize` response.
 fn handleInitialize(self: *const Server, writer: *JsonRpcWriter, id: shared_api.RequestId, params: client_api.InitializeRequest) !void {
     _ = params;
-    const reply: agent_api.AgentResponse = .{
-        .id = id,
-        .result = .{
-            .initialize = .{
-                .protocolVersion = 1,
-                .agentCapabilities = null,
-                .agentInfo = null,
-                .authMethods = {},
-            },
+    try writer.writeResult(self.io, id, agent_api.AgentResponseResult{
+        .initialize = .{
+            .protocolVersion = 1,
+            .agentCapabilities = null,
+            .agentInfo = null,
+            .authMethods = {},
         },
-    };
-
-    try writer.writeJsonObject(self.io, reply, .{});
+    }, .{});
 }
 
 /// Creates a new session storage entry using `acp_config` and responds with the new `sessionId`.
@@ -222,25 +238,25 @@ fn handleSessionNew(self: *Server, writer: *JsonRpcWriter, id: shared_api.Reques
         return;
     };
 
-    const reply: agent_api.AgentResponse = .{
-        .id = id,
-        .result = .{
-            .session_new = .{
-                .sessionId = session_state.id,
-            },
+    try writer.writeResult(self.io, id, agent_api.AgentResponseResult{
+        .session_new = .{
+            .sessionId = session_state.id,
         },
-    };
-
-    try writer.writeJsonObject(self.io, reply, .{});
+    }, .{});
 }
 
 /// Wrapper for `handleSessionPrompt` that allows it to be called from the main async loop.
 ///
-/// Takes ownership of `parse_result`, deinit-ing it upon completion.
-fn handleSessionPromptFireAndForget(self: *const Server, writer: *JsonRpcWriter, parse_result: std.json.Parsed(client_api.ClientRequest)) Io.Cancelable!void {
-    defer parse_result.deinit();
-    const client_request = parse_result.value;
-    self.handleSessionPrompt(writer, client_request.id, client_request.params.session_prompt) catch |err| {
+/// Takes ownership of `parsed_msg`, deinit-ing it upon completion.
+fn handleSessionPromptFireAndForget(
+    self: *const Server,
+    writer: *JsonRpcWriter,
+    parsed_msg: ParsedMessage,
+    id: shared_api.RequestId,
+    params: client_api.PromptRequest,
+) Io.Cancelable!void {
+    defer parsed_msg.deinit();
+    self.handleSessionPrompt(writer, id, params) catch |err| {
         if (err == Io.Cancelable.Canceled) return Io.Cancelable.Canceled;
     };
 }
@@ -294,16 +310,11 @@ fn handleSessionPrompt(self: *const Server, writer: *JsonRpcWriter, id: shared_a
     };
     defer turn_result.deinit();
 
-    const reply: agent_api.AgentResponse = .{
-        .id = id,
-        .result = .{
-            .session_prompt = .{
-                .stopReason = agent_api.StopReason.end_turn,
-            },
+    try writer.writeResult(self.io, id, agent_api.AgentResponseResult{
+        .session_prompt = .{
+            .stopReason = agent_api.StopReason.end_turn,
         },
-    };
-
-    try writer.writeJsonObject(self.io, reply, .{});
+    }, .{});
 }
 
 test "Server error handling - malformed JSON and recovery" {
@@ -976,14 +987,63 @@ test "Server session/new cwd is used by shell tool during session/prompt" {
     try std.testing.expectEqualStrings(tmp_path, trimmed_stdout);
 }
 
-test "checkClientRequestValid - method params mismatch" {
-    const request = client_api.ClientRequest{
-        .jsonrpc = "2.0",
-        .id = .{ .integer = 1 },
-        .method = .session_new,
-        .params = .{ .initialize = .{ .protocolVersion = 1 } },
-    };
-    try std.testing.expectError(AcpProtocolError.MethodParamsMismatch, checkClientRequestValid(request));
+test "Server JSON-RPC two-stage dispatch: invalid params preserves id, unknown method, wrong version, and silent notifications" {
+    const allocator = std.testing.allocator;
+
+    const input =
+        \\{"jsonrpc":"2.0","id":7,"method":"session/new","params":{"cwd":123}}
+        \\{"jsonrpc":"2.0","id":8,"method":"unknown/method","params":{}}
+        \\{"jsonrpc":"1.0","id":9,"method":"initialize","params":{"protocolVersion":1}}
+        \\{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}
+        \\{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":1}}
+    ;
+    var reader_buf = std.Io.Reader.fixed(input);
+    var buffer = std.Io.Writer.Allocating.init(allocator);
+    defer buffer.deinit();
+
+    var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+    defer server.deinit();
+
+    try server.run(.{ .provider = undefined, .default_session_config = undefined });
+
+    var lines = std.mem.tokenizeScalar(u8, buffer.written(), '\n');
+
+    // 1. Bad params on id=7 -> -32602 with id=7 (NOT -32700 with id=null)
+    {
+        const line = lines.next().?;
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 7), parsed.value.object.get("id").?.integer);
+        try std.testing.expectEqual(@as(i64, -32602), parsed.value.object.get("error").?.object.get("code").?.integer);
+    }
+
+    // 2. Unknown method on id=8 -> -32601 with id=8
+    {
+        const line = lines.next().?;
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 8), parsed.value.object.get("id").?.integer);
+        try std.testing.expectEqual(@as(i64, -32601), parsed.value.object.get("error").?.object.get("code").?.integer);
+    }
+
+    // 3. Wrong jsonrpc version -> -32600
+    {
+        const line = lines.next().?;
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, -32600), parsed.value.object.get("error").?.object.get("code").?.integer);
+    }
+
+    // 4. Notification produced NO output; next line is id=10 initialize response
+    {
+        const line = lines.next().?;
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 10), parsed.value.object.get("id").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("result").?.object.get("protocolVersion").?.integer);
+    }
+
+    try std.testing.expectEqual(null, lines.next());
 }
 
 test isRunning {

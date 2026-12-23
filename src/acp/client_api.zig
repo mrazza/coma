@@ -21,6 +21,12 @@ pub const RequestMethod = enum {
     /// The request method is not recognized.
     unknown,
 
+    /// Maps a JSON-RPC method string (e.g. `"session/new"`) to a `RequestMethod`,
+    /// returning `.unknown` for unrecognized method names.
+    pub fn fromWire(method: []const u8) RequestMethod {
+        return shared_api.parseEnumWithMappedFallback(RequestMethod, .unknown, .{ .string = method }) catch .unknown;
+    }
+
     pub fn jsonParse(allocator: Allocator, source: anytype, options: std.json.ParseOptions) !RequestMethod {
         const json_value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return jsonParseFromValue(allocator, json_value, options);
@@ -29,54 +35,6 @@ pub const RequestMethod = enum {
     pub fn jsonParseFromValue(_: Allocator, source: std.json.Value, _: std.json.ParseOptions) !RequestMethod {
         return shared_api.parseEnumWithMappedFallback(RequestMethod, .unknown, source);
     }
-};
-
-/// A JSON-RPC request sent by the client to the agent.
-///
-/// See protocol docs: [Requests](https://agentclientprotocol.com/protocol/overview)
-pub const ClientRequest = struct {
-    /// The JSON-RPC protocol version.
-    jsonrpc: []const u8,
-    /// The request id used to correlate the matching response.
-    id: shared_api.RequestId,
-    /// The method to be invoked.
-    method: RequestMethod,
-    /// The parameters for the method invocation.
-    params: ClientRequestParams,
-
-    pub fn jsonParse(allocator: Allocator, source: anytype, options: std.json.ParseOptions) !ClientRequest {
-        const json_value = try std.json.innerParse(std.json.Value, allocator, source, options);
-        return jsonParseFromValue(allocator, json_value, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: Allocator, source: std.json.Value, options: std.json.ParseOptions) !ClientRequest {
-        if (source != .object) return error.UnexpectedToken;
-        const jsonrpc = try std.json.innerParseFromValue([]const u8, allocator, source.object.get("jsonrpc") orelse return error.MissingField, options);
-        const id = try std.json.innerParseFromValue(shared_api.RequestId, allocator, source.object.get("id") orelse return error.MissingField, options);
-        const method = try std.json.innerParseFromValue(RequestMethod, allocator, source.object.get("method") orelse return error.MissingField, options);
-        const params: ClientRequestParams = switch (method) {
-            .initialize => .{ .initialize = try std.json.innerParseFromValue(InitializeRequest, allocator, source.object.get("params") orelse return error.MissingField, options) },
-            .session_new => .{ .session_new = try std.json.innerParseFromValue(NewSessionRequest, allocator, source.object.get("params") orelse return error.MissingField, options) },
-            .session_prompt => .{ .session_prompt = try std.json.innerParseFromValue(PromptRequest, allocator, source.object.get("params") orelse return error.MissingField, options) },
-            .unknown => .{ .unknown = {} },
-        };
-        return ClientRequest{
-            .jsonrpc = jsonrpc,
-            .id = id,
-            .method = method,
-            .params = params,
-        };
-    }
-};
-
-/// Union of all possible request parameters.
-///
-/// The filled member is dependent on the method type.
-pub const ClientRequestParams = union(RequestMethod) {
-    initialize: InitializeRequest,
-    session_new: NewSessionRequest,
-    session_prompt: PromptRequest,
-    unknown,
 };
 
 /// Request parameters for the initialize method.
@@ -255,39 +213,29 @@ pub const PromptRequest = struct {
     prompt: []const shared_api.ContentBlock,
 };
 
-test "json parse initialize ClientRequest" {
+test "json parse InitializeRequest" {
     const allocator = std.testing.allocator;
     const json_str =
         \\{
-        \\  "jsonrpc": "2.0",
-        \\  "id": 42,
-        \\  "method": "initialize",
-        \\  "params": {
-        \\    "protocolVersion": 1,
-        \\    "clientCapabilities": {
-        \\      "fs": {
-        \\        "readTextFile": true,
-        \\        "writeTextFile": false
-        \\      },
-        \\      "terminal": true
+        \\  "protocolVersion": 1,
+        \\  "clientCapabilities": {
+        \\    "fs": {
+        \\      "readTextFile": true,
+        \\      "writeTextFile": false
         \\    },
-        \\    "clientInfo": {
-        \\      "name": "test-client",
-        \\      "version": "1.0.0"
-        \\    }
+        \\    "terminal": true
+        \\  },
+        \\  "clientInfo": {
+        \\    "name": "test-client",
+        \\    "version": "1.0.0"
         \\  }
         \\}
     ;
 
-    const parsed = try std.json.parseFromSlice(ClientRequest, allocator, json_str, .{});
+    const parsed = try std.json.parseFromSlice(InitializeRequest, allocator, json_str, .{});
     defer parsed.deinit();
 
-    const request = parsed.value;
-    try std.testing.expectEqualStrings("2.0", request.jsonrpc);
-    try std.testing.expectEqual(RequestMethod.initialize, request.method);
-    try std.testing.expectEqual(shared_api.RequestId{ .integer = 42 }, request.id);
-
-    const init_params = request.params.initialize;
+    const init_params = parsed.value;
     try std.testing.expectEqual(@as(shared_api.ProtocolVersion, 1), init_params.protocolVersion);
 
     const capabilities = init_params.clientCapabilities.?;
@@ -368,36 +316,26 @@ test "json parse McpServer http" {
     try std.testing.expectEqual(McpServerType.http, @as(McpServerType, server));
 }
 
-test "json parse session/new ClientRequest with McpServer" {
+test "json parse NewSessionRequest with McpServer" {
     const allocator = std.testing.allocator;
     const json_str =
         \\{
-        \\  "jsonrpc": "2.0",
-        \\  "id": 1,
-        \\  "method": "session/new",
-        \\  "params": {
-        \\    "cwd": "/home/user/project",
-        \\    "mcpServers": [
-        \\      {
-        \\        "name": "filesystem",
-        \\        "command": "/path/to/mcp-server",
-        \\        "args": ["--stdio"],
-        \\        "env": []
-        \\      }
-        \\    ]
-        \\  }
+        \\  "cwd": "/home/user/project",
+        \\  "mcpServers": [
+        \\    {
+        \\      "name": "filesystem",
+        \\      "command": "/path/to/mcp-server",
+        \\      "args": ["--stdio"],
+        \\      "env": []
+        \\    }
+        \\  ]
         \\}
     ;
 
-    const parsed = try std.json.parseFromSlice(ClientRequest, allocator, json_str, .{});
+    const parsed = try std.json.parseFromSlice(NewSessionRequest, allocator, json_str, .{});
     defer parsed.deinit();
 
-    const request = parsed.value;
-    try std.testing.expectEqualStrings("2.0", request.jsonrpc);
-    try std.testing.expectEqual(RequestMethod.session_new, request.method);
-    try std.testing.expectEqual(shared_api.RequestId{ .integer = 1 }, request.id);
-
-    const session_params = request.params.session_new;
+    const session_params = parsed.value;
     try std.testing.expectEqualStrings("/home/user/project", session_params.cwd);
     try std.testing.expectEqual(1, session_params.mcpServers.len);
 
@@ -410,34 +348,24 @@ test "json parse session/new ClientRequest with McpServer" {
     try std.testing.expectEqual(0, mcp_server.stdio.env.len);
 }
 
-test "json parse session/prompt ClientRequest with PromptRequest" {
+test "json parse PromptRequest" {
     const allocator = std.testing.allocator;
     const json_str =
         \\{
-        \\  "jsonrpc": "2.0",
-        \\  "id": 3,
-        \\  "method": "session/prompt",
-        \\  "params": {
-        \\    "sessionId": "session-123",
-        \\    "prompt": [
-        \\      {
-        \\        "type": "text",
-        \\        "text": "Hello ACP agent!"
-        \\      }
-        \\    ]
-        \\  }
+        \\  "sessionId": "session-123",
+        \\  "prompt": [
+        \\    {
+        \\      "type": "text",
+        \\      "text": "Hello ACP agent!"
+        \\    }
+        \\  ]
         \\}
     ;
 
-    const parsed = try std.json.parseFromSlice(ClientRequest, allocator, json_str, .{});
+    const parsed = try std.json.parseFromSlice(PromptRequest, allocator, json_str, .{});
     defer parsed.deinit();
 
-    const request = parsed.value;
-    try std.testing.expectEqualStrings("2.0", request.jsonrpc);
-    try std.testing.expectEqual(RequestMethod.session_prompt, request.method);
-    try std.testing.expectEqual(shared_api.RequestId{ .integer = 3 }, request.id);
-
-    const prompt_params = request.params.session_prompt;
+    const prompt_params = parsed.value;
     try std.testing.expectEqualStrings("session-123", prompt_params.sessionId);
     try std.testing.expectEqual(1, prompt_params.prompt.len);
     try std.testing.expectEqual(shared_api.ContentType.text, @as(shared_api.ContentType, prompt_params.prompt[0]));
