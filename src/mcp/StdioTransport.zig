@@ -127,14 +127,24 @@ pub fn send(self: *StdioTransport, io: Io, payload: Transport.JsonPayload) Trans
         return error.TransportClosed;
     }
 
+    self.stdin_writer.err = null;
     self.json_writer.writeJsonObject(io, payload, .{ .use_headers = false }) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
+        error.WriteFailed => {
+            if (self.stdin_writer.err) |write_err| switch (write_err) {
+                error.BrokenPipe => return error.TransportClosed,
+                error.Canceled => return error.Canceled,
+                else => {},
+            };
+            return error.SendFailed;
+        },
         else => return error.SendFailed,
     };
 }
 
 /// Receives and parses a single JSON-RPC 2.0 message from the subprocess stdout pipe.
 pub fn receive(self: *StdioTransport, allocator: Allocator) Transport.Error!json_rpc.ParsedMessage {
+    self.stdout_reader.err = null;
     return self.json_reader.readMessageAlloc(allocator) catch |err| switch (err) {
         error.EndOfStream => return error.TransportClosed,
         error.ReadFailed => {
@@ -504,4 +514,27 @@ test "StdioTransport rejects Content-Length headers and oversized lines" {
         transport.json_reader.options.max_message_bytes = 32;
         try std.testing.expectError(error.ReceiveFailed, transport.receive(allocator));
     }
+}
+
+test "StdioTransport send returns TransportClosed after subprocess exits" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const transport = try StdioTransport.init(allocator, io, .{
+        .command = "sh",
+        .args = &.{ "-c", "exit 0" },
+        .stderr = .ignore,
+    });
+    defer transport.deinit(io);
+
+    // Wait for stdout EOF to guarantee the subprocess has exited and closed its stdin read end.
+    try std.testing.expectError(error.TransportClosed, transport.receive(allocator));
+
+    const PingParams = struct { msg: []const u8 };
+    try std.testing.expectError(
+        error.TransportClosed,
+        transport.asTransport().sendNotification(io, @as([]const u8, "ping"), PingParams{ .msg = "hi" }),
+    );
 }
