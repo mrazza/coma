@@ -768,6 +768,33 @@ test "Shell tool passes session_state SystemEnvironment.environ_map to child pro
     try std.testing.expectEqualStrings("hello_session_env", parsed.value.stdout);
 }
 
+test "Shell tool environ_map replaces host environment instead of merging" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing_allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var map = std.process.Environ.Map.init(testing_allocator);
+    defer map.deinit();
+    try map.put("COMA_ONLY_VAR", "isolated");
+
+    var session_state = try SessionState.init(testing_allocator, io, .{ .environ_map = &map });
+    defer session_state.deinit();
+
+    const tool = sh;
+    const args: []const llm.types.Argument = &.{
+        .{ .name = "command", .value = .{ .string = "printf '%s|%s' \"$COMA_ONLY_VAR\" \"${HOME:-unset}\"" } },
+    };
+
+    var result = try tool.execute(testing_allocator, io, &session_state, "call_env_replace", args);
+    defer result.deinit();
+
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(@as(?u32, 0), parsed.value.exit_code);
+    try std.testing.expectEqualStrings("isolated|unset", parsed.value.stdout);
+}
+
 test "Shell tool executes inside session_state SystemEnvironment.cwd" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
