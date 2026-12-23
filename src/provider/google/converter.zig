@@ -72,6 +72,17 @@ pub fn toGoogleSchema(
         .object => |props| .{
             .kind = .{ .object = try toGoogleObjectSchema(arena, props) },
         },
+        .any_of => |variants| switch (variants.len) {
+            0 => .{ .kind = .{ .string = null } },
+            1 => try toGoogleSchema(arena, variants[0]),
+            else => blk: {
+                const schemas = try arena.alloc(api.Function.Parameters.Schema, variants.len);
+                for (variants, 0..) |variant, i| {
+                    schemas[i] = try toGoogleSchema(arena, variant);
+                }
+                break :blk .{ .kind = .{ .any_of = schemas } };
+            },
+        },
     };
 }
 
@@ -603,4 +614,98 @@ test "toModels OOM" {
         },
     };
     try std.testing.expectError(error.OutOfMemory, toModels(std.testing.failing_allocator, models));
+}
+
+test "toGoogleTool serializes any_of primitive and discriminated object unions without sibling type" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ping_props = [_]llm.types.Tool.Param{
+        .{ .name = "kind", .description = "", .type = .{ .enumeration = &.{"ping"} }, .required = true },
+        .{ .name = "message", .description = "Optional ping message.", .type = .string, .required = false },
+    };
+    const math_props = [_]llm.types.Tool.Param{
+        .{ .name = "kind", .description = "", .type = .{ .enumeration = &.{"math"} }, .required = true },
+        .{ .name = "op", .description = "Arithmetic op", .type = .{ .enumeration = &.{ "add", "multiply" } }, .required = true },
+        .{ .name = "operands", .description = "Numbers", .type = .{ .array = &.float }, .required = true },
+    };
+
+    const id_variants = [_]llm.types.Tool.Param.Type{ .string, .integer };
+    const action_variants = [_]llm.types.Tool.Param.Type{
+        .{ .object = &ping_props },
+        .{ .object = &math_props },
+    };
+    const single_variant = [_]llm.types.Tool.Param.Type{.boolean};
+
+    const tool = llm.types.Tool{
+        .name = "test_unions",
+        .description = "Union tool",
+        .parameters = &.{
+            .{
+                .name = "identifier",
+                .description = "String or integer",
+                .type = .{ .any_of = &id_variants },
+                .required = true,
+            },
+            .{
+                .name = "action",
+                .description = "Discriminated action",
+                .type = .{ .any_of = &action_variants },
+                .required = true,
+            },
+            .{
+                .name = "single",
+                .description = "Unwraps 1-variant any_of",
+                .type = .{ .any_of = &single_variant },
+                .required = false,
+            },
+            .{
+                .name = "empty",
+                .description = "Falls back on 0-variant any_of",
+                .type = .{ .any_of = &.{} },
+                .required = false,
+            },
+        },
+    };
+
+    const google_tool = try toGoogleTool(arena.allocator(), tool);
+    const json_str = try std.json.Stringify.valueAlloc(allocator, google_tool, .{});
+    defer allocator.free(json_str);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
+    defer parsed.deinit();
+
+    const props = parsed.value.object.get("parameters").?.object.get("properties").?.object;
+
+    // 1. Primitive union: no "type", has "description" and 2-branch "anyOf"
+    const id_obj = props.get("identifier").?.object;
+    try std.testing.expect(id_obj.get("type") == null);
+    try std.testing.expectEqualStrings("String or integer", id_obj.get("description").?.string);
+    const id_any_of = id_obj.get("anyOf").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), id_any_of.len);
+    try std.testing.expectEqualStrings("string", id_any_of[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("integer", id_any_of[1].object.get("type").?.string);
+
+    // 2. Discriminated object union: no "type", preserves nested object schemas & single-value enums
+    const act_obj = props.get("action").?.object;
+    try std.testing.expect(act_obj.get("type") == null);
+    try std.testing.expectEqualStrings("Discriminated action", act_obj.get("description").?.string);
+    const act_any_of = act_obj.get("anyOf").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), act_any_of.len);
+    const ping_schema = act_any_of[0].object;
+    try std.testing.expectEqualStrings("object", ping_schema.get("type").?.string);
+    const ping_kind = ping_schema.get("properties").?.object.get("kind").?.object;
+    try std.testing.expectEqualStrings("string", ping_kind.get("type").?.string);
+    try std.testing.expectEqualStrings("ping", ping_kind.get("enum").?.array.items[0].string);
+
+    // 3. Single-variant unwraps directly to boolean
+    const single_obj = props.get("single").?.object;
+    try std.testing.expect(single_obj.get("anyOf") == null);
+    try std.testing.expectEqualStrings("boolean", single_obj.get("type").?.string);
+
+    // 4. Empty any_of falls back to string
+    const empty_obj = props.get("empty").?.object;
+    try std.testing.expect(empty_obj.get("anyOf") == null);
+    try std.testing.expectEqualStrings("string", empty_obj.get("type").?.string);
 }
