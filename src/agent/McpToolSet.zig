@@ -103,21 +103,20 @@ const ConnectedServer = struct {
     tools: []const protocol.McpToolDef,
 };
 
-const TransportSpec = struct {
+pub const TransportSpec = struct {
     name: []const u8,
     transport: *Transport,
 };
 
-fn connectTransport(
+fn connectServer(
     allocator: Allocator,
     io: Io,
-    name: []const u8,
-    transport: *Transport,
+    spec: TransportSpec,
     client_options: Client.Options,
     handshake_arena: Allocator,
     clients: *std.ArrayList(*Client),
 ) InitError!ConnectedServer {
-    const client = try Client.init(allocator, io, transport, client_options);
+    const client = try Client.init(allocator, io, spec.transport, client_options);
     clients.append(allocator, client) catch |err| {
         client.deinit();
         return err;
@@ -134,41 +133,47 @@ fn connectTransport(
         &.{};
 
     return .{
-        .name = name,
+        .name = spec.name,
         .client = client,
         .tools = listed_tools,
     };
 }
 
-fn connectServer(
-    allocator: Allocator,
-    io: Io,
-    spec: ServerSpec,
-    client_options: Client.Options,
-    handshake_arena: Allocator,
-    transports: *std.ArrayList(*Transport),
-    clients: *std.ArrayList(*Client),
-) InitError!ConnectedServer {
-    const stdio = try StdioTransport.init(allocator, io, .{
-        .command = spec.command,
-        .args = spec.args,
-        .env = spec.env,
-        .cwd = spec.cwd,
-        .base_environ_map = spec.base_environ_map,
-        .stderr = spec.stderr,
-    });
-    const transport = stdio.asTransport();
-    transports.append(allocator, transport) catch |err| {
-        transport.deinit(io);
-        return err;
-    };
+/// Spawns MCP servers over stdio, initializes connections, lists tools, converts schemas,
+/// and exposes all tools as `*const Tool` entries.
+pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: Options) InitError!McpToolSet {
+    const specs = try allocator.alloc(TransportSpec, servers.len);
+    defer allocator.free(specs);
 
-    return connectTransport(allocator, io, spec.name, transport, client_options, handshake_arena, clients);
+    var spawned: usize = 0;
+    errdefer for (specs[0..spawned]) |s| s.transport.deinit(io);
+
+    for (servers) |spec| {
+        const stdio = StdioTransport.init(allocator, io, .{
+            .command = spec.command,
+            .args = spec.args,
+            .env = spec.env,
+            .cwd = spec.cwd,
+            .base_environ_map = spec.base_environ_map,
+            .stderr = spec.stderr,
+        }) catch |err| {
+            if (err != error.OutOfMemory and err != error.Canceled) {
+                std.log.warn("Failed to initialize MCP server '{s}': {s}", .{ spec.name, @errorName(err) });
+            }
+            return err;
+        };
+        specs[spawned] = .{ .name = spec.name, .transport = stdio.asTransport() };
+        spawned += 1;
+    }
+
+    // Ownership transfers to `initFromTransports`, which cleans up all transports on error.
+    spawned = 0;
+    return initFromTransports(allocator, io, specs, options);
 }
 
 /// Initializes an `McpToolSet` from pre-constructed transports, taking ownership of every
 /// transport in `specs` (all transports are deinited on failure or `McpToolSet.deinit`).
-fn initFromTransports(
+pub fn initFromTransports(
     allocator: Allocator,
     io: Io,
     specs: []const TransportSpec,
@@ -206,70 +211,12 @@ fn initFromTransports(
     }
 
     for (specs) |spec| {
-        const conn = connectTransport(
-            allocator,
-            io,
-            spec.name,
-            spec.transport,
-            options.client_options,
-            handshake_arena.allocator(),
-            &clients,
-        ) catch |err| {
-            if (err != error.OutOfMemory and err != error.Canceled) {
-                std.log.warn("Failed to initialize MCP server '{s}': {s}", .{ spec.name, @errorName(err) });
-            }
-            return err;
-        };
-
-        try connected.append(allocator, conn);
-    }
-
-    return buildFromConnected(
-        allocator,
-        io,
-        &arena,
-        handshake_arena.allocator(),
-        &transports,
-        &clients,
-        connected.items,
-        options,
-    );
-}
-
-/// Spawns MCP servers, initializes connections, lists tools, converts schemas,
-/// and exposes all tools as `*const Tool` entries.
-pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: Options) InitError!McpToolSet {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    errdefer arena.deinit();
-
-    var handshake_arena = std.heap.ArenaAllocator.init(allocator);
-    defer handshake_arena.deinit();
-
-    var transports: std.ArrayList(*Transport) = .empty;
-    var clients: std.ArrayList(*Client) = .empty;
-    var connected: std.ArrayList(ConnectedServer) = .empty;
-    defer connected.deinit(allocator);
-
-    errdefer {
-        for (clients.items) |c| {
-            c.deinit();
-        }
-        clients.deinit(allocator);
-
-        for (transports.items) |t| {
-            t.deinit(io);
-        }
-        transports.deinit(allocator);
-    }
-
-    for (servers) |spec| {
         const conn = connectServer(
             allocator,
             io,
             spec,
             options.client_options,
             handshake_arena.allocator(),
-            &transports,
             &clients,
         ) catch |err| {
             if (err != error.OutOfMemory and err != error.Canceled) {
@@ -281,28 +228,6 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
         try connected.append(allocator, conn);
     }
 
-    return buildFromConnected(
-        allocator,
-        io,
-        &arena,
-        handshake_arena.allocator(),
-        &transports,
-        &clients,
-        connected.items,
-        options,
-    );
-}
-
-fn buildFromConnected(
-    allocator: Allocator,
-    io: Io,
-    arena: *std.heap.ArenaAllocator,
-    handshake_alloc: Allocator,
-    transports: *std.ArrayList(*Transport),
-    clients: *std.ArrayList(*Client),
-    connected: []const ConnectedServer,
-    options: Options,
-) InitError!McpToolSet {
     // Count sanitized raw names when using `.prefix_on_collision` so collisions
     // across servers or against `options.reserved_names` are detected before resolving.
     var raw_counts: std.StringHashMapUnmanaged(usize) = .empty;
@@ -314,9 +239,9 @@ fn buildFromConnected(
             if (!gop.found_existing) gop.value_ptr.* = 0;
             gop.value_ptr.* += 1;
         }
-        for (connected) |srv| {
+        for (connected.items) |srv| {
             for (srv.tools) |tool_def| {
-                const sanitized_raw = try sanitizeToolName(handshake_alloc, tool_def.name);
+                const sanitized_raw = try sanitizeToolName(handshake_arena.allocator(), tool_def.name);
                 const gop = try raw_counts.getOrPut(allocator, sanitized_raw);
                 if (!gop.found_existing) gop.value_ptr.* = 0;
                 gop.value_ptr.* += 1;
@@ -336,7 +261,7 @@ fn buildFromConnected(
 
     const arena_alloc = arena.allocator();
 
-    for (connected) |srv| {
+    for (connected.items) |srv| {
         for (srv.tools) |tool_def| {
             const resolved_name = switch (options.naming_policy) {
                 .prefix_server => try makePrefixedName(arena_alloc, srv.name, tool_def.name),
@@ -357,7 +282,7 @@ fn buildFromConnected(
             }
 
             const descriptor = try schema.convertInputSchema(
-                handshake_alloc,
+                handshake_arena.allocator(),
                 arena_alloc,
                 resolved_name,
                 tool_def.description orelse "",
@@ -382,7 +307,7 @@ fn buildFromConnected(
     return .{
         .allocator = allocator,
         .io = io,
-        .arena = arena.*,
+        .arena = arena,
         .transports = owned_transports,
         .clients = owned_clients,
         .tool_ptrs = owned_tool_ptrs,
