@@ -29,15 +29,16 @@ pub const StepAccumulator = union(enum) {
 
     /// Initializes the `StepAccumulator` with an initial step context.
     ///
-    /// `result_arena_allocator` is used to allocate the internal writers and copy initial values.
-    /// Memory allocated in `result_arena_allocator` is owned by the caller's session arena.
+    /// `scratch` is used to allocate internal dynamic buffers and copied `id`/`name` slices;
+    /// release them via `deinit(scratch)` when streaming completes.
     /// `initial_step` provides the starting type and content (e.g. initial thought, model output, or function call).
     ///
     /// Returns the initialized `StepAccumulator`, or an allocation error.
-    pub fn init(result_arena_allocator: Allocator, initial_step: api.Step) !@This() {
+    pub fn init(scratch: Allocator, initial_step: api.Step) !@This() {
         switch (initial_step) {
             .thought => |contents| {
-                var list = std.Io.Writer.Allocating.init(result_arena_allocator);
+                var list = std.Io.Writer.Allocating.init(scratch);
+                errdefer list.deinit();
                 for (contents) |c| {
                     if (c.text) |t| {
                         try list.writer.writeAll(t);
@@ -46,7 +47,8 @@ pub const StepAccumulator = union(enum) {
                 return .{ .thought = list };
             },
             .model_output => |contents| {
-                var list = std.Io.Writer.Allocating.init(result_arena_allocator);
+                var list = std.Io.Writer.Allocating.init(scratch);
+                errdefer list.deinit();
                 for (contents) |c| {
                     if (c.text) |t| {
                         try list.writer.writeAll(t);
@@ -54,15 +56,36 @@ pub const StepAccumulator = union(enum) {
                 }
                 return .{ .model_output = list };
             },
-            .function_call => |call| return .{
-                .tool_call = .{
-                    .id = try result_arena_allocator.dupe(u8, call.id),
-                    .name = try result_arena_allocator.dupe(u8, call.name),
-                    .arguments_json = std.Io.Writer.Allocating.init(result_arena_allocator),
-                    .processed_argument_count = 0,
-                },
+            .function_call => |call| {
+                const id = try scratch.dupe(u8, call.id);
+                errdefer scratch.free(id);
+                const name = try scratch.dupe(u8, call.name);
+                errdefer scratch.free(name);
+                return .{
+                    .tool_call = .{
+                        .id = id,
+                        .name = name,
+                        .arguments_json = std.Io.Writer.Allocating.init(scratch),
+                        .processed_argument_count = 0,
+                    },
+                };
             },
         }
+    }
+
+    /// Releases all scratch allocations held by this accumulator.
+    pub fn deinit(self: *@This(), scratch: Allocator) void {
+        switch (self.*) {
+            .thought => |*list| list.deinit(),
+            .model_output => |*list| list.deinit(),
+            .tool_call => |*tc| {
+                scratch.free(tc.id);
+                scratch.free(tc.name);
+                tc.arguments_json.deinit();
+            },
+            .empty => {},
+        }
+        self.* = .empty;
     }
 
     /// Appends stream delta data to the accumulator.

@@ -99,7 +99,7 @@ fn executeCommandWithTimeout(
 
         const term_error_msg: ?[]const u8 = switch (res.term) {
             .exited => null,
-            .signal => |sig| try std.fmt.allocPrint(allocator, "Process terminated by signal {d}", .{@intFromEnum(sig)}),
+            .signal => |sig| try std.fmt.allocPrint(allocator, "Process terminated by signal {d}", .{@backingInt(sig)}),
             .stopped => |sig| try std.fmt.allocPrint(allocator, "Process stopped by signal {d}", .{sig}),
             .unknown => |val| try std.fmt.allocPrint(allocator, "Process terminated abnormally (status {d})", .{val}),
         };
@@ -304,13 +304,14 @@ test "Shell tool default shell execution" {
         },
     };
 
-    var result = try tool.execute(testing_allocator, io, &session_state, "call_default", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_default", args);
 
-    try std.testing.expectEqualStrings("shell", result.value.tool_name);
-    try std.testing.expectEqualStrings("call_default", result.value.id);
+    try std.testing.expectEqualStrings("shell", result.tool_name);
+    try std.testing.expectEqualStrings("call_default", result.id);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
@@ -333,13 +334,14 @@ test "Shell tool stdout execution" {
         },
     };
 
-    var result = try tool.execute(testing_allocator, io, &session_state, "call_1", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_1", args);
 
-    try std.testing.expectEqualStrings("shell", result.value.tool_name);
-    try std.testing.expectEqualStrings("call_1", result.value.id);
+    try std.testing.expectEqualStrings("shell", result.tool_name);
+    try std.testing.expectEqualStrings("call_1", result.id);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
@@ -363,10 +365,11 @@ test "Shell tool stderr and non-zero exit code" {
         },
     };
 
-    var result = try tool.execute(testing_allocator, io, &session_state, "call_2", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_2", args);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(42, parsed.value.exit_code.?);
@@ -395,10 +398,11 @@ test "Shell tool timeout triggered" {
         },
     };
 
-    var result = try tool.execute(testing_allocator, io, &session_state, "call_3", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_3", args);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
     defer parsed.deinit();
 
     try std.testing.expect(parsed.value.error_message != null);
@@ -422,10 +426,11 @@ test "Shell tool line cutoff and temp file overflow" {
         },
     };
 
-    var result = try tool.execute(testing_allocator, io, &session_state, "call_4", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_4", args);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
@@ -444,9 +449,11 @@ test "Shell tool missing required argument" {
 
     const tool = default;
     const empty_args: []const llm.types.Argument = &.{};
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
     try std.testing.expectError(
         agent.Tool.CallError.RequiredArgumentMissing,
-        tool.execute(testing_allocator, io, &session_state, "call_err", empty_args),
+        tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_err", empty_args),
     );
 }
 
@@ -494,10 +501,11 @@ test "Custom makeTool" {
         },
     };
 
-    var result = try custom_tool.execute(testing_allocator, io, &session_state, "call_custom", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try custom_tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_custom", args);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqualStrings("custom tool output", parsed.value.stdout);
@@ -581,10 +589,11 @@ test "Shell tool single long line byte cap truncation" {
         },
     };
 
-    var result = try tool.execute(testing_allocator, io, &session_state, "call_byte_cap", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_byte_cap", args);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
@@ -610,10 +619,11 @@ test "Shell tool non-UTF8 output sanitization" {
         },
     };
 
-    var result = try tool.execute(testing_allocator, io, &session_state, "call_non_utf8", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_non_utf8", args);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
@@ -640,10 +650,11 @@ test "overflow files created during tool execution are automatically deleted on 
             },
         };
 
-        var result = try tool.execute(testing_allocator, io, &session_state, "call_cleanup_test", args);
-        defer result.deinit();
+        var arena = std.heap.ArenaAllocator.init(testing_allocator);
+        defer arena.deinit();
+        const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_cleanup_test", args);
 
-        const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+        const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
         defer parsed.deinit();
 
         try std.testing.expectEqual(0, parsed.value.exit_code.?);
@@ -758,10 +769,11 @@ test "Shell tool passes session_state SystemEnvironment.environ_map to child pro
         .{ .name = "command", .value = .{ .string = "printf '%s' \"$COMA_SESSION_TEST_VAR\"" } },
     };
 
-    var result = try tool.execute(testing_allocator, io, &session_state, "call_env_test", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_env_test", args);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(@as(?u32, 0), parsed.value.exit_code);
@@ -818,10 +830,11 @@ test "Shell tool executes inside session_state SystemEnvironment.cwd" {
         },
     };
 
-    var result = try tool.execute(testing_allocator, io, &session_state, "call_cwd_test", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_cwd_test", args);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(0, parsed.value.exit_code.?);
@@ -854,10 +867,11 @@ test "Shell tool with non-existent SystemEnvironment.cwd returns structured erro
         },
     };
 
-    var result = try tool.execute(testing_allocator, io, &session_state, "call_missing_cwd", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_missing_cwd", args);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(null, parsed.value.exit_code);

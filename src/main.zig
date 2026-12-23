@@ -142,16 +142,26 @@ pub fn main(init: std.process.Init) !void {
     const client = gemini_client.provider();
     defer client.deinit();
 
-    const models_list = try client.listModels(allocator);
-    defer models_list.deinit();
-    const models = models_list.models;
-    var selected_model: ?llm.types.Model = null;
+    const selected_model: llm.types.Model = blk: {
+        var models_arena = std.heap.ArenaAllocator.init(allocator);
+        defer models_arena.deinit();
 
-    selected_model = for (models) |model| {
-        if (std.mem.containsAtLeast(u8, model.display_name, 1, "Helium")) {
-            break model;
-        }
-    } else unreachable;
+        const models_list = try client.listModels(models_arena.allocator());
+        const found = for (models_list.models) |model| {
+            if (std.mem.containsAtLeast(u8, model.display_name, 1, "Helium")) {
+                break model;
+            }
+        } else unreachable;
+
+        const id = try allocator.dupe(u8, found.id);
+        errdefer allocator.free(id);
+        const display_name = try allocator.dupe(u8, found.display_name);
+        break :blk .{ .id = id, .display_name = display_name };
+    };
+    defer {
+        allocator.free(selected_model.id);
+        allocator.free(selected_model.display_name);
+    }
 
     var weather_tool = WeatherTool.init("Weather report for 07302: Sunny, 72°F, Humidity 50%, Wind 5 mph");
 
@@ -178,7 +188,7 @@ pub fn main(init: std.process.Init) !void {
     defer weather_tool.tool.deinit();
 
     const session_config: types.SessionConfig = .{
-        .model = selected_model.?,
+        .model = selected_model,
         .tools = &tools,
         .system_prompt = "You're a helpful agent. The user can ask you questions and you can use your tools to answer them. When receiving a new request from the user, plan out how you will address the request and document the steps on your Todo list. Keep the todo list updated as you progress and remove completed todo steps if they are no longer relevant.",
         .system_environment = .{ .environ_map = init.environ_map },
@@ -225,23 +235,27 @@ pub fn main(init: std.process.Init) !void {
         \\Press Ctrl+D or leave empty and press Enter to exit.
         \\============================================================================{s}
         \\
-    , .{ MarkdownRendering.color_cyan, selected_model.?.display_name, selected_model.?.id, MarkdownRendering.color_reset });
+    , .{ MarkdownRendering.color_cyan, selected_model.display_name, selected_model.id, MarkdownRendering.color_reset });
 
     var stdin_buffer: [1024]u8 = undefined;
     var stdin_reader = std.Io.File.stdin().reader(io, &stdin_buffer);
 
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
     while (true) {
+        defer _ = turn_arena.reset(.retain_capacity);
+
         std.debug.print("\n{s}User > {s}", .{ MarkdownRendering.color_green ++ MarkdownRendering.color_bold, MarkdownRendering.color_reset });
         const user_input = try stdin_reader.interface.takeDelimiter('\n') orelse break;
         if (user_input.len == 0) break;
 
         const turn = types.Turn{ .prompt = user_input };
         var stream_ctx = MarkdownRendering.StreamContext{ .allocator = allocator };
-        var result = session.executeTurnStreaming(turn, MarkdownRendering.streamCallback, &stream_ctx) catch |err| {
+        _ = session.executeTurnStreaming(turn_arena.allocator(), turn, MarkdownRendering.streamCallback, &stream_ctx) catch |err| {
             std.debug.print("Error during execution: {}\n", .{err});
             continue;
         };
-        defer result.deinit();
 
         if (stream_ctx.current_type != null) {
             std.debug.print("\n", .{});

@@ -38,17 +38,20 @@ pub fn MakeJsonClient(comptime ClientType: type) type {
             }
         };
 
-        /// Sends an HTTP GET request to the specified URI and parses the JSON response.
-        pub fn getRequest(self: *Self, allocator: Allocator, comptime ResponseType: type, uri: std.Uri) !std.json.Parsed(ResponseType) {
-            var response_buffer = std.Io.Writer.Allocating.init(allocator);
+        /// Sends an HTTP GET request to the specified URI and parses the JSON response into `arena`.
+        ///
+        /// Transient HTTP buffering uses `scratch` and is freed before returning.
+        /// All retained allocations in the returned `ResponseType` live in `arena`.
+        pub fn getRequest(self: *Self, scratch: Allocator, arena: Allocator, comptime ResponseType: type, uri: std.Uri) !ResponseType {
+            var response_buffer = std.Io.Writer.Allocating.init(scratch);
             defer response_buffer.deinit();
 
             const result = try self.http_client.fetch(.{ .location = .{ .uri = uri }, .response_writer = &response_buffer.writer });
 
             if (result.status.class() == .success) {
-                return try std.json.parseFromSlice(
+                return try std.json.parseFromSliceLeaky(
                     ResponseType,
-                    allocator,
+                    arena,
                     response_buffer.written(),
                     .{ .ignore_unknown_fields = true, .allocate = std.json.AllocWhen.alloc_always },
                 );
@@ -58,18 +61,22 @@ pub fn MakeJsonClient(comptime ClientType: type) type {
         }
 
         /// Sends an HTTP POST request to the specified URI with a JSON-serialized payload
-        /// and parses the JSON response.
+        /// and parses the JSON response into `arena`.
+        ///
+        /// Transient serialization and HTTP buffering use `scratch` and are freed before returning.
+        /// All retained allocations in the returned `ResponseType` live in `arena`.
         pub fn postRequest(
             self: *Self,
-            allocator: Allocator,
+            scratch: Allocator,
+            arena: Allocator,
             comptime RequestType: type,
             comptime ResponseType: type,
             uri: std.Uri,
             request: RequestType,
-        ) !std.json.Parsed(ResponseType) {
-            const payload = try common.json.stringifyAlloc(allocator, request, .{ .emit_null_optional_fields = false });
-            defer allocator.free(payload);
-            var response_buffer: std.Io.Writer.Allocating = .init(allocator);
+        ) !ResponseType {
+            const payload = try common.json.stringifyAlloc(scratch, request, .{ .emit_null_optional_fields = false });
+            defer scratch.free(payload);
+            var response_buffer: std.Io.Writer.Allocating = .init(scratch);
             defer response_buffer.deinit();
 
             const result = try self.http_client.fetch(.{
@@ -80,9 +87,9 @@ pub fn MakeJsonClient(comptime ClientType: type) type {
             });
 
             if (result.status.class() == .success) {
-                return try std.json.parseFromSlice(
+                return try std.json.parseFromSliceLeaky(
                     ResponseType,
-                    allocator,
+                    arena,
                     response_buffer.written(),
                     .{ .ignore_unknown_fields = true, .allocate = std.json.AllocWhen.alloc_always },
                 );
@@ -158,12 +165,13 @@ test "getRequest success" {
     };
 
     var rpc_client: MockJsonClient = .{ .http_client = mock_client };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
 
-    const result = try rpc_client.getRequest(allocator, Response, uri);
-    defer result.deinit();
+    const result = try rpc_client.getRequest(allocator, arena.allocator(), Response, uri);
 
-    try std.testing.expectEqualStrings("model", result.value.model);
-    try std.testing.expectEqual(null, result.value.nextPageToken);
+    try std.testing.expectEqualStrings("model", result.model);
+    try std.testing.expectEqual(null, result.nextPageToken);
 }
 
 test "getRequest failure" {
@@ -191,7 +199,9 @@ test "getRequest failure" {
     };
 
     var rpc_client: MockJsonClient = .{ .http_client = mock_client };
-    try std.testing.expectError(error.HttpRequestFailed, rpc_client.getRequest(allocator, Response, uri));
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.HttpRequestFailed, rpc_client.getRequest(allocator, arena.allocator(), Response, uri));
 }
 
 test "postRequest success" {
@@ -222,13 +232,14 @@ test "postRequest success" {
     };
 
     var rpc_client: MockJsonClient = .{ .http_client = mock_client };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
 
     const request = RequestPayload{ .input = "hello" };
 
-    const result = try rpc_client.postRequest(allocator, RequestPayload, Response, uri, request);
-    defer result.deinit();
+    const result = try rpc_client.postRequest(allocator, arena.allocator(), RequestPayload, Response, uri, request);
 
-    try std.testing.expectEqualStrings("123", result.value.id);
+    try std.testing.expectEqualStrings("123", result.id);
 }
 
 test "postRequest failure" {
@@ -259,10 +270,12 @@ test "postRequest failure" {
     };
 
     var rpc_client: MockJsonClient = .{ .http_client = mock_client };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
 
     const request = RequestPayload{ .input = "hello" };
 
-    try std.testing.expectError(error.HttpRequestFailed, rpc_client.postRequest(allocator, RequestPayload, Response, uri, request));
+    try std.testing.expectError(error.HttpRequestFailed, rpc_client.postRequest(allocator, arena.allocator(), RequestPayload, Response, uri, request));
 }
 
 test "postRequestStreaming success" {
