@@ -29,9 +29,54 @@ session_state: SessionState,
 mcp_tool_set: ?McpToolSet,
 turn_mutex: Io.Mutex,
 
-pub const InitError = Allocator.Error || McpToolSet.InitError;
+pub const InitError = Allocator.Error || mcp.StdioTransport.InitError || McpToolSet.InitError;
 const ToolError = error{ToolNotFound} || Tool.CallError;
 pub const SessionError = error{TurnAlreadyRunning} || ToolError || Provider.ProviderError;
+
+/// Standard runtime environment variables forwarded to stdio MCP server subprocesses
+/// when filtering `SessionConfig.system_environment.environ_map`.
+///
+/// Restricting inherited variables to this allowlist prevents host secrets
+/// (such as `GEMINI_API_KEY` or `GOOGLE_API_KEY`) from being implicitly exposed
+/// to third-party MCP servers. Per-server `env` entries still override these values.
+pub const mcp_base_env_allowlist = [_][]const u8{
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TERM",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+};
+
+/// Builds a filtered base environment map for stdio MCP server subprocesses from `src_map`,
+/// forwarding only variables in `mcp_base_env_allowlist`.
+///
+/// Returns `null` when `src_map` is `null`. Caller owns the returned map and must
+/// call `deinit()`.
+fn filterBaseEnvironMap(
+    allocator: Allocator,
+    src_map: ?*const std.process.Environ.Map,
+) Allocator.Error!?std.process.Environ.Map {
+    const src = src_map orelse return null;
+    var filtered = std.process.Environ.Map.init(allocator);
+    errdefer filtered.deinit();
+
+    for (mcp_base_env_allowlist) |key| {
+        if (src.get(key)) |val| {
+            try filtered.put(key, val);
+        }
+    }
+    return filtered;
+}
 
 /// Initializes a new Session instance.
 ///
@@ -41,11 +86,12 @@ pub const SessionError = error{TurnAlreadyRunning} || ToolError || Provider.Prov
 /// `provider` is a borrowed Provider interface pointer that must outlive the `Session`.
 /// `config` contains the configuration for the Session.
 ///
-/// If `config.mcp_servers` is non-empty, `Session.init` spawns and initializes each MCP server
-/// (filtering `config.system_environment.environ_map` through `McpToolSet.default_base_env_allowlist`,
-/// defaulting each server's `cwd` to `config.system_environment.cwd`, and reserving `config.tools`
-/// names against collisions), merges the resulting MCP tools after `config.tools`, and owns the
-/// underlying `McpToolSet` for the lifetime of the `Session`.
+/// If `config.mcp_servers` is non-empty, `Session.init` creates the configured MCP transports
+/// (filtering `config.system_environment.environ_map` through `mcp_base_env_allowlist`,
+/// defaulting each stdio server's `cwd` to `config.system_environment.cwd`, and reserving
+/// `config.tools` names against collisions), hands them to `McpToolSet.init`, merges the
+/// resulting MCP tools after `config.tools`, and owns the `McpToolSet` for the lifetime of
+/// the `Session`.
 ///
 /// **Ownership & Lifetimes:**
 /// All value and string configuration data in `config` (`model.id`, `model.display_name`,
@@ -107,7 +153,7 @@ pub fn init(allocator: Allocator, io: Io, provider: *Provider, config: types.Ses
 }
 
 fn initMcpToolSet(allocator: Allocator, io: Io, config: types.SessionConfig) InitError!McpToolSet {
-    var filtered_env = try McpToolSet.filterBaseEnvironMap(allocator, config.system_environment.environ_map);
+    var filtered_env = try filterBaseEnvironMap(allocator, config.system_environment.environ_map);
     defer if (filtered_env) |*m| m.deinit();
     const mcp_base_env: ?*const std.process.Environ.Map = if (filtered_env) |*m| m else null;
 
@@ -115,23 +161,35 @@ fn initMcpToolSet(allocator: Allocator, io: Io, config: types.SessionConfig) Ini
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
 
-    const specs = try scratch.alloc(McpToolSet.ServerSpec, config.mcp_servers.len);
-    for (config.mcp_servers, 0..) |srv, i| {
+    const servers = try scratch.alloc(McpToolSet.Server, config.mcp_servers.len);
+    var created: usize = 0;
+    errdefer for (servers[0..created]) |s| s.transport.deinit(io);
+
+    for (config.mcp_servers) |srv| {
         switch (srv) {
             .stdio => |stdio_cfg| {
                 const env_vars = try scratch.alloc(mcp.StdioTransport.EnvVar, stdio_cfg.env.len);
                 for (stdio_cfg.env, 0..) |e, j| {
                     env_vars[j] = .{ .name = e.name, .value = e.value };
                 }
-                specs[i] = .{
-                    .name = stdio_cfg.name,
+                const stdio = mcp.StdioTransport.init(allocator, io, .{
                     .command = stdio_cfg.command,
                     .args = stdio_cfg.args,
                     .env = env_vars,
                     .cwd = stdio_cfg.cwd orelse config.system_environment.cwd,
                     .base_environ_map = mcp_base_env,
                     .stderr = stdio_cfg.stderr,
+                }) catch |err| {
+                    if (err != error.OutOfMemory and err != error.Canceled) {
+                        std.log.warn("Failed to initialize MCP server '{s}': {s}", .{ stdio_cfg.name, @errorName(err) });
+                    }
+                    return err;
                 };
+                servers[created] = .{
+                    .name = stdio_cfg.name,
+                    .transport = stdio.asTransport(),
+                };
+                created += 1;
             },
         }
     }
@@ -141,7 +199,9 @@ fn initMcpToolSet(allocator: Allocator, io: Io, config: types.SessionConfig) Ini
         reserved_names[i] = t.descriptor.name;
     }
 
-    return try McpToolSet.init(allocator, io, specs, .{
+    // Ownership of all transports transfers to `McpToolSet.init`, which cleans them up on error.
+    created = 0;
+    return try McpToolSet.init(allocator, io, servers, .{
         .naming_policy = config.mcp_options.naming_policy,
         .client_options = .{
             .init_timeout_ms = config.mcp_options.init_timeout_ms,
@@ -1761,4 +1821,45 @@ test "Session.init enforces reserved tool names and cleans up MCP servers on fai
     try std.testing.expectEqual(@as(usize, 2), session.tools.len);
     try std.testing.expectEqualStrings("shell", session.tools[0].descriptor.name);
     try std.testing.expectEqualStrings("srv_shell", session.tools[1].descriptor.name);
+
+    // 3. Partial spawn failure cleans up already-spawned MCP transports with zero leaks
+    try std.testing.expectError(error.FileNotFound, Session.init(allocator, io, mock_provider.provider(), .{
+        .model = .{ .id = "m", .display_name = "M" },
+        .mcp_servers = &.{
+            .{ .stdio = .{
+                .name = "ok",
+                .command = testing.helper_exe.path(),
+                .args = &.{ "mcp-mock", "colliding-shell" },
+                .stderr = .ignore,
+            } },
+            .{ .stdio = .{
+                .name = "bad",
+                .command = "/nonexistent/mcp/binary",
+                .stderr = .ignore,
+            } },
+        },
+    }));
+}
+
+test "filterBaseEnvironMap preserves allowlisted vars and strips host secrets" {
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectEqual(@as(?std.process.Environ.Map, null), try filterBaseEnvironMap(allocator, null));
+
+    var src = std.process.Environ.Map.init(allocator);
+    defer src.deinit();
+    try src.put("PATH", "/usr/bin:/bin");
+    try src.put("HOME", "/home/test");
+    try src.put("GEMINI_API_KEY", "super-secret-key");
+    try src.put("GOOGLE_API_KEY", "another-secret");
+    try src.put("CUSTOM_SECRET", "do-not-leak");
+
+    var filtered = (try filterBaseEnvironMap(allocator, &src)).?;
+    defer filtered.deinit();
+
+    try std.testing.expectEqualStrings("/usr/bin:/bin", filtered.get("PATH").?);
+    try std.testing.expectEqualStrings("/home/test", filtered.get("HOME").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), filtered.get("GEMINI_API_KEY"));
+    try std.testing.expectEqual(@as(?[]const u8, null), filtered.get("GOOGLE_API_KEY"));
+    try std.testing.expectEqual(@as(?[]const u8, null), filtered.get("CUSTOM_SECRET"));
 }
