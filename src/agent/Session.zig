@@ -26,7 +26,7 @@ tools: []const *const Tool,
 session_config: llm.types.SessionConfig,
 prev_continuation: ?*llm.types.StepContinuation,
 session_state: SessionState,
-mcp_tool_set: ?McpToolSet = null,
+mcp_tool_set: ?McpToolSet,
 turn_mutex: Io.Mutex,
 
 pub const InitError = Allocator.Error || McpToolSet.InitError;
