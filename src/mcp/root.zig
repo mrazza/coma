@@ -6,6 +6,7 @@ pub const protocol = @import("protocol.zig");
 pub const schema = @import("schema.zig");
 pub const Transport = @import("Transport.zig");
 pub const StdioTransport = @import("StdioTransport.zig");
+pub const HttpTransport = @import("HttpTransport.zig");
 pub const Client = @import("Client.zig");
 pub const testing = @import("testing/root.zig");
 

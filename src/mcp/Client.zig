@@ -44,13 +44,13 @@ const ResponseOutcome = union(enum) {
         arena: std.heap.ArenaAllocator,
         err: json_rpc.Error,
     },
-    transport_closed,
+    transport_error: Transport.Error,
 
     fn deinit(self: *ResponseOutcome) void {
         switch (self.*) {
             .result => |*r| r.arena.deinit(),
             .rpc_error => |*e| e.arena.deinit(),
-            .transport_closed => {},
+            .transport_error => {},
         }
     }
 };
@@ -75,6 +75,7 @@ next_id: std.atomic.Value(u64),
 mutex: Io.Mutex,
 send_mutex: Io.Mutex,
 closed: bool,
+terminal_error: Transport.Error,
 pending: std.AutoHashMapUnmanaged(u64, *PendingRequest),
 reader_group: Io.Group,
 
@@ -93,6 +94,7 @@ pub fn init(allocator: Allocator, io: Io, transport: *Transport, options: Option
         .mutex = .init,
         .send_mutex = .init,
         .closed = false,
+        .terminal_error = error.TransportClosed,
         .pending = .empty,
         .reader_group = .init,
     };
@@ -133,7 +135,7 @@ pub fn initialize(self: *Client, arena: Allocator) Error!protocol.InitializeResu
     );
 
     switch (outcome) {
-        .transport_closed => return error.TransportClosed,
+        .transport_error => |e| return e,
         .rpc_error => |*e| {
             e.arena.deinit();
             return error.RpcError;
@@ -161,6 +163,7 @@ pub fn initialize(self: *Client, arena: Allocator) Error!protocol.InitializeResu
                 error.NestingTooDeep => return error.InvalidResponse,
             };
 
+            try self.transport.setProtocolVersion(self.io, init_val.protocolVersion);
             try self.sendNotification("notifications/initialized", @as(?struct {}, null));
 
             return init_val;
@@ -193,7 +196,7 @@ pub fn listTools(self: *Client, arena: Allocator) Error![]const protocol.McpTool
         );
 
         switch (outcome) {
-            .transport_closed => return error.TransportClosed,
+            .transport_error => |e| return e,
             .rpc_error => |*e| {
                 e.arena.deinit();
                 return error.RpcError;
@@ -256,7 +259,7 @@ pub fn callTool(
     );
 
     switch (outcome) {
-        .transport_closed => return error.TransportClosed,
+        .transport_error => |e| return e,
         .rpc_error => |e| {
             var err_arena = e.arena;
             defer err_arena.deinit();
@@ -323,8 +326,9 @@ fn sendRequest(
 
     try self.mutex.lock(self.io);
     if (self.closed) {
+        const err = self.terminal_error;
         self.mutex.unlock(self.io);
-        return error.TransportClosed;
+        return err;
     }
     self.pending.put(self.allocator, id, &pending_req) catch |err| {
         self.mutex.unlock(self.io);
@@ -385,22 +389,24 @@ fn sendErrorReply(self: *Client, id: json_rpc.RequestId, err: json_rpc.Error) Tr
     try self.transport.sendError(self.io, id, err);
 }
 
-fn failAllPending(self: *Client) void {
+fn failAllPending(self: *Client, terminal_err: Transport.Error) void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
 
     self.closed = true;
+    self.terminal_error = terminal_err;
     var it = self.pending.valueIterator();
     while (it.next()) |req_ptr| {
         const req = req_ptr.*;
-        req.outcome = .transport_closed;
+        req.outcome = .{ .transport_error = terminal_err };
         req.event.set(self.io);
     }
     self.pending.clearRetainingCapacity();
 }
 
 fn readerLoop(self: *Client) Io.Cancelable!void {
-    defer self.failAllPending();
+    var terminal_err: Transport.Error = error.TransportClosed;
+    defer self.failAllPending(terminal_err);
 
     while (true) {
         var msg_arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -410,7 +416,14 @@ fn readerLoop(self: *Client) Io.Cancelable!void {
         const message = self.transport.receive(msg_arena.allocator()) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.InvalidMessage => continue,
-            error.TransportClosed, error.SendFailed, error.ReceiveFailed, error.OutOfMemory => return,
+            error.TransportClosed, error.OutOfMemory => {
+                terminal_err = error.TransportClosed;
+                return;
+            },
+            error.SendFailed, error.ReceiveFailed => |e| {
+                terminal_err = e;
+                return;
+            },
         };
 
         switch (message) {
