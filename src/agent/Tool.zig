@@ -1852,14 +1852,14 @@ test "execute - complex param runtime error paths" {
     }));
 
     // Primitive passed where object is expected.
-    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, io, &session_state, "id", &.{
+    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, arena.allocator(), io, &session_state, "id", &.{
         .{ .name = "mode", .value = .{ .string = "a" } },
         .{ .name = "item", .value = .{ .integer = 42 } },
         .{ .name = "nums", .value = .{ .array = &.{} } },
     }));
 
     // Primitive passed where array is expected.
-    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, io, &session_state, "id", &.{
+    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, arena.allocator(), io, &session_state, "id", &.{
         .{ .name = "mode", .value = .{ .string = "a" } },
         .{ .name = "item", .value = .{ .object = &.{
             .{ .name = "name", .value = .{ .string = "x" } },
@@ -1932,36 +1932,39 @@ test "execute - empty containers and optional nested structs/arrays" {
 
     // Empty containers with optional nested params omitted.
     {
-        var res = try tool.execute(allocator, io, &session_state, "id-1", &.{
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const res = try tool.execute(allocator, arena.allocator(), io, &session_state, "id-1", &.{
             .{ .name = "nums", .value = .{ .array = &.{} } },
             .{ .name = "meta", .value = .{ .object = &.{} } },
         });
-        defer res.deinit();
-        try std.testing.expectEqualStrings("0:0:null:99", res.value.result);
+        try std.testing.expectEqualStrings("0:0:null:99", res.result);
     }
 
     // Optional nested params explicitly null.
     {
-        var res = try tool.execute(allocator, io, &session_state, "id-2", &.{
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const res = try tool.execute(allocator, arena.allocator(), io, &session_state, "id-2", &.{
             .{ .name = "nums", .value = .{ .array = &.{} } },
             .{ .name = "meta", .value = .{ .object = &.{} } },
             .{ .name = "cfg", .value = .null },
             .{ .name = "tags", .value = .null },
         });
-        defer res.deinit();
-        try std.testing.expectEqualStrings("0:0:null:99", res.value.result);
+        try std.testing.expectEqualStrings("0:0:null:99", res.result);
     }
 
     // Optional nested params provided (including empty array).
     {
-        var res = try tool.execute(allocator, io, &session_state, "id-3", &.{
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const res = try tool.execute(allocator, arena.allocator(), io, &session_state, "id-3", &.{
             .{ .name = "nums", .value = .{ .array = &.{} } },
             .{ .name = "meta", .value = .{ .object = &.{} } },
             .{ .name = "cfg", .value = .{ .object = &.{.{ .name = "label", .value = .{ .string = "ok" } }} } },
             .{ .name = "tags", .value = .{ .array = &.{} } },
         });
-        defer res.deinit();
-        try std.testing.expectEqualStrings("0:0:ok:0", res.value.result);
+        try std.testing.expectEqualStrings("0:0:ok:0", res.result);
     }
 }
 
