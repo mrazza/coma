@@ -5,6 +5,8 @@
 
 const std = @import("std");
 const llm = @import("llm");
+const mcp = @import("mcp");
+const McpToolSet = @import("McpToolSet.zig");
 const Tool = @import("Tool.zig");
 const types = @import("types.zig");
 const SessionState = @import("SessionState.zig");
@@ -24,8 +26,10 @@ tools: []const *const Tool,
 session_config: llm.types.SessionConfig,
 prev_continuation: ?*llm.types.StepContinuation,
 session_state: SessionState,
+mcp_tool_set: ?McpToolSet = null,
 turn_mutex: Io.Mutex,
 
+pub const InitError = Allocator.Error || McpToolSet.InitError;
 const ToolError = error{ToolNotFound} || Tool.CallError;
 pub const SessionError = error{TurnAlreadyRunning} || ToolError || Provider.ProviderError;
 
@@ -37,22 +41,19 @@ pub const SessionError = error{TurnAlreadyRunning} || ToolError || Provider.Prov
 /// `provider` is a borrowed Provider interface pointer that must outlive the `Session`.
 /// `config` contains the configuration for the Session.
 ///
+/// If `config.mcp_servers` is non-empty, `Session.init` spawns and initializes each MCP server
+/// (filtering `config.system_environment.environ_map` through `McpToolSet.default_base_env_allowlist`,
+/// defaulting each server's `cwd` to `config.system_environment.cwd`, and reserving `config.tools`
+/// names against collisions), merges the resulting MCP tools after `config.tools`, and owns the
+/// underlying `McpToolSet` for the lifetime of the `Session`.
+///
 /// **Ownership & Lifetimes:**
 /// All value and string configuration data in `config` (`model.id`, `model.display_name`,
-/// `system_prompt`, `system_environment`, and the `tools` pointer slice container) is
-/// deep-copied by `init` and need not outlive this call.
+/// `system_prompt`, `system_environment`, `mcp_servers`, and the `tools` pointer slice container)
+/// is consumed or deep-copied by `init` and need not outlive this call.
 /// Only interface references — `provider` and each `*const Tool` pointed to by `config.tools`
 /// (along with each tool's descriptor metadata) — are borrowed and must outlive the `Session`.
-pub fn init(allocator: Allocator, io: Io, provider: *Provider, config: types.SessionConfig) !Session {
-    const tools_copy = try allocator.dupe(*const Tool, config.tools);
-    errdefer allocator.free(tools_copy);
-
-    const descriptors = try allocator.alloc(llm.types.Tool, config.tools.len);
-    errdefer allocator.free(descriptors);
-    for (config.tools, 0..) |tool, i| {
-        descriptors[i] = tool.descriptor;
-    }
-
+pub fn init(allocator: Allocator, io: Io, provider: *Provider, config: types.SessionConfig) InitError!Session {
     const model_id = try allocator.dupe(u8, config.model.id);
     errdefer allocator.free(model_id);
 
@@ -62,7 +63,28 @@ pub fn init(allocator: Allocator, io: Io, provider: *Provider, config: types.Ses
     const system_prompt: ?[]const u8 = if (config.system_prompt) |sp| try allocator.dupe(u8, sp) else null;
     errdefer if (system_prompt) |sp| allocator.free(sp);
 
-    const session_state: SessionState = try .init(allocator, io, config.system_environment);
+    var session_state: SessionState = try .init(allocator, io, config.system_environment);
+    errdefer session_state.deinit();
+
+    var maybe_mcp_tool_set: ?McpToolSet = if (config.mcp_servers.len > 0)
+        try initMcpToolSet(allocator, io, config)
+    else
+        null;
+    errdefer if (maybe_mcp_tool_set) |*ts| ts.deinit();
+
+    const mcp_tools: []const *const Tool = if (maybe_mcp_tool_set) |*ts| ts.tools() else &.{};
+    const total_tools = config.tools.len + mcp_tools.len;
+
+    const tools_copy = try allocator.alloc(*const Tool, total_tools);
+    errdefer allocator.free(tools_copy);
+    @memcpy(tools_copy[0..config.tools.len], config.tools);
+    @memcpy(tools_copy[config.tools.len..], mcp_tools);
+
+    const descriptors = try allocator.alloc(llm.types.Tool, total_tools);
+    errdefer allocator.free(descriptors);
+    for (tools_copy, 0..) |tool, i| {
+        descriptors[i] = tool.descriptor;
+    }
 
     return Session{
         .allocator = allocator,
@@ -79,8 +101,56 @@ pub fn init(allocator: Allocator, io: Io, provider: *Provider, config: types.Ses
         },
         .prev_continuation = null,
         .session_state = session_state,
+        .mcp_tool_set = maybe_mcp_tool_set,
         .turn_mutex = .init,
     };
+}
+
+fn initMcpToolSet(allocator: Allocator, io: Io, config: types.SessionConfig) InitError!McpToolSet {
+    var filtered_env = try McpToolSet.filterBaseEnvironMap(allocator, config.system_environment.environ_map);
+    defer if (filtered_env) |*m| m.deinit();
+    const mcp_base_env: ?*const std.process.Environ.Map = if (filtered_env) |*m| m else null;
+
+    var scratch_arena = std.heap.ArenaAllocator.init(allocator);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+
+    const specs = try scratch.alloc(McpToolSet.ServerSpec, config.mcp_servers.len);
+    for (config.mcp_servers, 0..) |srv, i| {
+        switch (srv) {
+            .stdio => |stdio_cfg| {
+                const env_vars = try scratch.alloc(mcp.StdioTransport.EnvVar, stdio_cfg.env.len);
+                for (stdio_cfg.env, 0..) |e, j| {
+                    env_vars[j] = .{ .name = e.name, .value = e.value };
+                }
+                specs[i] = .{
+                    .name = stdio_cfg.name,
+                    .command = stdio_cfg.command,
+                    .args = stdio_cfg.args,
+                    .env = env_vars,
+                    .cwd = stdio_cfg.cwd orelse config.system_environment.cwd,
+                    .base_environ_map = mcp_base_env,
+                    .stderr = stdio_cfg.stderr,
+                };
+            },
+        }
+    }
+
+    const reserved_names = try scratch.alloc([]const u8, config.tools.len);
+    for (config.tools, 0..) |t, i| {
+        reserved_names[i] = t.descriptor.name;
+    }
+
+    return try McpToolSet.init(allocator, io, specs, .{
+        .naming_policy = config.mcp_options.naming_policy,
+        .client_options = .{
+            .init_timeout_ms = config.mcp_options.init_timeout_ms,
+            .list_timeout_ms = config.mcp_options.list_timeout_ms,
+            .call_timeout_ms = config.mcp_options.call_timeout_ms,
+            .max_list_tools_pages = config.mcp_options.max_list_tools_pages,
+        },
+        .reserved_names = reserved_names,
+    });
 }
 
 /// Deinitializes the Session, releasing any accumulated session history and internal resources.
@@ -96,6 +166,11 @@ pub fn deinit(self: *Session) void {
     self.allocator.free(self.session_config.model.display_name);
     if (self.session_config.system_prompt) |sp| {
         self.allocator.free(sp);
+    }
+    // Deinit `mcp_tool_set` last: `self.tools`, `self.session_config.tools`, and
+    // `self.session_state` may reference `*const Tool` pointers/descriptors owned by it.
+    if (self.mcp_tool_set) |*ts| {
+        ts.deinit();
     }
     self.* = undefined;
 }
@@ -1557,4 +1632,167 @@ test "Session.executeTurn arena reset between turns preserves prev_continuation"
         const r3 = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "third" });
         try std.testing.expectEqualStrings("turn=3;prev=cont-2", r3.final_step.model_output[0].text);
     }
+}
+
+test "Session.init manages MCP server lifecycle, filters host secrets, inherits cwd, and merges tools" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, allocator);
+    defer allocator.free(tmp_path);
+
+    var host_env = std.process.Environ.Map.init(allocator);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin");
+    try host_env.put("GEMINI_API_KEY", "secret-should-not-leak");
+    try host_env.put("GOOGLE_API_KEY", "secret-2-should-not-leak");
+
+    const mcp_script =
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}\n' "$id"
+        \\      ;;
+        \\    *'"method":"tools/list"'*)
+        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"inspect","description":"Inspect env and cwd","inputSchema":{"type":"object"}}]}}\n' "$id"
+        \\      ;;
+        \\    *'"method":"tools/call"'*)
+        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\      cwd_now=$(pwd -P)
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"cwd=%s explicit=%s secret=%s"}]}}\n' "$id" "$cwd_now" "${EXPLICIT_VAR:-unset}" "${GEMINI_API_KEY:-unset}"
+        \\      ;;
+        \\  esac
+        \\done
+    ;
+
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+
+    const builtin_tool = Tool.fromFn(.{
+        .name = "inspect",
+        .description = "Built-in inspect",
+        .parameters = &.{},
+    }, struct {
+        fn run() ![]const u8 {
+            return "";
+        }
+    }.run);
+
+    var session = try Session.init(allocator, io, mock_provider.provider(), .{
+        .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+        .tools = &.{&builtin_tool},
+        .mcp_servers = &.{.{
+            .stdio = .{
+                .name = "srv",
+                .command = "sh",
+                .args = &.{ "-c", mcp_script },
+                .env = &.{.{ .name = "EXPLICIT_VAR", .value = "visible" }},
+                .stderr = .ignore,
+            },
+        }},
+        .system_environment = .{
+            .cwd = tmp_path,
+            .environ_map = &host_env,
+        },
+    });
+    defer session.deinit();
+
+    try std.testing.expect(session.mcp_tool_set != null);
+    try std.testing.expectEqual(@as(usize, 2), session.tools.len);
+    try std.testing.expectEqualStrings("inspect", session.tools[0].descriptor.name);
+    try std.testing.expectEqualStrings("srv_inspect", session.tools[1].descriptor.name);
+
+    const calls = [_]llm.types.ToolCall{
+        .{ .id = "c1", .name = "srv_inspect", .arguments = &.{} },
+    };
+    const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
+        .{ .result = .{ .tool_calls = &calls }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "ok" }} }, .continuation = testing.MockProvider.stepContinuation() },
+    };
+    mock_provider.execute_step_results = &outcomes;
+
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
+    const turn_res = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "check env" });
+    const expected = try std.fmt.allocPrint(allocator, "cwd={s} explicit=visible secret=unset", .{tmp_path});
+    defer allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, turn_res.intermediate_steps[1].tool_result.result);
+}
+
+test "Session.init enforces reserved tool names and cleans up MCP servers on failure" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const colliding_script =
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}\n' "$id"
+        \\      ;;
+        \\    *'"method":"tools/list"'*)
+        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"shell","inputSchema":{"type":"object"}}]}}\n' "$id"
+        \\      ;;
+        \\  esac
+        \\done
+    ;
+
+    const builtin_shell = Tool.fromFn(.{
+        .name = "shell",
+        .description = "Reserved built-in",
+        .parameters = &.{},
+    }, struct {
+        fn run() ![]const u8 {
+            return "";
+        }
+    }.run);
+
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+
+    // 1. `.raw` naming policy rejects collision against SessionConfig.tools with zero leaks
+    try std.testing.expectError(error.DuplicateToolName, Session.init(allocator, io, mock_provider.provider(), .{
+        .model = .{ .id = "m", .display_name = "M" },
+        .tools = &.{&builtin_shell},
+        .mcp_servers = &.{.{
+            .stdio = .{
+                .name = "srv",
+                .command = "sh",
+                .args = &.{ "-c", colliding_script },
+                .stderr = .ignore,
+            },
+        }},
+        .mcp_options = .{ .naming_policy = .raw },
+    }));
+
+    // 2. `.prefix_on_collision` prefixes the colliding MCP tool while keeping built-in unprefixed
+    var session = try Session.init(allocator, io, mock_provider.provider(), .{
+        .model = .{ .id = "m", .display_name = "M" },
+        .tools = &.{&builtin_shell},
+        .mcp_servers = &.{.{
+            .stdio = .{
+                .name = "srv",
+                .command = "sh",
+                .args = &.{ "-c", colliding_script },
+                .stderr = .ignore,
+            },
+        }},
+        .mcp_options = .{ .naming_policy = .prefix_on_collision },
+    });
+    defer session.deinit();
+    try std.testing.expectEqual(@as(usize, 2), session.tools.len);
+    try std.testing.expectEqualStrings("shell", session.tools[0].descriptor.name);
+    try std.testing.expectEqualStrings("srv_shell", session.tools[1].descriptor.name);
 }
