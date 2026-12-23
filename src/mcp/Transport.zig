@@ -21,6 +21,8 @@ pub const Error = error{
 pub const JsonPayload = struct {
     ptr: *const anyopaque,
     stringify_fn: *const fn (ptr: *const anyopaque, jw: *std.json.Stringify) std.json.Stringify.Error!void,
+    /// True when the outgoing payload is a JSON-RPC request expecting a response.
+    expects_response: bool = false,
 
     pub fn init(ptr: anytype) JsonPayload {
         const Ptr = @TypeOf(ptr);
@@ -47,6 +49,8 @@ pub const VTable = struct {
     receive: *const fn (self: *Transport, arena: Allocator) Error!json_rpc.IncomingMessage,
     close: *const fn (self: *Transport, io: Io) void,
     deinit: *const fn (self: *Transport, io: Io) void,
+    /// Optional hook invoked by `Client.initialize` once the server negotiates a protocol version.
+    set_protocol_version: ?*const fn (self: *Transport, io: Io, version: []const u8) Allocator.Error!void = null,
 };
 
 /// Sends a JSON-RPC 2.0 request envelope over the transport.
@@ -62,7 +66,9 @@ pub fn sendRequest(
         .method = method,
         .params = params,
     };
-    return self.vtable.send(self, io, JsonPayload.init(&req));
+    var payload = JsonPayload.init(&req);
+    payload.expects_response = true;
+    return self.vtable.send(self, io, payload);
 }
 
 /// Sends a JSON-RPC 2.0 notification envelope over the transport.
@@ -112,6 +118,13 @@ pub fn sendError(
 /// All slices and `std.json.Value` nodes in the returned `IncomingMessage` live in `arena`.
 pub fn receive(self: *Transport, arena: Allocator) Error!json_rpc.IncomingMessage {
     return self.vtable.receive(self, arena);
+}
+
+/// Notifies the transport of the negotiated MCP protocol version (if supported by the transport).
+pub fn setProtocolVersion(self: *Transport, io: Io, version: []const u8) Allocator.Error!void {
+    if (self.vtable.set_protocol_version) |f| {
+        try f(self, io, version);
+    }
 }
 
 /// Idempotently closes the transport and unblocks any active `receive` call.
