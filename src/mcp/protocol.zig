@@ -169,87 +169,28 @@ pub const ContentBlock = union(enum) {
 
     pub fn jsonParseFromValue(allocator: Allocator, source: std.json.Value, options: std.json.ParseOptions) !ContentBlock {
         if (source != .object) return error.UnexpectedToken;
-        const alloc_always = options.allocate == .alloc_always;
-        const type_val = source.object.get("type") orelse return .{
-            .unknown = if (alloc_always) cloneJsonValue(allocator, source) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.NestingTooDeep => return error.UnexpectedToken,
-            } else source,
-        };
-        if (type_val != .string) return error.UnexpectedToken;
+
+        const tag: std.meta.Tag(ContentBlock) = if (source.object.get("type")) |type_val| blk: {
+            if (type_val != .string) return error.UnexpectedToken;
+            break :blk std.meta.stringToEnum(std.meta.Tag(ContentBlock), type_val.string) orelse .unknown;
+        } else .unknown;
 
         var variant_opts = options;
         variant_opts.ignore_unknown_fields = true;
 
-        const kind = type_val.string;
-        if (std.mem.eql(u8, kind, "text")) {
-            const text_val = source.object.get("text") orelse return error.MissingField;
-            if (text_val != .string) return error.UnexpectedToken;
-            return .{ .text = .{
-                .text = if (alloc_always) try allocator.dupe(u8, text_val.string) else text_val.string,
-            } };
-        } else if (std.mem.eql(u8, kind, "image")) {
-            const data_val = source.object.get("data") orelse return error.MissingField;
-            if (data_val != .string) return error.UnexpectedToken;
-            const mime_val = source.object.get("mimeType") orelse return error.MissingField;
-            if (mime_val != .string) return error.UnexpectedToken;
-            return .{ .image = .{
-                .data = if (alloc_always) try allocator.dupe(u8, data_val.string) else data_val.string,
-                .mimeType = if (alloc_always) try allocator.dupe(u8, mime_val.string) else mime_val.string,
-            } };
-        } else if (std.mem.eql(u8, kind, "audio")) {
-            const data_val = source.object.get("data") orelse return error.MissingField;
-            if (data_val != .string) return error.UnexpectedToken;
-            const mime_val = source.object.get("mimeType") orelse return error.MissingField;
-            if (mime_val != .string) return error.UnexpectedToken;
-            return .{ .audio = .{
-                .data = if (alloc_always) try allocator.dupe(u8, data_val.string) else data_val.string,
-                .mimeType = if (alloc_always) try allocator.dupe(u8, mime_val.string) else mime_val.string,
-            } };
-        } else if (std.mem.eql(u8, kind, "resource")) {
-            const res_val = source.object.get("resource") orelse return error.MissingField;
-            const resource = try std.json.innerParseFromValue(EmbeddedResource, allocator, res_val, variant_opts);
-            return .{ .resource = .{ .resource = resource } };
-        } else if (std.mem.eql(u8, kind, "resource_link")) {
-            const uri_val = source.object.get("uri") orelse return error.MissingField;
-            if (uri_val != .string) return error.UnexpectedToken;
-            const name_val = if (source.object.get("name")) |v| switch (v) {
-                .string => |s| if (alloc_always) try allocator.dupe(u8, s) else s,
-                .null => null,
-                else => return error.UnexpectedToken,
-            } else null;
-            const title_val = if (source.object.get("title")) |v| switch (v) {
-                .string => |s| if (alloc_always) try allocator.dupe(u8, s) else s,
-                .null => null,
-                else => return error.UnexpectedToken,
-            } else null;
-            const desc_val = if (source.object.get("description")) |v| switch (v) {
-                .string => |s| if (alloc_always) try allocator.dupe(u8, s) else s,
-                .null => null,
-                else => return error.UnexpectedToken,
-            } else null;
-            const mime_val = if (source.object.get("mimeType")) |v| switch (v) {
-                .string => |s| if (alloc_always) try allocator.dupe(u8, s) else s,
-                .null => null,
-                else => return error.UnexpectedToken,
-            } else null;
-            return .{
-                .resource_link = .{
-                    .uri = if (alloc_always) try allocator.dupe(u8, uri_val.string) else uri_val.string,
-                    .name = name_val,
-                    .title = title_val,
-                    .description = desc_val,
-                    .mimeType = mime_val,
-                },
-            };
-        } else {
-            return .{
-                .unknown = if (alloc_always) cloneJsonValue(allocator, source) catch |err| switch (err) {
+        return switch (tag) {
+            .unknown => .{
+                .unknown = if (options.allocate == .alloc_always) cloneJsonValue(allocator, source) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.NestingTooDeep => return error.UnexpectedToken,
                 } else source,
-            };
-        }
+            },
+            inline else => |t| @unionInit(
+                ContentBlock,
+                @tagName(t),
+                try std.json.innerParseFromValue(@FieldType(ContentBlock, @tagName(t)), allocator, source, variant_opts),
+            ),
+        };
     }
 };
 
@@ -300,4 +241,58 @@ test "CallToolResult and ContentBlock parse known and unknown variants" {
     try std.testing.expect(parsed.value.content[5] == .unknown);
     try std.testing.expectEqual(@as(i64, 3), parsed.value.structuredContent.?.object.get("count").?.integer);
     try std.testing.expectEqual(false, parsed.value.isError.?);
+}
+
+test "ContentBlock jsonParseFromValue edge cases and alloc_always independence" {
+    const allocator = std.testing.allocator;
+
+    // Missing required field, wrong field type, non-string type, non-object.
+    try std.testing.expectError(
+        error.MissingField,
+        std.json.parseFromSlice(ContentBlock, allocator, "{\"type\":\"text\"}", .{}),
+    );
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        std.json.parseFromSlice(ContentBlock, allocator, "{\"type\":\"text\",\"text\":123}", .{}),
+    );
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        std.json.parseFromSlice(ContentBlock, allocator, "{\"type\":123}", .{}),
+    );
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        std.json.parseFromSlice(ContentBlock, allocator, "\"not-an-object\"", .{}),
+    );
+
+    // Missing type and literal "unknown" type both parse as .unknown, and
+    // .allocate = .alloc_always produces values independent of the source tree.
+    var dest_arena = std.heap.ArenaAllocator.init(allocator);
+    defer dest_arena.deinit();
+
+    const blocks = blk: {
+        const src = try std.json.parseFromSlice(
+            std.json.Value,
+            allocator,
+            \\[
+            \\  {"type": "text", "text": "owned"},
+            \\  {"type": "unknown", "k": "v"},
+            \\  {"no_type": true}
+            \\]
+        ,
+            .{},
+        );
+        defer src.deinit();
+
+        break :blk try std.json.innerParseFromValue(
+            []const ContentBlock,
+            dest_arena.allocator(),
+            src.value,
+            .{ .allocate = .alloc_always },
+        );
+    };
+
+    try std.testing.expectEqual(@as(usize, 3), blocks.len);
+    try std.testing.expectEqualStrings("owned", blocks[0].text.text);
+    try std.testing.expectEqualStrings("v", blocks[1].unknown.object.get("k").?.string);
+    try std.testing.expectEqual(true, blocks[2].unknown.object.get("no_type").?.bool);
 }

@@ -509,6 +509,34 @@ test "readMessage with distinct allocator, CRLF headers, size limit, and allow_h
         defer arena.deinit();
         try std.testing.expectError(error.OutOfMemory, reader.readMessage(arena.allocator()));
     }
+
+    // 5. Header count and cumulative header byte caps reject excessive headers
+    {
+        const many_headers =
+            "Content-Length: 2\r\n" ++
+            "X-H1: a\r\n" ++
+            "X-H2: b\r\n" ++
+            "X-H3: c\r\n" ++
+            "\r\n{}";
+        var r = std.Io.Reader.fixed(many_headers);
+        var reader: JsonRpcReader = .initWithOptions(allocator, &r, .{ .max_header_lines = 3 });
+        defer reader.deinit();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        try std.testing.expectError(error.MessageTooLarge, reader.readMessage(arena.allocator()));
+    }
+    {
+        const bulky_headers =
+            "Content-Length: 2\r\n" ++
+            "X-Pad: 0123456789abcdef0123456789abcdef\r\n" ++
+            "\r\n{}";
+        var r = std.Io.Reader.fixed(bulky_headers);
+        var reader: JsonRpcReader = .initWithOptions(allocator, &r, .{ .max_header_bytes = 32 });
+        defer reader.deinit();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        try std.testing.expectError(error.MessageTooLarge, reader.readMessage(arena.allocator()));
+    }
 }
 
 test "readMessage OOM cleanup across scratch and caller arena" {
@@ -568,29 +596,5 @@ test "readMessage OOM cleanup across scratch and caller arena" {
             }
             if (ok) break;
         }
-    }
-
-    // 5. Header count and cumulative header byte caps reject excessive headers
-    {
-        const many_headers =
-            "Content-Length: 2\r\n" ++
-            "X-H1: a\r\n" ++
-            "X-H2: b\r\n" ++
-            "X-H3: c\r\n" ++
-            "\r\n{}";
-        var r = std.Io.Reader.fixed(many_headers);
-        var reader: JsonRpcReader = .initWithOptions(allocator, &r, .{ .max_header_lines = 3 });
-        defer reader.deinit();
-        try std.testing.expectError(error.MessageTooLarge, reader.readMessage());
-    }
-    {
-        const bulky_headers =
-            "Content-Length: 2\r\n" ++
-            "X-Pad: 0123456789abcdef0123456789abcdef\r\n" ++
-            "\r\n{}";
-        var r = std.Io.Reader.fixed(bulky_headers);
-        var reader: JsonRpcReader = .initWithOptions(allocator, &r, .{ .max_header_bytes = 32 });
-        defer reader.deinit();
-        try std.testing.expectError(error.MessageTooLarge, reader.readMessage());
     }
 }

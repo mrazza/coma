@@ -797,10 +797,11 @@ test "Shell tool environ_map replaces host environment instead of merging" {
         .{ .name = "command", .value = .{ .string = "printf '%s|%s' \"$COMA_ONLY_VAR\" \"${HOME:-unset}\"" } },
     };
 
-    var result = try tool.execute(testing_allocator, io, &session_state, "call_env_replace", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "call_env_replace", args);
 
-    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.value.result, .{});
+    const parsed = try std.json.parseFromSlice(ShellResult, testing_allocator, result.result, .{});
     defer parsed.deinit();
 
     try std.testing.expectEqual(@as(?u32, 0), parsed.value.exit_code);

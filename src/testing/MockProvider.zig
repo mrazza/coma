@@ -103,9 +103,7 @@ fn clearLastInputSteps(self: *MockProvider) void {
     }
 }
 
-fn recordInputSteps(self: *MockProvider, input: []const Step) void {
-    self.clearLastInputSteps();
-    const alloc = self.allocator orelse return;
+fn dupeInputSteps(alloc: Allocator, input: []const Step) Allocator.Error![]const Step {
     var list: std.ArrayList(Step) = .empty;
     errdefer {
         for (list.items) |step| {
@@ -123,28 +121,32 @@ fn recordInputSteps(self: *MockProvider, input: []const Step) void {
     for (input) |step| {
         switch (step) {
             .prompt => |p| {
-                const p_copy = alloc.dupe(u8, p) catch return;
-                list.append(alloc, .{ .prompt = p_copy }) catch {
-                    alloc.free(p_copy);
-                    return;
-                };
+                const p_copy = try alloc.dupe(u8, p);
+                errdefer alloc.free(p_copy);
+                try list.append(alloc, .{ .prompt = p_copy });
             },
             .tool_result => |tr| {
-                const name_copy = alloc.dupe(u8, tr.tool_name) catch return;
+                const name_copy = try alloc.dupe(u8, tr.tool_name);
                 errdefer alloc.free(name_copy);
-                const id_copy = alloc.dupe(u8, tr.id) catch return;
+                const id_copy = try alloc.dupe(u8, tr.id);
                 errdefer alloc.free(id_copy);
-                const res_copy = alloc.dupe(u8, tr.result) catch return;
+                const res_copy = try alloc.dupe(u8, tr.result);
                 errdefer alloc.free(res_copy);
-                list.append(alloc, .{ .tool_result = .{
+                try list.append(alloc, .{ .tool_result = .{
                     .tool_name = name_copy,
                     .id = id_copy,
                     .result = res_copy,
-                } }) catch return;
+                } });
             },
         }
     }
-    self.last_input_steps = list.toOwnedSlice(alloc) catch return;
+    return try list.toOwnedSlice(alloc);
+}
+
+fn recordInputSteps(self: *MockProvider, input: []const Step) void {
+    self.clearLastInputSteps();
+    const alloc = self.allocator orelse return;
+    self.last_input_steps = dupeInputSteps(alloc, input) catch return;
 }
 
 /// Mock implementation of `executeStep`.
@@ -242,4 +244,27 @@ pub fn deinit(self: *MockProvider) void {
 /// Helper constructor to create a mock `StepContinuation` with standard mock vtable.
 pub fn stepContinuation() *StepContinuation {
     return &default_step_continuation;
+}
+
+test "MockProvider recordInputSteps cleans up cleanly on OOM" {
+    const base_alloc = std.testing.allocator;
+    const steps = [_]Step{
+        .{ .prompt = "hello" },
+        .{ .tool_result = .{ .tool_name = "shell", .id = "tc-1", .result = "output" } },
+    };
+
+    var fail_idx: usize = 0;
+    while (true) : (fail_idx += 1) {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_idx });
+        var mock = MockProvider{ .allocator = failing.allocator() };
+        defer mock.deinit();
+
+        mock.recordInputSteps(&steps);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqual(@as(usize, 2), mock.last_input_steps.?.len);
+            try std.testing.expectEqualStrings("output", mock.last_input_steps.?[1].tool_result.result);
+            break;
+        }
+        try std.testing.expectEqual(@as(?[]const Step, null), mock.last_input_steps);
+    }
 }

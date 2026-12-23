@@ -237,14 +237,14 @@ test "agentMessageChunk and agentThoughtChunk build expected notifications" {
 
 test "agentToolCallUpdate and agentToolResult build expected notifications" {
     const session_id: shared_api.SessionId = "session-42";
-    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
 
-    const tool_call_notif = try agentToolCallUpdate(allocator, session_id, .{
+    const tool_call_notif = try agentToolCallUpdate(arena.allocator(), session_id, .{
         .id = "tc-1",
         .name = "list_dir",
         .arguments = &.{},
     });
-    defer allocator.free(tool_call_notif.params.session_update.update.tool_call_update.rawInput.?);
 
     try std.testing.expectEqual(agent_api.AgentNotificationMethod.session_update, tool_call_notif.method);
     try std.testing.expectEqualStrings(session_id, tool_call_notif.params.session_update.sessionId);

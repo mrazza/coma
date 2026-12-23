@@ -821,7 +821,8 @@ test "Client listTools OOM FailingAllocator sweep across 2-page pagination leaks
     };
 
     var reached_success = false;
-    for (0..40) |fail_index| {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
         var mock = MockTransport.init(allocator, io);
         defer mock.transport.deinit(io);
 
@@ -831,14 +832,15 @@ test "Client listTools OOM FailingAllocator sweep across 2-page pagination leaks
         var server_fut = try io.concurrent(ServerTask.run, .{ &mock, io, allocator });
         defer server_fut.await(io);
 
-        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
-        var arena = std.heap.ArenaAllocator.init(failing.allocator());
-        defer arena.deinit();
-        if (client.listTools(arena.allocator())) |tools| {
+        var backing_arena = std.heap.ArenaAllocator.init(allocator);
+        defer backing_arena.deinit();
+        var failing = std.testing.FailingAllocator.init(backing_arena.allocator(), .{ .fail_index = fail_index });
+        if (client.listTools(failing.allocator())) |tools| {
             try std.testing.expectEqual(@as(usize, 2), tools.len);
             reached_success = true;
             break;
         } else |err| {
+            try std.testing.expect(failing.has_induced_failure);
             try std.testing.expectEqual(error.OutOfMemory, err);
             mock.transport.close(io);
         }
@@ -893,7 +895,6 @@ test "Client readerLoop OOM during parseFromSlice fails pending calls immediatel
     try std.testing.expect(elapsed_ms < 5_000);
 }
 
-<<<<<<< HEAD
 test "Client listTools rejects length-2 cursor cycle, enforces page cap, and rejects deeply nested inputSchema" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

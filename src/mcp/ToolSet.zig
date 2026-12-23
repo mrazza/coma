@@ -206,7 +206,7 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
         }
         for (connected.items) |srv| {
             for (srv.tools) |tool_def| {
-                const sanitized_raw = try sanitizeToolName(arena.allocator(), tool_def.name);
+                const sanitized_raw = try sanitizeToolName(handshake_arena.allocator(), tool_def.name);
                 const gop = try raw_counts.getOrPut(allocator, sanitized_raw);
                 if (!gop.found_existing) gop.value_ptr.* = 0;
                 gop.value_ptr.* += 1;
@@ -247,6 +247,7 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
             }
 
             const descriptor = try schema.convertInputSchema(
+                handshake_arena.allocator(),
                 arena_alloc,
                 resolved_name,
                 tool_def.description orelse "",

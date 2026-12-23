@@ -71,8 +71,11 @@ pub const TurnResult = struct {
 /// The data chunk representing incremental updates in a streaming Agent turn.
 pub const StreamingChunk = union(enum) {
     /// An incremental update chunk from the streaming LLM response.
+    /// Slices inside `model_chunk` are transient and valid only for the duration of the callback.
     model_chunk: llm.types.StreamingChunk,
     /// The outcome/result of executing a tool.
+    /// Slices inside `tool_result` borrow from the caller-provided turn `arena` passed to
+    /// `Session.executeTurnStreaming` and remain valid until that arena is reset or deinited.
     tool_result: llm.types.ToolResult,
 };
 
