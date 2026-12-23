@@ -16,6 +16,10 @@ const JsonRpcReader = @This();
 pub const Options = struct {
     /// Maximum allowed message size in bytes (both newline-delimited lines and `Content-Length` bodies).
     max_message_bytes: usize = 16 * 1024 * 1024,
+    /// Maximum number of header lines permitted before the blank line separator.
+    max_header_lines: usize = 64,
+    /// Maximum cumulative header bytes permitted before the blank line separator.
+    max_header_bytes: usize = 64 * 1024,
     /// Whether to recognize LSP-style `Content-Length:` header framing.
     /// Set to `false` for transports whose spec is strictly newline-delimited (e.g. MCP stdio).
     allow_headers: bool = true,
@@ -52,6 +56,8 @@ pub fn deinit(self: *JsonRpcReader) void {
 /// allocated with `self.allocator`.
 ///
 /// The returned slice must be freed by the caller.
+/// Note: returning `error.MessageTooLarge` leaves stream framing unaligned (the remainder of
+/// the oversized line/headers/body is not drained); callers must abort or close the stream.
 pub fn readRawMessage(self: *JsonRpcReader) ![]const u8 {
     return self.readRawMessageAlloc(self.allocator);
 }
@@ -60,6 +66,8 @@ pub fn readRawMessage(self: *JsonRpcReader) ![]const u8 {
 /// allocated with `allocator`.
 ///
 /// The returned slice must be freed by the caller using `allocator`.
+/// Note: returning `error.MessageTooLarge` leaves stream framing unaligned; callers must abort
+/// or close the stream.
 pub fn readRawMessageAlloc(self: *JsonRpcReader, allocator: Allocator) ![]u8 {
     return allocator.dupe(u8, try self.readRawMessageInternal());
 }
@@ -67,6 +75,8 @@ pub fn readRawMessageAlloc(self: *JsonRpcReader, allocator: Allocator) ![]u8 {
 /// Reads the next JSON-RPC message from the stream and parses it as an ObjectType.
 ///
 /// The returned `Parsed(ObjectType)` must be deinitialized when no longer needed by calling `deinit()`.
+/// Note: returning `error.MessageTooLarge` leaves stream framing unaligned; callers must abort
+/// or close the stream.
 pub fn readJsonObject(self: *JsonRpcReader, ObjectType: type) !std.json.Parsed(ObjectType) {
     const raw = try self.readRawMessageInternal();
     return try std.json.parseFromSlice(ObjectType, self.allocator, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
@@ -77,12 +87,16 @@ pub fn readJsonObject(self: *JsonRpcReader, ObjectType: type) !std.json.Parsed(O
 ///
 /// Syntax errors return `std.json.ParseError`, while invalid envelopes return
 /// `types.ParseMessageError` (`InvalidJsonRpcVersion` or `InvalidMessage`).
+/// Note: returning `error.MessageTooLarge` leaves stream framing unaligned; callers must abort
+/// or close the stream.
 /// The caller must release the returned `ParsedMessage` by calling `deinit()`.
 pub fn readMessage(self: *JsonRpcReader) !types.ParsedMessage {
     return self.readMessageAlloc(self.allocator);
 }
 
 /// Same as `readMessage`, allocating the parsed JSON value tree using `allocator`.
+/// Note: returning `error.MessageTooLarge` leaves stream framing unaligned; callers must abort
+/// or close the stream.
 pub fn readMessageAlloc(self: *JsonRpcReader, allocator: Allocator) !types.ParsedMessage {
     const raw = try self.readRawMessageInternal();
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .allocate = .alloc_always });
@@ -130,12 +144,21 @@ fn readRawMessageInternal(self: *JsonRpcReader) ![]const u8 {
         const content_length = try std.fmt.parseInt(usize, parts, 10);
         if (content_length > self.options.max_message_bytes) return error.MessageTooLarge;
 
+        var header_lines: usize = 1;
+        var header_bytes: usize = line.len;
+        if (header_bytes > self.options.max_header_bytes) return error.MessageTooLarge;
+
         // The protocol specifies that all headers are followed by a blank line.
         // Therefore, we consume all content until a blank line.
         while (true) {
             const expected_empty = try self.streamLine();
             if (expected_empty.len == 0) {
                 break;
+            }
+            header_lines += 1;
+            header_bytes +|= expected_empty.len;
+            if (header_lines > self.options.max_header_lines or header_bytes > self.options.max_header_bytes) {
+                return error.MessageTooLarge;
             }
         }
 
@@ -486,5 +509,29 @@ test "readMessageAlloc with distinct allocator, CRLF headers, size limit, and al
         var reader: JsonRpcReader = .init(std.testing.failing_allocator, &r);
         defer reader.deinit();
         try std.testing.expectError(error.OutOfMemory, reader.readMessage());
+    }
+
+    // 5. Header count and cumulative header byte caps reject excessive headers
+    {
+        const many_headers =
+            "Content-Length: 2\r\n" ++
+            "X-H1: a\r\n" ++
+            "X-H2: b\r\n" ++
+            "X-H3: c\r\n" ++
+            "\r\n{}";
+        var r = std.Io.Reader.fixed(many_headers);
+        var reader: JsonRpcReader = .initWithOptions(allocator, &r, .{ .max_header_lines = 3 });
+        defer reader.deinit();
+        try std.testing.expectError(error.MessageTooLarge, reader.readMessage());
+    }
+    {
+        const bulky_headers =
+            "Content-Length: 2\r\n" ++
+            "X-Pad: 0123456789abcdef0123456789abcdef\r\n" ++
+            "\r\n{}";
+        var r = std.Io.Reader.fixed(bulky_headers);
+        var reader: JsonRpcReader = .initWithOptions(allocator, &r, .{ .max_header_bytes = 32 });
+        defer reader.deinit();
+        try std.testing.expectError(error.MessageTooLarge, reader.readMessage());
     }
 }

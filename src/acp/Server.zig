@@ -91,6 +91,10 @@ pub fn run(self: *Server, acp_config: Config) !void {
             error.EndOfStream => return,
             error.OutOfMemory => return error.OutOfMemory,
             error.ReadFailed => return error.ReadFailed,
+            error.MessageTooLarge => {
+                try self.sendError(&json_rpc_writer, .null, .invalid_request, "Message too large");
+                return error.MessageTooLarge;
+            },
             error.InvalidJsonRpcVersion => {
                 try self.sendError(&json_rpc_writer, .null, .invalid_request, "Invalid JSON-RPC version (must be 2.0)");
                 continue;
@@ -139,13 +143,14 @@ pub fn run(self: *Server, acp_config: Config) !void {
                 try self.handleSessionNew(&json_rpc_writer, req.id, params, acp_config);
             },
             .session_prompt => {
-                errdefer parsed_msg.deinit();
+                var msg_transferred = false;
+                defer if (!msg_transferred) parsed_msg.deinit();
                 const params = (try parseRequestParams(client_api.PromptRequest, arena, req.params)) orelse {
-                    parsed_msg.deinit();
                     try self.sendError(&json_rpc_writer, req.id, .invalid_params, "Invalid session/prompt parameters");
                     continue;
                 };
                 task_group.async(self.io, handleSessionPromptFireAndForget, .{ self, &json_rpc_writer, parsed_msg, req.id, params });
+                msg_transferred = true;
             },
             .unknown => {
                 defer parsed_msg.deinit();
@@ -1180,4 +1185,51 @@ test "Server streaming tool_call delta does not leak rawInput" {
     try std.testing.expect(std.mem.indexOf(u8, output, "\"sessionUpdate\":\"tool_call_update\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "rawInput") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "stopReason") != null);
+}
+
+test "Server invalid session/prompt params with string id preserves id without UAF" {
+    const allocator = std.testing.allocator;
+
+    const input =
+        \\{"jsonrpc":"2.0","id":"prompt-req-1","method":"session/prompt","params":{"bad":123}}
+    ;
+    var reader_buf = std.Io.Reader.fixed(input);
+    var buffer = std.Io.Writer.Allocating.init(allocator);
+    defer buffer.deinit();
+
+    var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+    defer server.deinit();
+
+    try server.run(.{ .provider = undefined, .default_session_config = undefined });
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trim(u8, buffer.written(), "\r\n"), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("prompt-req-1", parsed.value.object.get("id").?.string);
+    try std.testing.expectEqual(@as(i64, -32602), parsed.value.object.get("error").?.object.get("code").?.integer);
+}
+
+test "Server aborts loop on error.MessageTooLarge instead of continuing on desynced stream" {
+    const allocator = std.testing.allocator;
+
+    // Content-Length exceeds default 16 MiB cap; followed by a valid message that MUST NOT be processed.
+    const input =
+        "Content-Length: 20000000\r\n\r\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n";
+    var reader_buf = std.Io.Reader.fixed(input);
+    var buffer = std.Io.Writer.Allocating.init(allocator);
+    defer buffer.deinit();
+
+    var server = Server.init(allocator, std.testing.io, &reader_buf, &buffer.writer);
+    defer server.deinit();
+
+    try std.testing.expectError(error.MessageTooLarge, server.run(.{ .provider = undefined, .default_session_config = undefined }));
+
+    var lines = std.mem.tokenizeScalar(u8, buffer.written(), '\n');
+    const first = lines.next().?;
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, first, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("id").? == .null);
+    try std.testing.expectEqual(@as(i64, -32600), parsed.value.object.get("error").?.object.get("code").?.integer);
+    try std.testing.expectEqualStrings("Message too large", parsed.value.object.get("error").?.object.get("message").?.string);
+    try std.testing.expectEqual(@as(?[]const u8, null), lines.next());
 }
