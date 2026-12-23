@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub const TempFileTracker = @import("TempFileTracker.zig");
+pub const SseReader = @import("SseReader.zig");
 pub const fs = @import("fs.zig");
 pub const json = @import("json.zig");
 pub const json_rpc = @import("json_rpc/root.zig");
