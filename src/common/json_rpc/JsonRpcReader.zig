@@ -13,18 +13,33 @@ const Io = std.Io;
 
 const JsonRpcReader = @This();
 
+pub const Options = struct {
+    /// Maximum allowed message size in bytes (both newline-delimited lines and `Content-Length` bodies).
+    max_message_bytes: usize = 16 * 1024 * 1024,
+    /// Whether to recognize LSP-style `Content-Length:` header framing.
+    /// Set to `false` for transports whose spec is strictly newline-delimited (e.g. MCP stdio).
+    allow_headers: bool = true,
+};
+
 allocator: Allocator,
 reader: *Io.Reader,
 read_buffer: std.Io.Writer.Allocating,
+options: Options,
 
-/// Initializes a new `JsonRpcReader`.
+/// Initializes a new `JsonRpcReader` with default options.
 ///
 /// The returned `JsonRpcReader` must be deinitialized when no longer needed by calling `deinit()`.
 pub fn init(allocator: Allocator, reader: *Io.Reader) JsonRpcReader {
+    return initWithOptions(allocator, reader, .{});
+}
+
+/// Initializes a new `JsonRpcReader` with explicit framing/size options.
+pub fn initWithOptions(allocator: Allocator, reader: *Io.Reader, options: Options) JsonRpcReader {
     return .{
         .allocator = allocator,
         .reader = reader,
         .read_buffer = .init(allocator),
+        .options = options,
     };
 }
 
@@ -82,17 +97,23 @@ pub fn readMessageAlloc(self: *JsonRpcReader, allocator: Allocator) !types.Parse
 
 fn streamLine(self: *JsonRpcReader) ![]const u8 {
     self.read_buffer.clearRetainingCapacity();
-    const line_length = self.reader.streamDelimiter(&self.read_buffer.writer, '\n');
-    if (line_length) |_| {
+    // Allow up to max_message_bytes + 1 (for optional trailing '\r') plus 1 byte to detect delimiter.
+    const limit: Io.Limit = .limited(self.options.max_message_bytes +| 2);
+    _ = self.reader.streamDelimiterLimit(&self.read_buffer.writer, '\n', limit) catch |err| switch (err) {
+        error.StreamTooLong => return error.MessageTooLarge,
+        error.WriteFailed => return error.OutOfMemory,
+        error.ReadFailed => return error.ReadFailed,
+    };
+    if (self.reader.seek < self.reader.end) {
         self.reader.toss(1);
-    } else |err| switch (err) {
-        error.EndOfStream => if (self.read_buffer.written().len == 0) return err, // Expected if there are no more messages in the stream.
-        else => return err,
+    } else if (self.read_buffer.written().len == 0) {
+        return error.EndOfStream;
     }
     var line = self.read_buffer.written();
     if (line.len > 0 and line[line.len - 1] == '\r') {
         line = line[0 .. line.len - 1];
     }
+    if (line.len > self.options.max_message_bytes) return error.MessageTooLarge;
     return line;
 }
 
@@ -104,9 +125,10 @@ fn readRawMessageInternal(self: *JsonRpcReader) ![]const u8 {
     // TODO: We assume that the first header (in LSP-style JSON-RPC) is "Content-Length".
     // This may not always be true. "Content-Type" is another common header and the
     // spec does not specify ordering.
-    if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
-        const parts = std.mem.trim(u8, line["Content-Length:".len..], " ");
+    if (self.options.allow_headers and std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+        const parts = std.mem.trim(u8, line["Content-Length:".len..], " \t");
         const content_length = try std.fmt.parseInt(usize, parts, 10);
+        if (content_length > self.options.max_message_bytes) return error.MessageTooLarge;
 
         // The protocol specifies that all headers are followed by a blank line.
         // Therefore, we consume all content until a blank line.
@@ -118,7 +140,11 @@ fn readRawMessageInternal(self: *JsonRpcReader) ![]const u8 {
         }
 
         self.read_buffer.clearRetainingCapacity();
-        try self.reader.streamExact(&self.read_buffer.writer, content_length);
+        self.reader.streamExact(&self.read_buffer.writer, content_length) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            error.ReadFailed => return error.ReadFailed,
+            error.EndOfStream => return error.EndOfStream,
+        };
         return self.read_buffer.written();
     } else {
         return line;
@@ -402,4 +428,63 @@ test "readMessage classifies valid messages and distinguishes syntax vs envelope
 
     // 7. EOF
     try std.testing.expectError(error.EndOfStream, reader.readMessage());
+}
+
+test "readMessageAlloc with distinct allocator, CRLF headers, size limit, and allow_headers=false" {
+    const allocator = std.testing.allocator;
+
+    // 1. Distinct allocator + CRLF + tab whitespace + extra Content-Type header
+    {
+        const input =
+            "Content-Length:\t46\r\n" ++
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n" ++
+            "\r\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}";
+        var reader_buf: [512]u8 = undefined;
+        var reader_fba = std.heap.FixedBufferAllocator.init(&reader_buf);
+
+        var r = std.Io.Reader.fixed(input);
+        var reader: JsonRpcReader = .init(reader_fba.allocator(), &r);
+        defer reader.deinit();
+
+        const parsed_msg = try reader.readMessageAlloc(allocator);
+        defer parsed_msg.deinit();
+        try std.testing.expect(parsed_msg.message == .request);
+        try std.testing.expect(parsed_msg.message.request.id.eql(.{ .integer = 1 }));
+        try std.testing.expectEqualStrings("initialize", parsed_msg.message.request.method);
+    }
+
+    // 2. max_message_bytes rejects oversized lines and Content-Length bodies
+    {
+        const oversized_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n";
+        var r = std.Io.Reader.fixed(oversized_line);
+        var reader: JsonRpcReader = .initWithOptions(allocator, &r, .{ .max_message_bytes = 16 });
+        defer reader.deinit();
+        try std.testing.expectError(error.MessageTooLarge, reader.readMessage());
+    }
+    {
+        const oversized_header = "Content-Length: 100\r\n\r\n{}";
+        var r = std.Io.Reader.fixed(oversized_header);
+        var reader: JsonRpcReader = .initWithOptions(allocator, &r, .{ .max_message_bytes = 32 });
+        defer reader.deinit();
+        try std.testing.expectError(error.MessageTooLarge, reader.readMessage());
+    }
+
+    // 3. allow_headers = false treats Content-Length as a raw line (syntax error)
+    {
+        const framed = "Content-Length: 46\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}";
+        var r = std.Io.Reader.fixed(framed);
+        var reader: JsonRpcReader = .initWithOptions(allocator, &r, .{ .allow_headers = false });
+        defer reader.deinit();
+        try std.testing.expectError(error.SyntaxError, reader.readMessage());
+    }
+
+    // 4. Buffer OOM maps to error.OutOfMemory (not error.WriteFailed)
+    {
+        const input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n";
+        var r = std.Io.Reader.fixed(input);
+        var reader: JsonRpcReader = .init(std.testing.failing_allocator, &r);
+        defer reader.deinit();
+        try std.testing.expectError(error.OutOfMemory, reader.readMessage());
+    }
 }

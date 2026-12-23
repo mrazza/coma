@@ -32,8 +32,29 @@ pub const RequestId = union(enum) {
     }
 
     pub fn jsonParse(allocator: Allocator, source: anytype, options: std.json.ParseOptions) !RequestId {
-        const json_value = try std.json.innerParse(std.json.Value, allocator, source, options);
-        return jsonParseFromValue(allocator, json_value, options);
+        switch (try source.peekNextTokenType()) {
+            .null, .string, .number => {},
+            else => return error.UnexpectedToken,
+        }
+        const token = try source.nextAllocMax(
+            allocator,
+            options.allocate orelse .alloc_if_needed,
+            options.max_value_len orelse std.json.default_max_value_len,
+        );
+        return switch (token) {
+            .null => .null,
+            .string, .allocated_string => |s| .{ .string = s },
+            .number => |s| .{
+                .integer = std.fmt.parseInt(i64, s, 10) catch return error.UnexpectedToken,
+            },
+            .allocated_number => |s| {
+                defer allocator.free(s);
+                return .{
+                    .integer = std.fmt.parseInt(i64, s, 10) catch return error.UnexpectedToken,
+                };
+            },
+            else => error.UnexpectedToken,
+        };
     }
 
     pub fn jsonParseFromValue(_: Allocator, source: std.json.Value, _: std.json.ParseOptions) !RequestId {
@@ -179,6 +200,10 @@ pub fn parseIncomingMessage(value: std.json.Value) ParseMessageError!IncomingMes
     if (obj.get("method")) |method_val| {
         if (method_val != .string) return error.InvalidMessage;
         const params = obj.get("params");
+        if (params) |p| switch (p) {
+            .object, .array => {},
+            else => return error.InvalidMessage,
+        };
 
         if (obj.get("id")) |id_val| {
             const id = RequestId.jsonParseFromValue(undefined, id_val, .{}) catch return error.InvalidMessage;
@@ -202,33 +227,37 @@ pub fn parseIncomingMessage(value: std.json.Value) ParseMessageError!IncomingMes
     const id_val = obj.get("id") orelse return error.InvalidMessage;
     const id = RequestId.jsonParseFromValue(undefined, id_val, .{}) catch return error.InvalidMessage;
 
-    if (obj.get("error")) |err_val| {
-        if (err_val != .null) {
-            if (err_val != .object) return error.InvalidMessage;
-            const code_val = err_val.object.get("code") orelse return error.InvalidMessage;
-            if (code_val != .integer) return error.InvalidMessage;
-            const msg_val = err_val.object.get("message") orelse return error.InvalidMessage;
-            if (msg_val != .string) return error.InvalidMessage;
-            return .{
-                .response = .{
-                    .id = id,
-                    .payload = .{
-                        .@"error" = .{
-                            .code = code_val.integer,
-                            .message = msg_val.string,
-                            .data = err_val.object.get("data"),
-                        },
-                    },
-                },
-            };
-        }
+    const maybe_result = obj.get("result");
+    const maybe_error = obj.get("error");
+    // Per JSON-RPC 2.0 §5, a response MUST contain either `result` or `error`, never both or neither.
+    if ((maybe_result != null) == (maybe_error != null)) {
+        return error.InvalidMessage;
     }
 
-    const res_val = obj.get("result") orelse return error.InvalidMessage;
+    if (maybe_error) |err_val| {
+        if (err_val != .object) return error.InvalidMessage;
+        const code_val = err_val.object.get("code") orelse return error.InvalidMessage;
+        if (code_val != .integer) return error.InvalidMessage;
+        const msg_val = err_val.object.get("message") orelse return error.InvalidMessage;
+        if (msg_val != .string) return error.InvalidMessage;
+        return .{
+            .response = .{
+                .id = id,
+                .payload = .{
+                    .@"error" = .{
+                        .code = code_val.integer,
+                        .message = msg_val.string,
+                        .data = err_val.object.get("data"),
+                    },
+                },
+            },
+        };
+    }
+
     return .{
         .response = .{
             .id = id,
-            .payload = .{ .result = res_val },
+            .payload = .{ .result = maybe_result.? },
         },
     };
 }
@@ -419,4 +448,44 @@ test "parseIncomingMessage validates jsonrpc version and envelope structure" {
         defer parsed.deinit();
         try std.testing.expectError(error.InvalidMessage, parseIncomingMessage(parsed.value));
     }
+
+    // Valid success response with `"result": null`
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}", .{});
+        defer parsed.deinit();
+        const msg = try parseIncomingMessage(parsed.value);
+        try std.testing.expect(msg == .response);
+        try std.testing.expect(msg.response.payload == .result);
+        try std.testing.expect(msg.response.payload.result == .null);
+    }
+
+    // JSON-RPC 2.0 §5 mutual exclusivity: both result and error, or "error": null with result
+    const invalid_messages = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1,\"error\":{\"code\":-1,\"message\":\"bad\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1,\"error\":null}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":null}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":\"not-an-object\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"message\":\"no code\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"str\",\"message\":\"bad code\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-1}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-1,\"message\":123}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":[1],\"result\":true}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":123}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":42}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":null}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notify\",\"params\":\"bad\"}",
+    };
+
+    for (invalid_messages) |raw| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidMessage, parseIncomingMessage(parsed.value));
+    }
+
+    // RequestId.jsonParse rejects nested invalid container immediately without allocating a tree
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        std.json.parseFromSliceLeaky(RequestId, std.testing.failing_allocator, "{\"nested\":{\"deep\":1}}", .{}),
+    );
 }

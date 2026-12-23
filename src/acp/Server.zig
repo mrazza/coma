@@ -90,6 +90,7 @@ pub fn run(self: *Server, acp_config: Config) !void {
         const parsed_msg = json_rpc_reader.readMessage() catch |err| switch (err) {
             error.EndOfStream => return,
             error.OutOfMemory => return error.OutOfMemory,
+            error.ReadFailed => return error.ReadFailed,
             error.InvalidJsonRpcVersion => {
                 try self.sendError(&json_rpc_writer, .null, .invalid_request, "Invalid JSON-RPC version (must be 2.0)");
                 continue;
@@ -138,6 +139,7 @@ pub fn run(self: *Server, acp_config: Config) !void {
                 try self.handleSessionNew(&json_rpc_writer, req.id, params, acp_config);
             },
             .session_prompt => {
+                errdefer parsed_msg.deinit();
                 const params = (try parseRequestParams(client_api.PromptRequest, arena, req.params)) orelse {
                     parsed_msg.deinit();
                     try self.sendError(&json_rpc_writer, req.id, .invalid_params, "Invalid session/prompt parameters");
@@ -994,6 +996,7 @@ test "Server JSON-RPC two-stage dispatch: invalid params preserves id, unknown m
         \\{"jsonrpc":"2.0","id":7,"method":"session/new","params":{"cwd":123}}
         \\{"jsonrpc":"2.0","id":8,"method":"unknown/method","params":{}}
         \\{"jsonrpc":"1.0","id":9,"method":"initialize","params":{"protocolVersion":1}}
+        \\{"jsonrpc":"2.0","id":null,"method":"initialize","params":{"protocolVersion":1}}
         \\{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}
         \\{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":1}}
     ;
@@ -1026,15 +1029,26 @@ test "Server JSON-RPC two-stage dispatch: invalid params preserves id, unknown m
         try std.testing.expectEqual(@as(i64, -32601), parsed.value.object.get("error").?.object.get("code").?.integer);
     }
 
-    // 3. Wrong jsonrpc version -> -32600
+    // 3. Wrong jsonrpc version -> -32600 with id=null
     {
         const line = lines.next().?;
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
         defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("id").? == .null);
         try std.testing.expectEqual(@as(i64, -32600), parsed.value.object.get("error").?.object.get("code").?.integer);
     }
 
-    // 4. Notification produced NO output; next line is id=10 initialize response
+    // 4. Null request ID -> -32600 Missing request ID with id=null
+    {
+        const line = lines.next().?;
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("id").? == .null);
+        try std.testing.expectEqual(@as(i64, -32600), parsed.value.object.get("error").?.object.get("code").?.integer);
+        try std.testing.expectEqualStrings("Missing request ID", parsed.value.object.get("error").?.object.get("message").?.string);
+    }
+
+    // 5. Notification produced NO output; next line is id=10 initialize response
     {
         const line = lines.next().?;
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
