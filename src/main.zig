@@ -190,6 +190,7 @@ pub fn main(init: std.process.Init) !void {
     const session_config: types.SessionConfig = .{
         .model = selected_model,
         .tools = &tools,
+        .mcp_options = .{ .http_client = &http_client },
         .system_prompt = "You're a helpful agent. The user can ask you questions and you can use your tools to answer them. When receiving a new request from the user, plan out how you will address the request and document the steps on your Todo list. Keep the todo list updated as you progress and remove completed todo steps if they are no longer relevant.",
         .system_environment = .{ .environ_map = init.environ_map },
     };
