@@ -2,7 +2,6 @@
 //! and manages tool naming, collision detection, and subprocess environment filtering.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const llm = @import("llm");
 const mcp = @import("mcp");
 const testing = @import("testing");
@@ -104,6 +103,43 @@ const ConnectedServer = struct {
     tools: []const protocol.McpToolDef,
 };
 
+const TransportSpec = struct {
+    name: []const u8,
+    transport: *Transport,
+};
+
+fn connectTransport(
+    allocator: Allocator,
+    io: Io,
+    name: []const u8,
+    transport: *Transport,
+    client_options: Client.Options,
+    handshake_arena: Allocator,
+    clients: *std.ArrayList(*Client),
+) InitError!ConnectedServer {
+    const client = try Client.init(allocator, io, transport, client_options);
+    clients.append(allocator, client) catch |err| {
+        client.deinit();
+        return err;
+    };
+
+    const init_res = try client.initialize(handshake_arena);
+    const advertises_tools = switch (init_res.capabilities) {
+        .object => |obj| if (obj.get("tools")) |t| t == .object else false,
+        else => false,
+    };
+    const listed_tools: []const protocol.McpToolDef = if (advertises_tools)
+        try client.listTools(handshake_arena)
+    else
+        &.{};
+
+    return .{
+        .name = name,
+        .client = client,
+        .tools = listed_tools,
+    };
+}
+
 fn connectServer(
     allocator: Allocator,
     io: Io,
@@ -127,27 +163,77 @@ fn connectServer(
         return err;
     };
 
-    const client = try Client.init(allocator, io, transport, client_options);
-    clients.append(allocator, client) catch |err| {
-        client.deinit();
+    return connectTransport(allocator, io, spec.name, transport, client_options, handshake_arena, clients);
+}
+
+/// Initializes an `McpToolSet` from pre-constructed transports, taking ownership of every
+/// transport in `specs` (all transports are deinited on failure or `McpToolSet.deinit`).
+fn initFromTransports(
+    allocator: Allocator,
+    io: Io,
+    specs: []const TransportSpec,
+    options: Options,
+) InitError!McpToolSet {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+
+    var handshake_arena = std.heap.ArenaAllocator.init(allocator);
+    defer handshake_arena.deinit();
+
+    var transports: std.ArrayList(*Transport) = .empty;
+    var clients: std.ArrayList(*Client) = .empty;
+    var connected: std.ArrayList(ConnectedServer) = .empty;
+    defer connected.deinit(allocator);
+
+    errdefer {
+        for (clients.items) |c| {
+            c.deinit();
+        }
+        clients.deinit(allocator);
+
+        for (transports.items) |t| {
+            t.deinit(io);
+        }
+        transports.deinit(allocator);
+    }
+
+    transports.ensureTotalCapacity(allocator, specs.len) catch |err| {
+        for (specs) |spec| spec.transport.deinit(io);
         return err;
     };
+    for (specs) |spec| {
+        transports.appendAssumeCapacity(spec.transport);
+    }
 
-    const init_res = try client.initialize(handshake_arena);
-    const advertises_tools = switch (init_res.capabilities) {
-        .object => |obj| if (obj.get("tools")) |t| t == .object else false,
-        else => false,
-    };
-    const listed_tools: []const protocol.McpToolDef = if (advertises_tools)
-        try client.listTools(handshake_arena)
-    else
-        &.{};
+    for (specs) |spec| {
+        const conn = connectTransport(
+            allocator,
+            io,
+            spec.name,
+            spec.transport,
+            options.client_options,
+            handshake_arena.allocator(),
+            &clients,
+        ) catch |err| {
+            if (err != error.OutOfMemory and err != error.Canceled) {
+                std.log.warn("Failed to initialize MCP server '{s}': {s}", .{ spec.name, @errorName(err) });
+            }
+            return err;
+        };
 
-    return .{
-        .name = spec.name,
-        .client = client,
-        .tools = listed_tools,
-    };
+        try connected.append(allocator, conn);
+    }
+
+    return buildFromConnected(
+        allocator,
+        io,
+        &arena,
+        handshake_arena.allocator(),
+        &transports,
+        &clients,
+        connected.items,
+        options,
+    );
 }
 
 /// Spawns MCP servers, initializes connections, lists tools, converts schemas,
@@ -195,6 +281,28 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
         try connected.append(allocator, conn);
     }
 
+    return buildFromConnected(
+        allocator,
+        io,
+        &arena,
+        handshake_arena.allocator(),
+        &transports,
+        &clients,
+        connected.items,
+        options,
+    );
+}
+
+fn buildFromConnected(
+    allocator: Allocator,
+    io: Io,
+    arena: *std.heap.ArenaAllocator,
+    handshake_alloc: Allocator,
+    transports: *std.ArrayList(*Transport),
+    clients: *std.ArrayList(*Client),
+    connected: []const ConnectedServer,
+    options: Options,
+) InitError!McpToolSet {
     // Count sanitized raw names when using `.prefix_on_collision` so collisions
     // across servers or against `options.reserved_names` are detected before resolving.
     var raw_counts: std.StringHashMapUnmanaged(usize) = .empty;
@@ -206,9 +314,9 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
             if (!gop.found_existing) gop.value_ptr.* = 0;
             gop.value_ptr.* += 1;
         }
-        for (connected.items) |srv| {
+        for (connected) |srv| {
             for (srv.tools) |tool_def| {
-                const sanitized_raw = try sanitizeToolName(handshake_arena.allocator(), tool_def.name);
+                const sanitized_raw = try sanitizeToolName(handshake_alloc, tool_def.name);
                 const gop = try raw_counts.getOrPut(allocator, sanitized_raw);
                 if (!gop.found_existing) gop.value_ptr.* = 0;
                 gop.value_ptr.* += 1;
@@ -228,7 +336,7 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
 
     const arena_alloc = arena.allocator();
 
-    for (connected.items) |srv| {
+    for (connected) |srv| {
         for (srv.tools) |tool_def| {
             const resolved_name = switch (options.naming_policy) {
                 .prefix_server => try makePrefixedName(arena_alloc, srv.name, tool_def.name),
@@ -249,7 +357,7 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
             }
 
             const descriptor = try schema.convertInputSchema(
-                handshake_arena.allocator(),
+                handshake_alloc,
                 arena_alloc,
                 resolved_name,
                 tool_def.description orelse "",
@@ -274,7 +382,7 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
     return .{
         .allocator = allocator,
         .io = io,
-        .arena = arena,
+        .arena = arena.*,
         .transports = owned_transports,
         .clients = owned_clients,
         .tool_ptrs = owned_tool_ptrs,
@@ -344,37 +452,78 @@ test {
     std.testing.refAllDecls(McpTool);
 }
 
-const mock_mcp_script =
-    \\while IFS= read -r line; do
-    \\  case "$line" in
-    \\    *'"method":"initialize"'*)
-    \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-    \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"sh-mock","version":"1.0"}}}\n' "$id"
-    \\      ;;
-    \\    *'"method":"notifications/initialized"'*)
-    \\      ;;
-    \\    *'"method":"tools/list"'*)
-    \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-    \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo.v1","description":"Echo tool","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}},"required":["msg"]}},{"name":"fail_tool","description":"Fails","inputSchema":{"type":"object"}},{"name":"rpc_err_tool","description":"RPC error","inputSchema":{"type":"object"}}]}}\n' "$id"
-    \\      ;;
-    \\    *'"method":"tools/call"'*)
-    \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-    \\      case "$line" in
-    \\        *'"name":"echo.v1"'*)
-    \\          cwd_now=$(pwd -P)
-    \\          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"env=%s cwd=%s"}]}}\n' "$id" "${MOCK_ENV:-unset}" "$cwd_now"
-    \\          ;;
-    \\        *'"name":"fail_tool"'*)
-    \\          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"bad input"}],"isError":true}}\n' "$id"
-    \\          ;;
-    \\        *'"name":"rpc_err_tool"'*)
-    \\          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Invalid params from server"}}\n' "$id"
-    \\          ;;
-    \\      esac
-    \\      ;;
-    \\  esac
-    \\done
-;
+const OwnedMockTransport = struct {
+    allocator: Allocator,
+    mock: mcp.testing.MockTransport,
+    transport: Transport,
+    init_response: ?[]const u8 = null,
+    tools_response: ?[]const u8 = null,
+
+    const vtable: Transport.VTable = .{
+        .send = sendImpl,
+        .receive = receiveImpl,
+        .close = closeImpl,
+        .deinit = deinitImpl,
+    };
+
+    const Config = struct {
+        init_response: ?[]const u8 = null,
+        tools_response: ?[]const u8 = null,
+    };
+
+    fn create(allocator: Allocator, io: Io, config: Config) !*OwnedMockTransport {
+        const self = try allocator.create(OwnedMockTransport);
+        self.* = .{
+            .allocator = allocator,
+            .mock = mcp.testing.MockTransport.init(allocator, io),
+            .transport = .{ .vtable = &vtable },
+            .init_response = config.init_response,
+            .tools_response = config.tools_response,
+        };
+        return self;
+    }
+
+    fn sendImpl(t: *Transport, io: Io, payload: Transport.JsonPayload) Transport.Error!void {
+        const self: *OwnedMockTransport = @fieldParentPtr("transport", t);
+        try self.mock.transport.vtable.send(&self.mock.transport, io, payload);
+
+        const last_sent = blk: {
+            self.mock.mutex.lockUncancelable(io);
+            defer self.mock.mutex.unlock(io);
+            break :blk if (self.mock.sent.items.len > 0)
+                self.mock.sent.items[self.mock.sent.items.len - 1]
+            else
+                return;
+        };
+
+        if (std.mem.indexOf(u8, last_sent, "\"method\":\"initialize\"") != null) {
+            if (self.init_response) |resp| {
+                self.mock.pushIncoming(io, resp) catch return error.OutOfMemory;
+            }
+        } else if (std.mem.indexOf(u8, last_sent, "\"method\":\"tools/list\"") != null) {
+            if (self.tools_response) |resp| {
+                self.mock.pushIncoming(io, resp) catch return error.OutOfMemory;
+            }
+        }
+    }
+
+    fn receiveImpl(t: *Transport, arena: Allocator) Transport.Error!@import("common").json_rpc.IncomingMessage {
+        const self: *OwnedMockTransport = @fieldParentPtr("transport", t);
+        return self.mock.transport.receive(arena);
+    }
+
+    fn closeImpl(t: *Transport, io: Io) void {
+        const self: *OwnedMockTransport = @fieldParentPtr("transport", t);
+        self.mock.transport.close(io);
+    }
+
+    fn deinitImpl(t: *Transport, io: Io) void {
+        const self: *OwnedMockTransport = @fieldParentPtr("transport", t);
+        const alloc = self.allocator;
+        self.mock.transport.deinit(io);
+        alloc.destroy(self);
+    }
+};
 
 test "filterBaseEnvironMap preserves allowlisted vars and strips host secrets" {
     const allocator = std.testing.allocator;
@@ -400,8 +549,6 @@ test "filterBaseEnvironMap preserves allowlisted vars and strips host secrets" {
 }
 
 test "McpToolSet subprocess integration: env, cwd, naming policy, sanitization, execution, and error formatting" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -412,8 +559,8 @@ test "McpToolSet subprocess integration: env, cwd, naming policy, sanitization, 
 
     var tool_set = try McpToolSet.init(allocator, io, &.{.{
         .name = "my.srv",
-        .command = "sh",
-        .args = &.{ "-c", mock_mcp_script },
+        .command = testing.helper_exe.path(),
+        .args = &.{ "mcp-mock", "standard" },
         .env = &.{.{ .name = "MOCK_ENV", .value = "hello_mcp" }},
         .cwd = tmp_path,
         .stderr = .ignore,
@@ -486,45 +633,20 @@ test "McpToolSet subprocess integration: env, cwd, naming policy, sanitization, 
 }
 
 test "McpToolSet naming policies (.raw, .prefix_on_collision) and DuplicateToolName rejection" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    const single_tool_script =
-        \\while IFS= read -r line; do
-        \\  case "$line" in
-        \\    *'"method":"initialize"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}\n' "$id"
-        \\      ;;
-        \\    *'"method":"tools/list"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"shared","inputSchema":{"type":"object"}},{"name":"unique","inputSchema":{"type":"object"}}]}}\n' "$id"
-        \\      ;;
-        \\  esac
-        \\done
-    ;
-    const second_tool_script =
-        \\while IFS= read -r line; do
-        \\  case "$line" in
-        \\    *'"method":"initialize"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}\n' "$id"
-        \\      ;;
-        \\    *'"method":"tools/list"'*)
-        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"shared","inputSchema":{"type":"object"}},{"name":"shell","inputSchema":{"type":"object"}}]}}\n' "$id"
-        \\      ;;
-        \\  esac
-        \\done
-    ;
+    const init_ok = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}}}}";
+    const s1_tools = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"shared\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"unique\",\"inputSchema\":{\"type\":\"object\"}}]}}";
+    const s2_tools = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"shared\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"shell\",\"inputSchema\":{\"type\":\"object\"}}]}}";
 
     // 1. `.prefix_on_collision` prefixes both sibling collisions (`shared`) and `reserved_names` collisions (`shell`)
     {
-        var ts = try McpToolSet.init(allocator, io, &.{
-            .{ .name = "s1", .command = "sh", .args = &.{ "-c", single_tool_script }, .stderr = .ignore },
-            .{ .name = "s2", .command = "sh", .args = &.{ "-c", second_tool_script }, .stderr = .ignore },
+        const t1 = try OwnedMockTransport.create(allocator, io, .{ .init_response = init_ok, .tools_response = s1_tools });
+        const t2 = try OwnedMockTransport.create(allocator, io, .{ .init_response = init_ok, .tools_response = s2_tools });
+        var ts = try initFromTransports(allocator, io, &.{
+            .{ .name = "s1", .transport = &t1.transport },
+            .{ .name = "s2", .transport = &t2.transport },
         }, .{
             .naming_policy = .prefix_on_collision,
             .reserved_names = &.{"shell"},
@@ -540,39 +662,44 @@ test "McpToolSet naming policies (.raw, .prefix_on_collision) and DuplicateToolN
     }
 
     // 2. `.raw` rejects duplicate names across servers
-    try std.testing.expectError(error.DuplicateToolName, McpToolSet.init(allocator, io, &.{
-        .{ .name = "s1", .command = "sh", .args = &.{ "-c", single_tool_script }, .stderr = .ignore },
-        .{ .name = "s2", .command = "sh", .args = &.{ "-c", second_tool_script }, .stderr = .ignore },
-    }, .{
-        .naming_policy = .raw,
-    }));
+    {
+        const t1 = try OwnedMockTransport.create(allocator, io, .{ .init_response = init_ok, .tools_response = s1_tools });
+        const t2 = try OwnedMockTransport.create(allocator, io, .{ .init_response = init_ok, .tools_response = s2_tools });
+        try std.testing.expectError(error.DuplicateToolName, initFromTransports(allocator, io, &.{
+            .{ .name = "s1", .transport = &t1.transport },
+            .{ .name = "s2", .transport = &t2.transport },
+        }, .{
+            .naming_policy = .raw,
+        }));
+    }
 
     // 3. `.raw` rejects collision against `reserved_names`
-    try std.testing.expectError(error.DuplicateToolName, McpToolSet.init(allocator, io, &.{
-        .{ .name = "s2", .command = "sh", .args = &.{ "-c", second_tool_script }, .stderr = .ignore },
-    }, .{
-        .naming_policy = .raw,
-        .reserved_names = &.{"shell"},
-    }));
+    {
+        const t2 = try OwnedMockTransport.create(allocator, io, .{ .init_response = init_ok, .tools_response = s2_tools });
+        try std.testing.expectError(error.DuplicateToolName, initFromTransports(allocator, io, &.{
+            .{ .name = "s2", .transport = &t2.transport },
+        }, .{
+            .naming_policy = .raw,
+            .reserved_names = &.{"shell"},
+        }));
+    }
 }
 
 test "McpToolSet fail-fast cleanup on second server failure and value-move pointer stability" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
     // 1. First server succeeds, second server fails spawn -> first server cleaned up with zero leaks.
     try std.testing.expectError(error.FileNotFound, McpToolSet.init(allocator, io, &.{
-        .{ .name = "ok", .command = "sh", .args = &.{ "-c", mock_mcp_script }, .stderr = .ignore },
+        .{ .name = "ok", .command = testing.helper_exe.path(), .args = &.{ "mcp-mock", "standard" }, .stderr = .ignore },
         .{ .name = "bad", .command = "/nonexistent/mcp/binary", .stderr = .ignore },
     }, .{}));
 
     // 2. Moving McpToolSet by value preserves *McpTool and *Client pointer stability.
     var original = try McpToolSet.init(allocator, io, &.{.{
         .name = "srv",
-        .command = "sh",
-        .args = &.{ "-c", mock_mcp_script },
+        .command = testing.helper_exe.path(),
+        .args = &.{ "mcp-mock", "standard" },
         .stderr = .ignore,
     }}, .{});
     var moved = original;
@@ -618,33 +745,18 @@ test "sanitizeToolName handles invalid start chars, special chars, and 64-char l
 }
 
 test "McpToolSet.init skips tools/list when server does not advertise capabilities.tools and returns error on broken server" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
     // 1. Server advertising only resources (would fail with -32601 if tools/list were called)
     {
-        const script =
-            \\while IFS= read -r line; do
-            \\  case "$line" in
-            \\    *'"method":"initialize"'*)
-            \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-            \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"resources":{}}}}\n' "$id"
-            \\      ;;
-            \\    *'"method":"tools/list"'*)
-            \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-            \\      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"
-            \\      ;;
-            \\  esac
-            \\done
-        ;
-        var ts = try McpToolSet.init(allocator, io, &.{.{
-            .name = "resources_only",
-            .command = "sh",
-            .args = &.{ "-c", script },
-            .stderr = .ignore,
-        }}, .{});
+        const t = try OwnedMockTransport.create(allocator, io, .{
+            .init_response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"resources\":{}}}}",
+            .tools_response = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}",
+        });
+        var ts = try initFromTransports(allocator, io, &.{
+            .{ .name = "resources_only", .transport = &t.transport },
+        }, .{});
         defer ts.deinit();
 
         try std.testing.expectEqual(@as(usize, 0), ts.tools().len);
@@ -652,12 +764,11 @@ test "McpToolSet.init skips tools/list when server does not advertise capabiliti
 
     // 2. Failing server returns TransportClosed cleanly
     {
-        const res = McpToolSet.init(allocator, io, &.{.{
-            .name = "broken_srv",
-            .command = "sh",
-            .args = &.{ "-c", "exit 1" },
-            .stderr = .ignore,
-        }}, .{});
+        const t = try OwnedMockTransport.create(allocator, io, .{});
+        t.transport.close(io);
+        const res = initFromTransports(allocator, io, &.{
+            .{ .name = "broken_srv", .transport = &t.transport },
+        }, .{});
         try std.testing.expectError(error.TransportClosed, res);
     }
 }

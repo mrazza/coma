@@ -325,28 +325,34 @@ fn deinitImpl(transport: *Transport, io: Io) void {
     self.deinit(io);
 }
 
+fn testHelperExe() []const u8 {
+    const opts = @import("test_options");
+    return comptime if (std.fs.path.isAbsolute(opts.test_helper_exe))
+        opts.test_helper_exe
+    else
+        opts.build_root ++ std.fs.path.sep_str ++ opts.test_helper_exe;
+}
+
 test "StdioTransport rejects invalid env var name" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
     try std.testing.expectError(error.InvalidEnvVarName, StdioTransport.init(allocator, io, .{
-        .command = "sh",
-        .args = &.{ "-c", "exit 0" },
+        .command = testHelperExe(),
+        .args = &.{ "exit", "0" },
         .env = &.{.{ .name = "BAD=KEY", .value = "1" }},
         .stderr = .ignore,
     }));
 
     try std.testing.expectError(error.InvalidEnvVarName, StdioTransport.init(allocator, io, .{
-        .command = "sh",
-        .args = &.{ "-c", "exit 0" },
+        .command = testHelperExe(),
+        .args = &.{ "exit", "0" },
         .env = &.{.{ .name = "", .value = "1" }},
         .stderr = .ignore,
     }));
 }
 
 test "StdioTransport env inheritance, overrides, cwd, and clean EOF shutdown" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -360,16 +366,9 @@ test "StdioTransport env inheritance, overrides, cwd, and clean EOF shutdown" {
     try base_map.put("BASE_ONLY", "from_base");
     try base_map.put("OVERRIDE_ME", "old");
 
-    const script =
-        \\IFS= read -r line || exit 0
-        \\cwd_now=$(pwd -P)
-        \\printf 'not valid json\n'
-        \\printf '{"jsonrpc":"2.0","id":1,"result":{"base":"%s","ovr":"%s","cwd":"%s","echo":%s}}\n' "$BASE_ONLY" "$OVERRIDE_ME" "$cwd_now" "$line"
-    ;
-
     const transport = try StdioTransport.init(allocator, io, .{
-        .command = "sh",
-        .args = &.{ "-c", script },
+        .command = testHelperExe(),
+        .args = &.{"stdio-echo"},
         .env = &.{.{ .name = "OVERRIDE_ME", .value = "new" }},
         .cwd = tmp_path,
         .base_environ_map = &base_map,
@@ -405,14 +404,12 @@ test "StdioTransport env inheritance, overrides, cwd, and clean EOF shutdown" {
 }
 
 test "StdioTransport forced kill on hung subprocess leaves no leaked child or memory" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
     const transport = try StdioTransport.init(allocator, io, .{
-        .command = "sh",
-        .args = &.{ "-c", "sleep 30" },
+        .command = testHelperExe(),
+        .args = &.{ "sleep", "30000" },
         .stderr = .ignore,
     });
     const pid = transport.child.id.?;
@@ -420,10 +417,12 @@ test "StdioTransport forced kill on hung subprocess leaves no leaked child or me
     // Calling close/deinit must terminate and reap the hung subprocess promptly.
     transport.deinit(io);
 
-    // Verify pid is no longer a reapable/live child (waitpid returns ECHILD).
-    var status: if (builtin.link_libc) c_int else i32 = undefined;
-    const rc = std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
-    try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(rc));
+    if (builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+        // Verify pid is no longer a reapable/live child (waitpid returns ECHILD).
+        var status: if (builtin.link_libc) c_int else i32 = undefined;
+        const rc = std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
+        try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(rc));
+    }
 }
 
 test "StdioTransport escalates to SIGKILL on SIGTERM-ignoring subprocess without deadlock" {
@@ -433,8 +432,8 @@ test "StdioTransport escalates to SIGKILL on SIGTERM-ignoring subprocess without
     const io = std.testing.io;
 
     const transport = try StdioTransport.init(allocator, io, .{
-        .command = "sh",
-        .args = &.{ "-c", "trap '' TERM; exec sleep 30" },
+        .command = testHelperExe(),
+        .args = &.{"ignore-term"},
         .stderr = .ignore,
     });
     const pid = transport.child.id.?;
@@ -453,8 +452,8 @@ test "StdioTransport close unblocks concurrent send on full pipe to SIGTERM-igno
     const io = std.testing.io;
 
     const transport = try StdioTransport.init(allocator, io, .{
-        .command = "sh",
-        .args = &.{ "-c", "trap '' TERM; while true; do sleep 1; done" },
+        .command = testHelperExe(),
+        .args = &.{"ignore-term"},
         .stderr = .ignore,
     });
     defer transport.deinit(io);
@@ -491,16 +490,14 @@ test "StdioTransport close unblocks concurrent send on full pipe to SIGTERM-igno
 }
 
 test "StdioTransport rejects Content-Length headers and oversized lines" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
     // 1. Content-Length header framing is rejected as InvalidMessage (newline-only MCP stdio)
     {
         const transport = try StdioTransport.init(allocator, io, .{
-            .command = "sh",
-            .args = &.{ "-c", "printf 'Content-Length: 2\\r\\n\\r\\n{}'" },
+            .command = testHelperExe(),
+            .args = &.{ "raw", "content-length" },
             .stderr = .ignore,
         });
         defer transport.deinit(io);
@@ -510,8 +507,8 @@ test "StdioTransport rejects Content-Length headers and oversized lines" {
     // 2. Oversized line returns ReceiveFailed
     {
         const transport = try StdioTransport.init(allocator, io, .{
-            .command = "sh",
-            .args = &.{ "-c", "printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0123456789abcdef0123456789abcdef\"}\\n'" },
+            .command = testHelperExe(),
+            .args = &.{ "raw", "oversized" },
             .stderr = .ignore,
         });
         defer transport.deinit(io);
@@ -521,14 +518,12 @@ test "StdioTransport rejects Content-Length headers and oversized lines" {
 }
 
 test "StdioTransport send returns TransportClosed after subprocess exits" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
     const transport = try StdioTransport.init(allocator, io, .{
-        .command = "sh",
-        .args = &.{ "-c", "exit 0" },
+        .command = testHelperExe(),
+        .args = &.{ "exit", "0" },
         .stderr = .ignore,
     });
     defer transport.deinit(io);

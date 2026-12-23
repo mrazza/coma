@@ -267,12 +267,27 @@ fn createTestSuites(
         .optimize = optimize,
     });
 
+    const test_helper = b.addExecutable(.{
+        .name = "test_helper",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/testing/test_helper.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const build_root_abs = std.Io.Dir.cwd().realPathFileAlloc(b.graph.io, ".", b.allocator) catch @panic("failed to resolve build root");
+    const test_options = b.addOptions();
+    test_options.addOption([]const u8, "build_root", build_root_abs);
+    test_options.addOptionPath("test_helper_exe", test_helper.getEmittedBin());
+    const test_options_mod = test_options.createModule();
+
     const testing = b.createModule(.{
         .root_source_file = b.path("src/testing/root.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
             .{ .name = "llm", .module = llm },
+            .{ .name = "test_options", .module = test_options_mod },
         },
     });
 
@@ -294,6 +309,7 @@ fn createTestSuites(
         .imports = &.{
             .{ .name = "common", .module = common },
             .{ .name = "llm", .module = llm },
+            .{ .name = "test_options", .module = test_options_mod },
         },
     });
 
