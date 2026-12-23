@@ -12,7 +12,6 @@ fn toGoogleObjectSchema(
         try arena.alloc(api.Function.Parameters.Property, params.len)
     else
         null;
-    errdefer if (properties) |p| arena.free(p);
 
     var required_count: usize = 0;
     for (params) |param| {
@@ -24,7 +23,6 @@ fn toGoogleObjectSchema(
     var required: ?[]const []const u8 = null;
     if (required_count > 0) {
         const req_list = try arena.alloc([]const u8, required_count);
-        errdefer arena.free(req_list);
         var req_idx: usize = 0;
         for (params) |param| {
             if (param.required) {
@@ -53,6 +51,9 @@ fn toGoogleObjectSchema(
 }
 
 /// Converts a generic `llm.types.Tool.Param.Type` into a Gemini API-specific `api.Function.Parameters.Schema`.
+///
+/// Arena contract: all schema slices and child pointers are allocated into `arena` and
+/// are released together when the caller deinits `arena`.
 pub fn toGoogleSchema(
     arena: Allocator,
     param_type: llm.types.Tool.Param.Type,
@@ -65,7 +66,6 @@ pub fn toGoogleSchema(
         .enumeration => |values| .{ .kind = .{ .string = values } },
         .array => |inner| blk: {
             const items = try arena.create(api.Function.Parameters.Schema);
-            errdefer arena.destroy(items);
             items.* = try toGoogleSchema(arena, inner.*);
             break :blk .{ .kind = .{ .array = items } };
         },
@@ -76,6 +76,8 @@ pub fn toGoogleSchema(
 }
 
 /// Converts a generic `llm.types.Tool` into a Gemini API-specific `api.Tool`.
+///
+/// Arena contract: all allocated parameter schemas live in `arena` and are released when `arena` is deinited.
 pub fn toGoogleTool(arena: Allocator, tool: llm.types.Tool) !api.Tool {
     const obj = try toGoogleObjectSchema(arena, tool.parameters);
 
@@ -552,19 +554,36 @@ test toModels {
 }
 
 test "toGoogleTool OOM" {
+    const allocator = std.testing.allocator;
     const tool = llm.types.Tool{
-        .name = "get_weather",
-        .description = "Get weather",
+        .name = "search",
+        .description = "Nested search",
         .parameters = &.{
             .{
-                .name = "location",
-                .description = "City",
-                .type = .string,
+                .name = "filter",
+                .description = "Filter object",
+                .type = .{ .object = &.{
+                    .{ .name = "tags", .description = "Tags", .type = .{ .array = &.string }, .required = true },
+                    .{ .name = "limit", .description = "Limit", .type = .integer, .required = false },
+                } },
                 .required = true,
             },
         },
     };
-    try std.testing.expectError(error.OutOfMemory, toGoogleTool(std.testing.failing_allocator, tool));
+
+    var fail_idx: usize = 0;
+    while (true) : (fail_idx += 1) {
+        var backing_arena = std.heap.ArenaAllocator.init(allocator);
+        defer backing_arena.deinit();
+        var failing = std.testing.FailingAllocator.init(backing_arena.allocator(), .{ .fail_index = fail_idx });
+
+        _ = toGoogleTool(failing.allocator(), tool) catch |err| {
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        break;
+    }
 }
 
 test "toGoogleStep OOM" {

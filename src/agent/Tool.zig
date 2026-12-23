@@ -111,6 +111,8 @@ pub fn wrapExecute(comptime descriptor: llm.types.Tool, comptime execute_fn: any
 /// `execute_fn` is the function to be called when the tool is executed.
 ///
 /// The function arguments must match the descriptor parameters and be in the same order.
+/// Note that array parameter elements are always non-nullable (`[]const T`, not `[]const ?T`),
+/// matching `llm.types.Tool.Param.Type`.
 /// The function should also take an allocator as an argument which will be used, at least,
 /// to allocate its result. The allocator can be in any position provided the other arguments
 /// are still in the same order as the parameters in the descriptor.
@@ -1812,6 +1814,119 @@ test "execute - complex param runtime error paths" {
         } } },
         .{ .name = "nums", .value = .{ .array = &.{.{ .string = "bad" }} } },
     }));
+
+    // Primitive passed where object is expected.
+    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, io, &session_state, "id", &.{
+        .{ .name = "mode", .value = .{ .string = "a" } },
+        .{ .name = "item", .value = .{ .integer = 42 } },
+        .{ .name = "nums", .value = .{ .array = &.{} } },
+    }));
+
+    // Primitive passed where array is expected.
+    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, io, &session_state, "id", &.{
+        .{ .name = "mode", .value = .{ .string = "a" } },
+        .{ .name = "item", .value = .{ .object = &.{
+            .{ .name = "name", .value = .{ .string = "x" } },
+            .{ .name = "count", .value = .{ .integer = 1 } },
+        } } },
+        .{ .name = "nums", .value = .{ .string = "not-an-array" } },
+    }));
+}
+
+test "makeExecuteFn - rejects empty and duplicate enum definitions" {
+    const empty_enum_desc: llm.types.Tool = .{
+        .name = "empty_enum_tool",
+        .description = "desc",
+        .parameters = &.{
+            .{ .name = "mode", .description = "mode", .type = .{ .enumeration = &.{} }, .required = true },
+        },
+    };
+    const dup_enum_desc: llm.types.Tool = .{
+        .name = "dup_enum_tool",
+        .description = "desc",
+        .parameters = &.{
+            .{ .name = "mode", .description = "mode", .type = .{ .enumeration = &.{ "a", "b", "a" } }, .required = true },
+        },
+    };
+    const Impl = struct {
+        pub fn run(_: []const u8) ![]const u8 {
+            return "";
+        }
+    };
+
+    try std.testing.expectEqual(ValidationError.UnsupportedType, (comptime makeExecuteFn(empty_enum_desc, Impl.run)).err.code);
+    try std.testing.expectEqual(ValidationError.UnsupportedType, (comptime makeExecuteFn(dup_enum_desc, Impl.run)).err.code);
+}
+
+test "execute - empty containers and optional nested structs/arrays" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var session_state = try SessionState.init(allocator, io, .{});
+    defer session_state.deinit();
+
+    const OptCfg = struct { label: []const u8 };
+    const desc: llm.types.Tool = .{
+        .name = "opt_container_tool",
+        .description = "desc",
+        .parameters = &.{
+            .{ .name = "nums", .description = "nums", .type = .{ .array = &.integer }, .required = true },
+            .{ .name = "meta", .description = "meta", .type = .{ .object = &.{} }, .required = true },
+            .{ .name = "cfg", .description = "cfg", .type = .{ .object = &.{
+                .{ .name = "label", .description = "label", .type = .string, .required = true },
+            } }, .required = false },
+            .{ .name = "tags", .description = "tags", .type = .{ .array = &.string }, .required = false },
+        },
+    };
+    const tool = Tool.fromFn(desc, struct {
+        pub fn run(
+            alloc: Allocator,
+            nums: []const i64,
+            meta: []const Argument,
+            cfg: ?OptCfg,
+            tags: ?[]const []const u8,
+        ) ![]const u8 {
+            return std.fmt.allocPrint(alloc, "{d}:{d}:{s}:{d}", .{
+                nums.len,
+                meta.len,
+                if (cfg) |c| c.label else "null",
+                if (tags) |t| t.len else 99,
+            });
+        }
+    }.run);
+
+    // Empty containers with optional nested params omitted.
+    {
+        var res = try tool.execute(allocator, io, &session_state, "id-1", &.{
+            .{ .name = "nums", .value = .{ .array = &.{} } },
+            .{ .name = "meta", .value = .{ .object = &.{} } },
+        });
+        defer res.deinit();
+        try std.testing.expectEqualStrings("0:0:null:99", res.value.result);
+    }
+
+    // Optional nested params explicitly null.
+    {
+        var res = try tool.execute(allocator, io, &session_state, "id-2", &.{
+            .{ .name = "nums", .value = .{ .array = &.{} } },
+            .{ .name = "meta", .value = .{ .object = &.{} } },
+            .{ .name = "cfg", .value = .null },
+            .{ .name = "tags", .value = .null },
+        });
+        defer res.deinit();
+        try std.testing.expectEqualStrings("0:0:null:99", res.value.result);
+    }
+
+    // Optional nested params provided (including empty array).
+    {
+        var res = try tool.execute(allocator, io, &session_state, "id-3", &.{
+            .{ .name = "nums", .value = .{ .array = &.{} } },
+            .{ .name = "meta", .value = .{ .object = &.{} } },
+            .{ .name = "cfg", .value = .{ .object = &.{.{ .name = "label", .value = .{ .string = "ok" } }} } },
+            .{ .name = "tags", .value = .{ .array = &.{} } },
+        });
+        defer res.deinit();
+        try std.testing.expectEqualStrings("0:0:ok:0", res.value.result);
+    }
 }
 
 test "execute - nested array decoding OOM cleanup" {
