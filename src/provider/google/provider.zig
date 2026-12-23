@@ -1,4 +1,5 @@
 const std = @import("std");
+const common = @import("common");
 const llm = @import("llm");
 const api = @import("api.zig");
 const makeUri = @import("uri.zig").makeUri;
@@ -252,9 +253,9 @@ fn MakeProvider(comptime ClientType: type) type {
             };
             defer streaming_response.deinit();
 
-            var reader = streaming_response.reader();
-            var line_writer = std.Io.Writer.Allocating.init(scratch);
-            defer line_writer.deinit();
+            const reader = streaming_response.reader();
+            var sse_reader = common.SseReader.init(scratch, reader);
+            defer sse_reader.deinit();
 
             const Helper = struct {
                 fn mapError(err: anyerror) ProviderError {
@@ -276,17 +277,14 @@ fn MakeProvider(comptime ClientType: type) type {
             defer if (interaction_id) |id| scratch.free(id);
 
             while (true) {
-                line_writer.clearRetainingCapacity();
-                _ = reader.streamDelimiter(&line_writer.writer, '\n') catch |err| {
-                    if (err == error.EndOfStream) break else return ProviderError.BadResponse;
-                };
-                reader.toss(1);
+                const sse_event = (sse_reader.nextEvent() catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.ReadFailed, error.EventTooLarge => return ProviderError.BadResponse,
+                }) orelse break;
 
-                const line = std.mem.trimEnd(u8, line_writer.written(), "\r");
-                if (!std.mem.startsWith(u8, line, "data: ") or
-                    std.mem.endsWith(u8, line, "[DONE]")) continue;
+                if (std.mem.eql(u8, sse_event.data, "[DONE]")) continue;
 
-                const json_data = line[6..];
+                const json_data = sse_event.data;
 
                 var stream_event = std.json.parseFromSlice(
                     api.InteractionStreamEvent,
@@ -813,42 +811,44 @@ test "Gemini.executeStepStreaming success" {
     const response_body =
         \\event: interaction.created
         \\data: {"event_type":"interaction.created","interaction":{"id":"interaction_streaming_123"}}
-        \\ 
+        \\
         \\event: step.start
         \\data: {"event_type":"step.start","index":0,"step":{"type":"thought"}}
-        \\ 
+        \\
         \\event: step.delta
         \\data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"Thinking hard"}}}
-        \\ 
+        \\
         \\event: step.stop
         \\data: {"event_type":"step.stop","index":0}
-        \\ 
+        \\
         \\event: step.start
         \\data: {"event_type":"step.start","index":1,"step":{"type":"model_output"}}
-        \\ 
+        \\
         \\event: step.delta
         \\data: {"event_type":"step.delta","index":1,"delta":{"type":"text","text":"Hello from streaming!"}}
-        \\ 
+        \\
         \\event: step.stop
         \\data: {"event_type":"step.stop","index":1}
-        \\ 
+        \\
         \\event: step.start
         \\data: {"event_type":"step.start","index":2,"step":{"type":"function_call","id":"call_999","name":"get_weather","arguments":{}}}
-        \\ 
+        \\
         \\event: step.delta
         \\data: {"event_type":"step.delta","index":2,"delta":{"type":"arguments_delta","arguments":"{\"location\": \"San "}}
-        \\ 
+        \\
         \\event: step.delta
         \\data: {"event_type":"step.delta","index":2,"delta":{"type":"arguments_delta","arguments":"Francisco\"}"}}
-        \\ 
+        \\
         \\event: step.stop
         \\data: {"event_type":"step.stop","index":2}
-        \\ 
+        \\
         \\event: interaction.completed
         \\data: {"event_type":"interaction.completed","interaction":{"id":"interaction_streaming_123"}}
-        \\ 
+        \\
         \\event: done
         \\data: [DONE]
+        \\
+        \\
     ;
 
     var call_counts = [_]usize{0};
@@ -969,42 +969,43 @@ test "Gemini.executeStepStreaming with CRLF line endings" {
     const response_body_lf =
         \\event: interaction.created
         \\data: {"event_type":"interaction.created","interaction":{"id":"interaction_streaming_123"}}
-        \\ 
+        \\
         \\event: step.start
         \\data: {"event_type":"step.start","index":0,"step":{"type":"thought"}}
-        \\ 
+        \\
         \\event: step.delta
         \\data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"Thinking hard"}}}
-        \\ 
+        \\
         \\event: step.stop
         \\data: {"event_type":"step.stop","index":0}
-        \\ 
+        \\
         \\event: step.start
         \\data: {"event_type":"step.start","index":1,"step":{"type":"model_output"}}
-        \\ 
+        \\
         \\event: step.delta
         \\data: {"event_type":"step.delta","index":1,"delta":{"type":"text","text":"Hello from streaming!"}}
-        \\ 
+        \\
         \\event: step.stop
         \\data: {"event_type":"step.stop","index":1}
-        \\ 
+        \\
         \\event: step.start
         \\data: {"event_type":"step.start","index":2,"step":{"type":"function_call","id":"call_999","name":"get_weather","arguments":{}}}
-        \\ 
+        \\
         \\event: step.delta
         \\data: {"event_type":"step.delta","index":2,"delta":{"type":"arguments_delta","arguments":"{\"location\": \"San "}}
-        \\ 
+        \\
         \\event: step.delta
         \\data: {"event_type":"step.delta","index":2,"delta":{"type":"arguments_delta","arguments":"Francisco\"}"}}
-        \\ 
+        \\
         \\event: step.stop
         \\data: {"event_type":"step.stop","index":2}
-        \\ 
+        \\
         \\event: interaction.completed
         \\data: {"event_type":"interaction.completed","interaction":{"id":"interaction_streaming_123"}}
-        \\ 
+        \\
         \\event: done
         \\data: [DONE]
+        \\
     ;
 
     var response_body_crlf_list: std.ArrayList(u8) = .empty;
@@ -1196,7 +1197,9 @@ test "Gemini.executeStepStreaming multiple interaction_created" {
 
     const payload =
         \\data: {"event_type": "interaction.created", "interaction": {"id": "int_1"}}
+        \\
         \\data: {"event_type": "interaction.created", "interaction": {"id": "int_2"}}
+        \\
         \\
     ;
     const mock_client = testing.MockHttpClient{
@@ -1237,7 +1240,9 @@ test "Gemini.executeStepStreaming duplicate step start" {
 
     const payload =
         \\data: {"event_type": "step.start", "index": 0, "step": {"type": "thought"}}
+        \\
         \\data: {"event_type": "step.start", "index": 0, "step": {"type": "thought"}}
+        \\
         \\
     ;
     const mock_client = testing.MockHttpClient{
@@ -1279,6 +1284,7 @@ test "Gemini.executeStepStreaming delta for non-existent step index" {
     const payload =
         \\data: {"event_type": "step.delta", "index": 5, "delta": {"type": "text", "text": "foo"}}
         \\
+        \\
     ;
     const mock_client = testing.MockHttpClient{
         .allocator = allocator,
@@ -1318,7 +1324,9 @@ test "Gemini.executeStepStreaming mismatched interaction completed ID" {
 
     const payload =
         \\data: {"event_type": "interaction.created", "interaction": {"id": "int_1"}}
+        \\
         \\data: {"event_type": "interaction.completed", "interaction": {"id": "int_mismatch"}}
+        \\
         \\
     ;
     const mock_client = testing.MockHttpClient{
@@ -1359,6 +1367,7 @@ test "Gemini.executeStepStreaming fallback interaction ID to unknown" {
 
     const payload =
         \\data: {"event_type": "step.start", "index": 0, "step": {"type": "thought"}}
+        \\
         \\
     ;
     const mock_client = testing.MockHttpClient{
@@ -1401,6 +1410,7 @@ test "Gemini.executeStepStreaming malformed stream payload" {
     const response_body =
         \\event: step.delta
         \\data: {invalid_json
+        \\
         \\
     ;
 
@@ -1512,10 +1522,10 @@ test "Gemini OOM cleanup across listModels, executeStep, and executeStepStreamin
     const models_json = "{\"models\":[{\"name\":\"models/g\",\"version\":\"1.0\",\"displayName\":\"G\",\"description\":\"d\",\"inputTokenLimit\":1,\"outputTokenLimit\":1}]}";
     const step_json = "{\"id\":\"i_1\",\"steps\":[{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"f\",\"arguments\":{\"a\":1}}]}";
     const stream_body =
-        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"i_s\"}}\n" ++
-        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"f\",\"arguments\":{}}}\n" ++
-        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"a\\\":1}\"}}\n" ++
-        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i_s\"}}\n";
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"i_s\"}}\n\n" ++
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"f\",\"arguments\":{}}}\n\n" ++
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"a\\\":1}\"}}\n\n" ++
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i_s\"}}\n\n";
 
     // listModels
     {
@@ -1645,14 +1655,14 @@ test "Gemini independent scratch vs arena OOM cleanup" {
     const models_json = "{\"models\":[{\"name\":\"models/g\",\"version\":\"1.0\",\"displayName\":\"G\",\"description\":\"d\",\"inputTokenLimit\":1,\"outputTokenLimit\":1}]}";
     const step_json = "{\"id\":\"i_1\",\"steps\":[{\"type\":\"thought\",\"summary\":[{\"type\":\"text\",\"text\":\"thinking\"}]},{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]},{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"f\",\"arguments\":{\"a\":1,\"b\":\"two\"}}]}";
     const stream_body =
-        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"i_s\"}}\n" ++
-        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n" ++
-        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"type\":\"text\",\"text\":\"hmm\"}}}\n" ++
-        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}\n" ++
-        "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"hello\"}}\n" ++
-        "data: {\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"f\",\"arguments\":{}}}\n" ++
-        "data: {\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"a\\\":1}\"}}\n" ++
-        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i_s\"}}\n";
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"i_s\"}}\n\n" ++
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n\n" ++
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"type\":\"text\",\"text\":\"hmm\"}}}\n\n" ++
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}\n\n" ++
+        "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"hello\"}}\n\n" ++
+        "data: {\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"f\",\"arguments\":{}}}\n\n" ++
+        "data: {\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"a\\\":1}\"}}\n\n" ++
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i_s\"}}\n\n";
 
     // 1. Arena-only OOM for listModels (self.allocator is base_alloc).
     {
