@@ -494,116 +494,7 @@ fn readerLoop(self: *Client) Io.Cancelable!void {
 
 // --- Tests ---
 
-const MockTransport = struct {
-    allocator: Allocator,
-    transport: Transport,
-    mutex: Io.Mutex = .init,
-    recv_cond: Io.Condition = .init,
-    sent_cond: Io.Condition = .init,
-    closed: bool = false,
-    sent: std.ArrayList([]u8) = .empty,
-    inbox: std.ArrayList([]u8) = .empty,
-
-    const vtable: Transport.VTable = .{
-        .send = sendImpl,
-        .receive = receiveImpl,
-        .close = closeImpl,
-        .deinit = deinitImpl,
-    };
-
-    fn init(allocator: Allocator) MockTransport {
-        return .{
-            .allocator = allocator,
-            .transport = .{ .vtable = &vtable },
-        };
-    }
-
-    fn pushIncoming(self: *MockTransport, io: Io, msg: []const u8) !void {
-        const copy = try self.allocator.dupe(u8, msg);
-        errdefer self.allocator.free(copy);
-
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        try self.inbox.append(self.allocator, copy);
-        self.recv_cond.signal(io);
-    }
-
-    fn popSentWait(self: *MockTransport, io: Io) ![]u8 {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        while (self.sent.items.len == 0) {
-            if (self.closed) return error.TransportClosed;
-            try self.sent_cond.wait(io, &self.mutex);
-        }
-        return self.sent.orderedRemove(0);
-    }
-
-    fn sendImpl(t: *Transport, io: Io, payload: Transport.JsonPayload) Transport.Error!void {
-        const self: *MockTransport = @fieldParentPtr("transport", t);
-        const copy = try common.json.stringifyAlloc(self.allocator, payload, .{});
-        errdefer self.allocator.free(copy);
-
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.closed) {
-            self.allocator.free(copy);
-            return error.TransportClosed;
-        }
-        try self.sent.append(self.allocator, copy);
-        self.sent_cond.signal(io);
-    }
-
-    fn receiveImpl(t: *Transport, allocator: Allocator) Transport.Error!json_rpc.ParsedMessage {
-        const self: *MockTransport = @fieldParentPtr("transport", t);
-        const io = std.testing.io;
-
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-
-        while (self.inbox.items.len == 0) {
-            if (self.closed) return error.TransportClosed;
-            try self.recv_cond.wait(io, &self.mutex);
-        }
-
-        const raw = self.inbox.orderedRemove(0);
-        defer self.allocator.free(raw);
-
-        var parsed = std.json.parseFromSlice(
-            std.json.Value,
-            allocator,
-            raw,
-            .{ .allocate = .alloc_always },
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidMessage,
-        };
-        errdefer parsed.deinit();
-
-        const message = json_rpc.parseIncomingMessage(parsed.value) catch return error.InvalidMessage;
-        return .{
-            .parsed = parsed,
-            .message = message,
-        };
-    }
-
-    fn closeImpl(t: *Transport, io: Io) void {
-        const self: *MockTransport = @fieldParentPtr("transport", t);
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.closed = true;
-        self.recv_cond.broadcast(io);
-        self.sent_cond.broadcast(io);
-    }
-
-    fn deinitImpl(t: *Transport, io: Io) void {
-        const self: *MockTransport = @fieldParentPtr("transport", t);
-        closeImpl(t, io);
-        for (self.sent.items) |s| self.allocator.free(s);
-        self.sent.deinit(self.allocator);
-        for (self.inbox.items) |m| self.allocator.free(m);
-        self.inbox.deinit(self.allocator);
-    }
-};
+const MockTransport = @import("testing/MockTransport.zig");
 
 test "Client initialize handshake negotiates supported version and rejects unsupported version" {
     const allocator = std.testing.allocator;
@@ -611,7 +502,7 @@ test "Client initialize handshake negotiates supported version and rejects unsup
 
     // Supported version
     {
-        var mock = MockTransport.init(allocator);
+        var mock = MockTransport.init(allocator, io);
         defer mock.transport.deinit(io);
 
         const client = try Client.init(allocator, io, &mock.transport, .{});
@@ -653,7 +544,7 @@ test "Client initialize handshake negotiates supported version and rejects unsup
 
     // Unsupported version
     {
-        var mock = MockTransport.init(allocator);
+        var mock = MockTransport.init(allocator, io);
         defer mock.transport.deinit(io);
 
         const client = try Client.init(allocator, io, &mock.transport, .{});
@@ -687,7 +578,7 @@ test "Client listTools paginates across pages via nextCursor" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var mock = MockTransport.init(allocator);
+    var mock = MockTransport.init(allocator, io);
     defer mock.transport.deinit(io);
 
     const client = try Client.init(allocator, io, &mock.transport, .{});
@@ -745,7 +636,7 @@ test "Client multiplexes concurrent tools/call out-of-order and handles ping, un
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var mock = MockTransport.init(allocator);
+    var mock = MockTransport.init(allocator, io);
     defer mock.transport.deinit(io);
 
     const client = try Client.init(allocator, io, &mock.transport, .{});
@@ -855,7 +746,7 @@ test "Client request timeout cleans up pending map and late response without lea
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var mock = MockTransport.init(allocator);
+    var mock = MockTransport.init(allocator, io);
     defer mock.transport.deinit(io);
 
     const client = try Client.init(allocator, io, &mock.transport, .{
@@ -886,7 +777,7 @@ test "Client abrupt transport EOF wakes pending callers with error.TransportClos
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var mock = MockTransport.init(allocator);
+    var mock = MockTransport.init(allocator, io);
     defer mock.transport.deinit(io);
 
     const client = try Client.init(allocator, io, &mock.transport, .{
@@ -949,7 +840,7 @@ test "Client listTools OOM FailingAllocator sweep across 2-page pagination leaks
 
     var reached_success = false;
     for (0..40) |fail_index| {
-        var mock = MockTransport.init(allocator);
+        var mock = MockTransport.init(allocator, io);
         defer mock.transport.deinit(io);
 
         const client = try Client.init(allocator, io, &mock.transport, .{});
@@ -977,7 +868,7 @@ test "Client readerLoop OOM during parseFromSlice fails pending calls immediatel
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var mock = MockTransport.init(allocator);
+    var mock = MockTransport.init(allocator, io);
     defer mock.transport.deinit(io);
 
     // Allocations using client's allocator:
