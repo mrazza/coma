@@ -64,6 +64,18 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const mcp = b.addModule("mcp", .{
+        .root_source_file = b.path("src/mcp/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "common", .module = common },
+            .{ .name = "llm", .module = llm },
+            .{ .name = "agent", .module = agent },
+            .{ .name = "testing", .module = testing },
+        },
+    });
+
     const acp = b.addModule("acp", .{
         .root_source_file = b.path("src/acp/root.zig"),
         .target = target,
@@ -99,6 +111,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "llm", .module = llm },
             .{ .name = "provider", .module = provider },
             .{ .name = "agent", .module = agent },
+            .{ .name = "mcp", .module = mcp },
             .{ .name = "acp", .module = acp },
         },
     });
@@ -241,7 +254,7 @@ fn createTestSuites(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.OptimizeMode,
-) [8]*std.Build.Step.Compile {
+) [9]*std.Build.Step.Compile {
     const common = b.createModule(.{
         .root_source_file = b.path("src/common/root.zig"),
         .target = target,
@@ -286,6 +299,18 @@ fn createTestSuites(
         },
     });
 
+    const mcp = b.createModule(.{
+        .root_source_file = b.path("src/mcp/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "common", .module = common },
+            .{ .name = "llm", .module = llm },
+            .{ .name = "agent", .module = agent },
+            .{ .name = "testing", .module = testing },
+        },
+    });
+
     const acp = b.createModule(.{
         .root_source_file = b.path("src/acp/root.zig"),
         .target = target,
@@ -307,6 +332,7 @@ fn createTestSuites(
             .{ .name = "llm", .module = llm },
             .{ .name = "provider", .module = provider },
             .{ .name = "agent", .module = agent },
+            .{ .name = "mcp", .module = mcp },
             .{ .name = "acp", .module = acp },
         },
     });
@@ -321,6 +347,7 @@ fn createTestSuites(
             .{ .name = "llm", .module = llm },
             .{ .name = "provider", .module = provider },
             .{ .name = "agent", .module = agent },
+            .{ .name = "mcp", .module = mcp },
             .{ .name = "acp", .module = acp },
         },
     });
@@ -343,6 +370,7 @@ fn createTestSuites(
         b.addTest(.{ .root_module = agent }),
         b.addTest(.{ .root_module = llm_test_module }),
         b.addTest(.{ .root_module = testing }),
+        b.addTest(.{ .root_module = mcp }),
         b.addTest(.{ .root_module = acp }),
     };
 }
