@@ -6,6 +6,7 @@
 //! This is NOT threadsafe.
 
 const std = @import("std");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -50,10 +51,33 @@ pub fn readRawMessageAlloc(self: *JsonRpcReader, allocator: Allocator) ![]u8 {
 
 /// Reads the next JSON-RPC message from the stream and parses it as an ObjectType.
 ///
-/// The returned `Parsed(ObjectType)` must be deinitialized when no longer needed by called `deinit()`.
+/// The returned `Parsed(ObjectType)` must be deinitialized when no longer needed by calling `deinit()`.
 pub fn readJsonObject(self: *JsonRpcReader, ObjectType: type) !std.json.Parsed(ObjectType) {
     const raw = try self.readRawMessageInternal();
     return try std.json.parseFromSlice(ObjectType, self.allocator, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+}
+
+/// Reads the next JSON-RPC message from the stream, parses its JSON syntax into `self.allocator`,
+/// validates the `"jsonrpc": "2.0"` envelope, and classifies it into an `IncomingMessage`.
+///
+/// Syntax errors return `std.json.ParseError`, while invalid envelopes return
+/// `types.ParseMessageError` (`InvalidJsonRpcVersion` or `InvalidMessage`).
+/// The caller must release the returned `ParsedMessage` by calling `deinit()`.
+pub fn readMessage(self: *JsonRpcReader) !types.ParsedMessage {
+    return self.readMessageAlloc(self.allocator);
+}
+
+/// Same as `readMessage`, allocating the parsed JSON value tree using `allocator`.
+pub fn readMessageAlloc(self: *JsonRpcReader, allocator: Allocator) !types.ParsedMessage {
+    const raw = try self.readRawMessageInternal();
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .allocate = .alloc_always });
+    errdefer parsed.deinit();
+
+    const message = try types.parseIncomingMessage(parsed.value);
+    return .{
+        .parsed = parsed,
+        .message = message,
+    };
 }
 
 fn streamLine(self: *JsonRpcReader) ![]const u8 {
@@ -323,4 +347,59 @@ test "readRawMessage - empty line" {
 
     try std.testing.expectError(error.UnexpectedEndOfInput, reader.readRawMessage());
     try std.testing.expectError(error.EndOfStream, reader.readRawMessage());
+}
+
+test "readMessage classifies valid messages and distinguishes syntax vs envelope errors" {
+    const allocator = std.testing.allocator;
+
+    const input =
+        \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}
+        \\{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}
+        \\{ malformed json
+        \\{"jsonrpc":"1.0","id":2,"method":"ping"}
+        \\{"jsonrpc":"2.0","id":3}
+        \\{"jsonrpc":"2.0","id":4,"result":{"ok":true}}
+    ;
+
+    var r = std.Io.Reader.fixed(input);
+    var reader: JsonRpcReader = .init(allocator, &r);
+    defer reader.deinit();
+
+    // 1. Valid request
+    {
+        const parsed_msg = try reader.readMessage();
+        defer parsed_msg.deinit();
+        try std.testing.expect(parsed_msg.message == .request);
+        try std.testing.expect(parsed_msg.message.request.id.eql(.{ .integer = 1 }));
+        try std.testing.expectEqualStrings("initialize", parsed_msg.message.request.method);
+    }
+
+    // 2. Valid notification
+    {
+        const parsed_msg = try reader.readMessage();
+        defer parsed_msg.deinit();
+        try std.testing.expect(parsed_msg.message == .notification);
+        try std.testing.expectEqualStrings("session/cancel", parsed_msg.message.notification.method);
+    }
+
+    // 3. Malformed JSON syntax
+    try std.testing.expectError(error.SyntaxError, reader.readMessage());
+
+    // 4. Wrong jsonrpc version
+    try std.testing.expectError(error.InvalidJsonRpcVersion, reader.readMessage());
+
+    // 5. Invalid envelope structure
+    try std.testing.expectError(error.InvalidMessage, reader.readMessage());
+
+    // 6. Recovery on subsequent valid response
+    {
+        const parsed_msg = try reader.readMessage();
+        defer parsed_msg.deinit();
+        try std.testing.expect(parsed_msg.message == .response);
+        try std.testing.expect(parsed_msg.message.response.id.eql(.{ .integer = 4 }));
+        try std.testing.expect(parsed_msg.message.response.payload == .result);
+    }
+
+    // 7. EOF
+    try std.testing.expectError(error.EndOfStream, reader.readMessage());
 }

@@ -147,17 +147,41 @@ pub const IncomingMessage = union(enum) {
     },
 };
 
+/// Errors returned when validating and classifying a parsed JSON value as a JSON-RPC 2.0 message.
+pub const ParseMessageError = error{
+    /// The `"jsonrpc"` field was missing, not a string, or not equal to `"2.0"`.
+    InvalidJsonRpcVersion,
+    /// The JSON value is not a valid JSON-RPC 2.0 request, notification, or response object.
+    InvalidMessage,
+};
+
+/// Owning handle returned by `JsonRpcReader.readMessage`, pairing the classified
+/// `IncomingMessage` with the `std.json.Parsed` arena backing all borrowed slices/values.
+pub const ParsedMessage = struct {
+    parsed: std.json.Parsed(std.json.Value),
+    message: IncomingMessage,
+
+    pub fn deinit(self: ParsedMessage) void {
+        self.parsed.deinit();
+    }
+};
+
 /// Classifies an incoming JSON-RPC 2.0 `std.json.Value` without performing heap allocations.
-pub fn parseIncomingMessage(value: std.json.Value) !IncomingMessage {
-    if (value != .object) return error.UnexpectedToken;
+pub fn parseIncomingMessage(value: std.json.Value) ParseMessageError!IncomingMessage {
+    if (value != .object) return error.InvalidMessage;
     const obj = value.object;
 
+    const version_val = obj.get("jsonrpc") orelse return error.InvalidJsonRpcVersion;
+    if (version_val != .string or !std.mem.eql(u8, version_val.string, "2.0")) {
+        return error.InvalidJsonRpcVersion;
+    }
+
     if (obj.get("method")) |method_val| {
-        if (method_val != .string) return error.UnexpectedToken;
+        if (method_val != .string) return error.InvalidMessage;
         const params = obj.get("params");
 
         if (obj.get("id")) |id_val| {
-            const id = try RequestId.jsonParseFromValue(undefined, id_val, .{});
+            const id = RequestId.jsonParseFromValue(undefined, id_val, .{}) catch return error.InvalidMessage;
             return .{
                 .request = .{
                     .id = id,
@@ -175,16 +199,16 @@ pub fn parseIncomingMessage(value: std.json.Value) !IncomingMessage {
         };
     }
 
-    const id_val = obj.get("id") orelse return error.MissingField;
-    const id = try RequestId.jsonParseFromValue(undefined, id_val, .{});
+    const id_val = obj.get("id") orelse return error.InvalidMessage;
+    const id = RequestId.jsonParseFromValue(undefined, id_val, .{}) catch return error.InvalidMessage;
 
     if (obj.get("error")) |err_val| {
         if (err_val != .null) {
-            if (err_val != .object) return error.UnexpectedToken;
-            const code_val = err_val.object.get("code") orelse return error.MissingField;
-            if (code_val != .integer) return error.UnexpectedToken;
-            const msg_val = err_val.object.get("message") orelse return error.MissingField;
-            if (msg_val != .string) return error.UnexpectedToken;
+            if (err_val != .object) return error.InvalidMessage;
+            const code_val = err_val.object.get("code") orelse return error.InvalidMessage;
+            if (code_val != .integer) return error.InvalidMessage;
+            const msg_val = err_val.object.get("message") orelse return error.InvalidMessage;
+            if (msg_val != .string) return error.InvalidMessage;
             return .{
                 .response = .{
                     .id = id,
@@ -200,7 +224,7 @@ pub fn parseIncomingMessage(value: std.json.Value) !IncomingMessage {
         }
     }
 
-    const res_val = obj.get("result") orelse return error.MissingField;
+    const res_val = obj.get("result") orelse return error.InvalidMessage;
     return .{
         .response = .{
             .id = id,
@@ -362,5 +386,37 @@ test "parseIncomingMessage classifies response, error response, request, and not
         try std.testing.expect(msg == .notification);
         try std.testing.expectEqualStrings("notifications/tools/list_changed", msg.notification.method);
         try std.testing.expect(msg.notification.params != null);
+    }
+}
+
+test "parseIncomingMessage validates jsonrpc version and envelope structure" {
+    const allocator = std.testing.allocator;
+
+    // Missing jsonrpc field
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"id\":1,\"method\":\"ping\"}", .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidJsonRpcVersion, parseIncomingMessage(parsed.value));
+    }
+
+    // Wrong jsonrpc version
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}", .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidJsonRpcVersion, parseIncomingMessage(parsed.value));
+    }
+
+    // Non-object root
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, "[1, 2, 3]", .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidMessage, parseIncomingMessage(parsed.value));
+    }
+
+    // Valid jsonrpc version but neither method nor result/error
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"jsonrpc\":\"2.0\",\"id\":1}", .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidMessage, parseIncomingMessage(parsed.value));
     }
 }

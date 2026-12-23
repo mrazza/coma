@@ -3,6 +3,7 @@
 //! Writing to the provided `Io.Writer` is mediated by a mutex and is threadsafe.
 
 const std = @import("std");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -64,6 +65,64 @@ pub fn writeJsonObject(self: *JsonRpcWriter, io: Io, value: anytype, options: Op
     try stringifier.write(value);
 
     try self.writeInternal(self.write_buffer.written(), options);
+}
+
+/// Writes a JSON-RPC 2.0 request envelope to the stream.
+pub fn writeRequest(
+    self: *JsonRpcWriter,
+    io: Io,
+    id: types.RequestId,
+    method: anytype,
+    params: anytype,
+    options: Options,
+) !void {
+    try self.writeJsonObject(io, types.Request(@TypeOf(method), @TypeOf(params)){
+        .id = id,
+        .method = method,
+        .params = params,
+    }, options);
+}
+
+/// Writes a JSON-RPC 2.0 notification envelope to the stream.
+pub fn writeNotification(
+    self: *JsonRpcWriter,
+    io: Io,
+    method: anytype,
+    params: anytype,
+    options: Options,
+) !void {
+    try self.writeJsonObject(io, types.Notification(@TypeOf(method), @TypeOf(params)){
+        .method = method,
+        .params = params,
+    }, options);
+}
+
+/// Writes a JSON-RPC 2.0 success response envelope to the stream.
+pub fn writeResult(
+    self: *JsonRpcWriter,
+    io: Io,
+    id: types.RequestId,
+    result: anytype,
+    options: Options,
+) !void {
+    try self.writeJsonObject(io, types.ResultResponse(@TypeOf(result)){
+        .id = id,
+        .result = result,
+    }, options);
+}
+
+/// Writes a JSON-RPC 2.0 error response envelope to the stream.
+pub fn writeError(
+    self: *JsonRpcWriter,
+    io: Io,
+    id: types.RequestId,
+    err: types.Error,
+    options: Options,
+) !void {
+    try self.writeJsonObject(io, types.ErrorResponse{
+        .id = id,
+        .@"error" = err,
+    }, options);
 }
 
 /// Internal method that handles writing the payload to the stream. It assumes the caller has
@@ -279,4 +338,28 @@ test "writeRawMessage - handles short writes" {
         try std.testing.expect(sink.drain_calls > 1);
         try std.testing.expectEqualStrings("Content-Length: 46\r\n\r\n" ++ payload, sink.out.items);
     }
+}
+
+test "typed writeRequest, writeNotification, writeResult, and writeError" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var buffer = std.Io.Writer.Allocating.init(allocator);
+    defer buffer.deinit();
+
+    var writer = JsonRpcWriter.init(allocator, &buffer.writer);
+    defer writer.deinit();
+
+    const PingParams = struct { seq: i64 };
+    try writer.writeRequest(io, .{ .integer = 1 }, @as([]const u8, "ping"), PingParams{ .seq = 7 }, .{});
+    try writer.writeNotification(io, @as([]const u8, "notifications/initialized"), @as(?struct {}, null), .{});
+    try writer.writeResult(io, .{ .string = "req-2" }, struct { ok: bool }{ .ok = true }, .{});
+    try writer.writeError(io, .null, .{ .code = types.ErrorCode.parse_error, .message = "Parse error" }, .{ .use_headers = true });
+
+    const expected =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"seq\":7}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":\"req-2\",\"result\":{\"ok\":true}}\n" ++
+        "Content-Length: 75\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}";
+    try std.testing.expectEqualStrings(expected, buffer.written());
 }
