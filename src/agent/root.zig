@@ -1,5 +1,6 @@
 const std = @import("std");
 
+pub const McpToolSet = @import("McpToolSet.zig");
 pub const Session = @import("Session.zig");
 pub const ToolCallContext = @import("ToolCallContext.zig");
 pub const Tool = @import("Tool.zig");

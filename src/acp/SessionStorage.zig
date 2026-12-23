@@ -5,7 +5,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const agent = @import("agent");
-const mcp = @import("mcp");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -22,7 +21,7 @@ session_counter: u64,
 pub const SessionState = struct {
     id: []const u8,
     session: agent.Session,
-    mcp_tool_set: ?mcp.ToolSet = null,
+    mcp_tool_set: ?agent.McpToolSet = null,
 };
 
 /// Initializes an empty `SessionStorage` instance.
@@ -66,7 +65,7 @@ pub fn createSession(self: *SessionStorage, args: SessionInitArgs) !*SessionStat
 pub fn createSessionWithMcp(
     self: *SessionStorage,
     args: SessionInitArgs,
-    mcp_tool_set: ?mcp.ToolSet,
+    mcp_tool_set: ?agent.McpToolSet,
 ) !*SessionState {
     const session_id = try std.fmt.allocPrint(self.allocator, "session_{}", .{self.session_counter});
     errdefer self.allocator.free(session_id);
@@ -175,7 +174,7 @@ test "createSessionWithMcp stores ToolSet, deinits session first, and preserves 
         var mock_provider: testing.MockProvider = .{};
         defer mock_provider.deinit();
 
-        var tool_set = try mcp.ToolSet.init(allocator, io, &.{.{
+        var tool_set = try agent.McpToolSet.init(allocator, io, &.{.{
             .name = "srv",
             .command = "sh",
             .args = &.{ "-c", script },
@@ -202,7 +201,7 @@ test "createSessionWithMcp stores ToolSet, deinits session first, and preserves 
         var mock_provider: testing.MockProvider = .{};
         defer mock_provider.deinit();
 
-        var tool_set = try mcp.ToolSet.init(allocator, io, &.{.{
+        var tool_set = try agent.McpToolSet.init(allocator, io, &.{.{
             .name = "srv",
             .command = "sh",
             .args = &.{ "-c", script },

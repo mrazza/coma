@@ -1,22 +1,71 @@
 //! Connects to configured MCP servers, adapts their tools to `agent.Tool`,
-//! and manages tool naming, collision detection, and execution formatting.
+//! and manages tool naming, collision detection, subprocess environment filtering,
+//! and execution formatting.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const agent = @import("agent");
 const common = @import("common");
 const llm = @import("llm");
+const mcp = @import("mcp");
 const testing = @import("testing");
-const Client = @import("Client.zig");
-const protocol = @import("protocol.zig");
-const schema = @import("schema.zig");
-const StdioTransport = @import("StdioTransport.zig");
-const Transport = @import("Transport.zig");
+const Session = @import("Session.zig");
+const Tool = @import("Tool.zig");
+const ToolCallContext = @import("ToolCallContext.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Client = mcp.Client;
+const protocol = mcp.protocol;
+const schema = mcp.schema;
+const StdioTransport = mcp.StdioTransport;
+const Transport = mcp.Transport;
 
-const ToolSet = @This();
+const McpToolSet = @This();
+
+/// Standard runtime environment variables forwarded to MCP server subprocesses
+/// when filtering a host `Environ.Map` via `filterBaseEnvironMap`.
+///
+/// Restricting inherited variables to this allowlist prevents host secrets
+/// (such as `GEMINI_API_KEY` or `GOOGLE_API_KEY`) from being implicitly exposed
+/// to third-party MCP servers. Per-server `env` entries still override these values.
+pub const default_base_env_allowlist = [_][]const u8{
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TERM",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+};
+
+/// Builds a filtered base environment map for MCP server subprocesses from `src_map`,
+/// forwarding only variables in `default_base_env_allowlist`.
+///
+/// Returns `null` when `src_map` is `null`. Caller owns the returned map and must
+/// call `deinit()`.
+pub fn filterBaseEnvironMap(
+    allocator: Allocator,
+    src_map: ?*const std.process.Environ.Map,
+) Allocator.Error!?std.process.Environ.Map {
+    const src = src_map orelse return null;
+    var filtered = std.process.Environ.Map.init(allocator);
+    errdefer filtered.deinit();
+
+    for (default_base_env_allowlist) |key| {
+        if (src.get(key)) |val| {
+            try filtered.put(key, val);
+        }
+    }
+    return filtered;
+}
 
 pub const NamingPolicy = enum {
     prefix_server,
@@ -38,9 +87,6 @@ pub const Options = struct {
     naming_policy: NamingPolicy = .prefix_server,
     client_options: Client.Options = .{},
     reserved_names: []const []const u8 = &.{},
-    /// Optional out-pointer populated with the failing server's `spec.name` (borrowing from `servers`)
-    /// if initialization fails while connecting/initializing/listing that server.
-    failed_server_name: ?*?[]const u8 = null,
 };
 
 pub const InitError = error{
@@ -48,22 +94,22 @@ pub const InitError = error{
 } || StdioTransport.InitError || Client.Error || Io.ConcurrentError;
 
 pub const McpTool = struct {
-    tool: agent.Tool,
+    tool: Tool,
     client: *Client,
     raw_name: []const u8,
 
-    const vtable: agent.Tool.VTable = .{
+    const vtable: Tool.VTable = .{
         .execute = executeImpl,
         .deinit = null,
     };
 
     fn executeImpl(
-        tool: *const agent.Tool,
+        tool: *const Tool,
         allocator: Allocator,
         _: Io,
-        _: agent.ToolCallContext,
+        _: ToolCallContext,
         args: []const llm.types.Argument,
-    ) agent.Tool.CallError![]const u8 {
+    ) Tool.CallError![]const u8 {
         const self: *const McpTool = @fieldParentPtr("tool", tool);
 
         var temp_arena = std.heap.ArenaAllocator.init(allocator);
@@ -116,7 +162,7 @@ io: Io,
 arena: std.heap.ArenaAllocator,
 transports: []*Transport,
 clients: []*Client,
-tool_ptrs: []const *const agent.Tool,
+tool_ptrs: []const *const Tool,
 
 const ConnectedServer = struct {
     name: []const u8,
@@ -124,11 +170,55 @@ const ConnectedServer = struct {
     tools: []const protocol.McpToolDef,
 };
 
-/// Spawns MCP servers, initializes connections, lists tools, converts schemas,
-/// and exposes all tools as `*const agent.Tool` entries.
-pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: Options) InitError!ToolSet {
-    if (options.failed_server_name) |out| out.* = null;
+fn connectServer(
+    allocator: Allocator,
+    io: Io,
+    spec: ServerSpec,
+    client_options: Client.Options,
+    handshake_arena: Allocator,
+    transports: *std.ArrayList(*Transport),
+    clients: *std.ArrayList(*Client),
+) InitError!ConnectedServer {
+    const stdio = try StdioTransport.init(allocator, io, .{
+        .command = spec.command,
+        .args = spec.args,
+        .env = spec.env,
+        .cwd = spec.cwd,
+        .base_environ_map = spec.base_environ_map,
+        .stderr = spec.stderr,
+    });
+    const transport = stdio.asTransport();
+    transports.append(allocator, transport) catch |err| {
+        transport.deinit(io);
+        return err;
+    };
 
+    const client = try Client.init(allocator, io, transport, client_options);
+    clients.append(allocator, client) catch |err| {
+        client.deinit();
+        return err;
+    };
+
+    const init_res = try client.initialize(handshake_arena);
+    const advertises_tools = switch (init_res.capabilities) {
+        .object => |obj| if (obj.get("tools")) |t| t == .object else false,
+        else => false,
+    };
+    const listed_tools: []const protocol.McpToolDef = if (advertises_tools)
+        try client.listTools(handshake_arena)
+    else
+        &.{};
+
+    return .{
+        .name = spec.name,
+        .client = client,
+        .tools = listed_tools,
+    };
+}
+
+/// Spawns MCP servers, initializes connections, lists tools, converts schemas,
+/// and exposes all tools as `*const Tool` entries.
+pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: Options) InitError!McpToolSet {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
 
@@ -153,45 +243,23 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
     }
 
     for (servers) |spec| {
-        if (options.failed_server_name) |out| out.* = spec.name;
-
-        const stdio = try StdioTransport.init(allocator, io, .{
-            .command = spec.command,
-            .args = spec.args,
-            .env = spec.env,
-            .cwd = spec.cwd,
-            .base_environ_map = spec.base_environ_map,
-            .stderr = spec.stderr,
-        });
-        const transport = stdio.asTransport();
-        transports.append(allocator, transport) catch |err| {
-            transport.deinit(io);
+        const conn = connectServer(
+            allocator,
+            io,
+            spec,
+            options.client_options,
+            handshake_arena.allocator(),
+            &transports,
+            &clients,
+        ) catch |err| {
+            if (err != error.OutOfMemory and err != error.Canceled) {
+                std.log.warn("Failed to initialize MCP server '{s}': {s}", .{ spec.name, @errorName(err) });
+            }
             return err;
         };
 
-        const client = try Client.init(allocator, io, transport, options.client_options);
-        clients.append(allocator, client) catch |err| {
-            client.deinit();
-            return err;
-        };
-
-        const init_res = try client.initialize(handshake_arena.allocator());
-        const advertises_tools = switch (init_res.capabilities) {
-            .object => |obj| if (obj.get("tools")) |t| t == .object else false,
-            else => false,
-        };
-        const listed_tools: []const protocol.McpToolDef = if (advertises_tools)
-            try client.listTools(handshake_arena.allocator())
-        else
-            &.{};
-
-        try connected.append(allocator, .{
-            .name = spec.name,
-            .client = client,
-            .tools = listed_tools,
-        });
+        try connected.append(allocator, conn);
     }
-    if (options.failed_server_name) |out| out.* = null;
 
     // Count sanitized raw names when using `.prefix_on_collision` so collisions
     // across servers or against `options.reserved_names` are detected before resolving.
@@ -221,7 +289,7 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
         try seen_names.put(allocator, res_name, {});
     }
 
-    var tool_ptrs: std.ArrayList(*const agent.Tool) = .empty;
+    var tool_ptrs: std.ArrayList(*const Tool) = .empty;
     defer tool_ptrs.deinit(allocator);
 
     const arena_alloc = arena.allocator();
@@ -268,7 +336,7 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
         }
     }
 
-    const owned_tool_ptrs = try arena_alloc.dupe(*const agent.Tool, tool_ptrs.items);
+    const owned_tool_ptrs = try arena_alloc.dupe(*const Tool, tool_ptrs.items);
     const owned_clients = try allocator.dupe(*Client, clients.items);
     errdefer allocator.free(owned_clients);
     const owned_transports = try allocator.dupe(*Transport, transports.items);
@@ -286,13 +354,13 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
     };
 }
 
-/// Returns the borrowed slice of `*const agent.Tool` exposed by this `ToolSet`.
-pub fn tools(self: *const ToolSet) []const *const agent.Tool {
+/// Returns the borrowed slice of `*const Tool` exposed by this `McpToolSet`.
+pub fn tools(self: *const McpToolSet) []const *const Tool {
     return self.tool_ptrs;
 }
 
 /// Tears down all MCP clients, transports, and the tool/schema arena.
-pub fn deinit(self: *ToolSet) void {
+pub fn deinit(self: *McpToolSet) void {
     for (self.clients) |c| {
         c.deinit();
     }
@@ -449,7 +517,30 @@ const mock_mcp_script =
     \\done
 ;
 
-test "ToolSet subprocess integration: env, cwd, naming policy, sanitization, execution, and error formatting" {
+test "filterBaseEnvironMap preserves allowlisted vars and strips host secrets" {
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectEqual(@as(?std.process.Environ.Map, null), try filterBaseEnvironMap(allocator, null));
+
+    var src = std.process.Environ.Map.init(allocator);
+    defer src.deinit();
+    try src.put("PATH", "/usr/bin:/bin");
+    try src.put("HOME", "/home/test");
+    try src.put("GEMINI_API_KEY", "super-secret-key");
+    try src.put("GOOGLE_API_KEY", "another-secret");
+    try src.put("CUSTOM_SECRET", "do-not-leak");
+
+    var filtered = (try filterBaseEnvironMap(allocator, &src)).?;
+    defer filtered.deinit();
+
+    try std.testing.expectEqualStrings("/usr/bin:/bin", filtered.get("PATH").?);
+    try std.testing.expectEqualStrings("/home/test", filtered.get("HOME").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), filtered.get("GEMINI_API_KEY"));
+    try std.testing.expectEqual(@as(?[]const u8, null), filtered.get("GOOGLE_API_KEY"));
+    try std.testing.expectEqual(@as(?[]const u8, null), filtered.get("CUSTOM_SECRET"));
+}
+
+test "McpToolSet subprocess integration: env, cwd, naming policy, sanitization, execution, and error formatting" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
@@ -460,7 +551,7 @@ test "ToolSet subprocess integration: env, cwd, naming policy, sanitization, exe
     const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, allocator);
     defer allocator.free(tmp_path);
 
-    var tool_set = try ToolSet.init(allocator, io, &.{.{
+    var tool_set = try McpToolSet.init(allocator, io, &.{.{
         .name = "my.srv",
         .command = "sh",
         .args = &.{ "-c", mock_mcp_script },
@@ -481,7 +572,7 @@ test "ToolSet subprocess integration: env, cwd, naming policy, sanitization, exe
     var mock_provider = testing.MockProvider{};
     defer mock_provider.deinit();
 
-    var session = try agent.Session.init(allocator, io, mock_provider.provider(), .{
+    var session = try Session.init(allocator, io, mock_provider.provider(), .{
         .model = .{ .id = "mock-model", .display_name = "Mock Model" },
         .tools = ts_tools,
     });
@@ -535,7 +626,7 @@ test "ToolSet subprocess integration: env, cwd, naming policy, sanitization, exe
     try std.testing.expect(found_rpc_err);
 }
 
-test "ToolSet naming policies (.raw, .prefix_on_collision) and DuplicateToolName rejection" {
+test "McpToolSet naming policies (.raw, .prefix_on_collision) and DuplicateToolName rejection" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
@@ -572,7 +663,7 @@ test "ToolSet naming policies (.raw, .prefix_on_collision) and DuplicateToolName
 
     // 1. `.prefix_on_collision` prefixes both sibling collisions (`shared`) and `reserved_names` collisions (`shell`)
     {
-        var ts = try ToolSet.init(allocator, io, &.{
+        var ts = try McpToolSet.init(allocator, io, &.{
             .{ .name = "s1", .command = "sh", .args = &.{ "-c", single_tool_script }, .stderr = .ignore },
             .{ .name = "s2", .command = "sh", .args = &.{ "-c", second_tool_script }, .stderr = .ignore },
         }, .{
@@ -590,7 +681,7 @@ test "ToolSet naming policies (.raw, .prefix_on_collision) and DuplicateToolName
     }
 
     // 2. `.raw` rejects duplicate names across servers
-    try std.testing.expectError(error.DuplicateToolName, ToolSet.init(allocator, io, &.{
+    try std.testing.expectError(error.DuplicateToolName, McpToolSet.init(allocator, io, &.{
         .{ .name = "s1", .command = "sh", .args = &.{ "-c", single_tool_script }, .stderr = .ignore },
         .{ .name = "s2", .command = "sh", .args = &.{ "-c", second_tool_script }, .stderr = .ignore },
     }, .{
@@ -598,7 +689,7 @@ test "ToolSet naming policies (.raw, .prefix_on_collision) and DuplicateToolName
     }));
 
     // 3. `.raw` rejects collision against `reserved_names`
-    try std.testing.expectError(error.DuplicateToolName, ToolSet.init(allocator, io, &.{
+    try std.testing.expectError(error.DuplicateToolName, McpToolSet.init(allocator, io, &.{
         .{ .name = "s2", .command = "sh", .args = &.{ "-c", second_tool_script }, .stderr = .ignore },
     }, .{
         .naming_policy = .raw,
@@ -606,20 +697,20 @@ test "ToolSet naming policies (.raw, .prefix_on_collision) and DuplicateToolName
     }));
 }
 
-test "ToolSet fail-fast cleanup on second server failure and value-move pointer stability" {
+test "McpToolSet fail-fast cleanup on second server failure and value-move pointer stability" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
     // 1. First server succeeds, second server fails spawn -> first server cleaned up with zero leaks.
-    try std.testing.expectError(error.FileNotFound, ToolSet.init(allocator, io, &.{
+    try std.testing.expectError(error.FileNotFound, McpToolSet.init(allocator, io, &.{
         .{ .name = "ok", .command = "sh", .args = &.{ "-c", mock_mcp_script }, .stderr = .ignore },
         .{ .name = "bad", .command = "/nonexistent/mcp/binary", .stderr = .ignore },
     }, .{}));
 
-    // 2. Moving ToolSet by value preserves *McpTool and *Client pointer stability.
-    var original = try ToolSet.init(allocator, io, &.{.{
+    // 2. Moving McpToolSet by value preserves *McpTool and *Client pointer stability.
+    var original = try McpToolSet.init(allocator, io, &.{.{
         .name = "srv",
         .command = "sh",
         .args = &.{ "-c", mock_mcp_script },
@@ -631,7 +722,7 @@ test "ToolSet fail-fast cleanup on second server failure and value-move pointer 
 
     var mock_provider = testing.MockProvider{};
     defer mock_provider.deinit();
-    var session = try agent.Session.init(allocator, io, mock_provider.provider(), .{
+    var session = try Session.init(allocator, io, mock_provider.provider(), .{
         .model = .{ .id = "m", .display_name = "M" },
         .tools = moved.tools(),
     });
@@ -710,7 +801,7 @@ test "formatCallToolResult handles all ContentBlock variants, structuredContent 
     }
 }
 
-test "ToolSet.init skips tools/list when server does not advertise capabilities.tools and reports failed_server_name" {
+test "McpToolSet.init skips tools/list when server does not advertise capabilities.tools and returns error on broken server" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
@@ -732,29 +823,25 @@ test "ToolSet.init skips tools/list when server does not advertise capabilities.
             \\  esac
             \\done
         ;
-        var failed_name: ?[]const u8 = null;
-        var ts = try ToolSet.init(allocator, io, &.{.{
+        var ts = try McpToolSet.init(allocator, io, &.{.{
             .name = "resources_only",
             .command = "sh",
             .args = &.{ "-c", script },
             .stderr = .ignore,
-        }}, .{ .failed_server_name = &failed_name });
+        }}, .{});
         defer ts.deinit();
 
-        try std.testing.expectEqual(@as(?[]const u8, null), failed_name);
         try std.testing.expectEqual(@as(usize, 0), ts.tools().len);
     }
 
-    // 2. Failing server populates failed_server_name
+    // 2. Failing server returns TransportClosed cleanly
     {
-        var failed_name: ?[]const u8 = null;
-        const res = ToolSet.init(allocator, io, &.{.{
+        const res = McpToolSet.init(allocator, io, &.{.{
             .name = "broken_srv",
             .command = "sh",
             .args = &.{ "-c", "exit 1" },
             .stderr = .ignore,
-        }}, .{ .failed_server_name = &failed_name });
+        }}, .{});
         try std.testing.expectError(error.TransportClosed, res);
-        try std.testing.expectEqualStrings("broken_srv", failed_name.?);
     }
 }
