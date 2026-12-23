@@ -461,8 +461,8 @@ fn descriptorNeedsArena(comptime descriptor: llm.types.Tool) bool {
 
 /// Decodes a runtime `Argument.Value` into the comptime-validated Zig `TargetType`.
 ///
-/// Slice containers for `.array` parameters are allocated from `arena`; string slices
-/// and freeform `[]const Argument` slices borrow directly from `value`.
+/// Slice containers for `.array` parameters are allocated from `arena`; string slices,
+/// freeform `[]const Argument` slices, and `.any_of` `Argument.Value`s borrow directly from `value`.
 fn decodeValue(
     comptime param_type: llm.types.Tool.Param.Type,
     comptime required: bool,
