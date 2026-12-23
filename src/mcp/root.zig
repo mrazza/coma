@@ -4,6 +4,9 @@ const std = @import("std");
 
 pub const protocol = @import("protocol.zig");
 pub const schema = @import("schema.zig");
+pub const Transport = @import("Transport.zig");
+pub const StdioTransport = @import("StdioTransport.zig");
+pub const Client = @import("Client.zig");
 
 test {
     std.testing.refAllDecls(@This());

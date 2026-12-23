@@ -1,0 +1,1033 @@
+//! Multiplexed MCP client over a message-oriented `Transport`.
+
+const std = @import("std");
+const common = @import("common");
+const protocol = @import("protocol.zig");
+const Transport = @import("Transport.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const json_rpc = common.json_rpc;
+
+const Client = @This();
+
+pub const Options = struct {
+    client_info: protocol.Implementation = .{
+        .name = "coma",
+        .version = "0.1.0",
+    },
+    init_timeout_ms: ?u64 = 30_000,
+    list_timeout_ms: ?u64 = 30_000,
+    call_timeout_ms: ?u64 = 60_000,
+};
+
+pub const Error = error{
+    UnsupportedProtocolVersion,
+    InvalidResponse,
+    RpcError,
+} || Transport.Error || Io.Timeout.Error;
+
+pub const InitResult = struct {
+    parsed: std.json.Parsed(std.json.Value),
+    value: protocol.InitializeResult,
+
+    pub fn deinit(self: *InitResult) void {
+        self.parsed.deinit();
+    }
+};
+
+pub const ListedTools = struct {
+    arena: std.heap.ArenaAllocator,
+    tools: []const protocol.McpToolDef,
+
+    pub fn deinit(self: *ListedTools) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const CallResult = union(enum) {
+    ok: struct {
+        parsed: std.json.Parsed(std.json.Value),
+        value: protocol.CallToolResult,
+
+        pub fn deinit(self: *@This()) void {
+            self.parsed.deinit();
+        }
+    },
+    rpc_error: struct {
+        parsed: std.json.Parsed(std.json.Value),
+        err: json_rpc.Error,
+
+        pub fn deinit(self: *@This()) void {
+            self.parsed.deinit();
+        }
+    },
+
+    pub fn deinit(self: *CallResult) void {
+        switch (self.*) {
+            .ok => |*v| v.deinit(),
+            .rpc_error => |*e| e.deinit(),
+        }
+    }
+};
+
+const ResponseOutcome = union(enum) {
+    result: std.json.Parsed(std.json.Value),
+    rpc_error: struct {
+        parsed: std.json.Parsed(std.json.Value),
+        err: json_rpc.Error,
+    },
+    transport_closed,
+
+    fn deinit(self: *ResponseOutcome) void {
+        switch (self.*) {
+            .result => |*p| p.deinit(),
+            .rpc_error => |*e| e.parsed.deinit(),
+            .transport_closed => {},
+        }
+    }
+};
+
+const PendingRequest = struct {
+    event: Io.Event = .unset,
+    outcome: ?ResponseOutcome = null,
+
+    fn deinitOutcome(self: *PendingRequest) void {
+        if (self.outcome) |*o| {
+            o.deinit();
+            self.outcome = null;
+        }
+    }
+};
+
+allocator: Allocator,
+io: Io,
+transport: *Transport,
+options: Options,
+next_id: std.atomic.Value(u64),
+mutex: Io.Mutex,
+send_mutex: Io.Mutex,
+closed: bool,
+pending: std.AutoHashMapUnmanaged(u64, *PendingRequest),
+reader_group: Io.Group,
+
+/// Creates a heap-allocated `Client` and starts its background reader task.
+/// `allocator` must be thread-safe. `transport` is borrowed and must outlive `Client`.
+pub fn init(allocator: Allocator, io: Io, transport: *Transport, options: Options) (Allocator.Error || Io.ConcurrentError)!*Client {
+    const self = try allocator.create(Client);
+    errdefer allocator.destroy(self);
+
+    self.* = .{
+        .allocator = allocator,
+        .io = io,
+        .transport = transport,
+        .options = options,
+        .next_id = .init(1),
+        .mutex = .init,
+        .send_mutex = .init,
+        .closed = false,
+        .pending = .empty,
+        .reader_group = .init,
+    };
+
+    try self.reader_group.concurrent(io, readerLoop, .{self});
+    return self;
+}
+
+/// Closes the transport, waits for the reader task to exit, and frees client memory.
+pub fn deinit(self: *Client) void {
+    self.transport.close(self.io);
+    self.reader_group.cancel(self.io);
+
+    self.mutex.lockUncancelable(self.io);
+    var it = self.pending.valueIterator();
+    while (it.next()) |req_ptr| {
+        req_ptr.*.deinitOutcome();
+    }
+    self.pending.deinit(self.allocator);
+    self.mutex.unlock(self.io);
+
+    self.allocator.destroy(self);
+}
+
+/// Performs the MCP `initialize` handshake and sends `notifications/initialized`.
+pub fn initialize(self: *Client) Error!InitResult {
+    const outcome = try self.sendRequest(
+        self.allocator,
+        "initialize",
+        protocol.InitializeParams{
+            .protocolVersion = protocol.latest_protocol_version,
+            .capabilities = .{},
+            .clientInfo = self.options.client_info,
+        },
+        self.options.init_timeout_ms,
+    );
+
+    switch (outcome) {
+        .transport_closed => return error.TransportClosed,
+        .rpc_error => |*e| {
+            e.parsed.deinit();
+            return error.RpcError;
+        },
+        .result => |parsed_res| {
+            var parsed = parsed_res;
+            errdefer parsed.deinit();
+
+            const result_val = parsed.value.object.get("result") orelse return error.InvalidResponse;
+            const init_val = std.json.innerParseFromValue(
+                protocol.InitializeResult,
+                parsed.arena.allocator(),
+                result_val,
+                .{ .ignore_unknown_fields = true },
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidResponse,
+            };
+
+            if (!protocol.isSupportedProtocolVersion(init_val.protocolVersion)) {
+                return error.UnsupportedProtocolVersion;
+            }
+
+            try self.sendNotification(self.allocator, "notifications/initialized", @as(?struct {}, null));
+
+            return .{
+                .parsed = parsed,
+                .value = init_val,
+            };
+        },
+    }
+}
+
+fn cloneJsonValue(arena: Allocator, val: std.json.Value) Allocator.Error!std.json.Value {
+    return switch (val) {
+        .null, .bool, .integer, .float => val,
+        .string => |s| .{ .string = try arena.dupe(u8, s) },
+        .number_string => |s| .{ .number_string = try arena.dupe(u8, s) },
+        .array => |arr| blk: {
+            var cloned = try std.json.Array.initCapacity(arena, arr.items.len);
+            for (arr.items) |item| {
+                cloned.appendAssumeCapacity(try cloneJsonValue(arena, item));
+            }
+            break :blk .{ .array = cloned };
+        },
+        .object => |obj| blk: {
+            var cloned: std.json.ObjectMap = .empty;
+            try cloned.ensureTotalCapacity(arena, obj.count());
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const key = try arena.dupe(u8, entry.key_ptr.*);
+                const cloned_val = try cloneJsonValue(arena, entry.value_ptr.*);
+                cloned.putAssumeCapacityNoClobber(key, cloned_val);
+            }
+            break :blk .{ .object = cloned };
+        },
+    };
+}
+
+/// Lists all tools exposed by the MCP server, following `nextCursor` pagination.
+pub fn listTools(self: *Client, allocator: Allocator) Error!ListedTools {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+
+    const arena_alloc = arena.allocator();
+    var all_tools: std.ArrayList(protocol.McpToolDef) = .empty;
+    var cursor: ?[]const u8 = null;
+
+    while (true) {
+        const outcome = try self.sendRequest(
+            allocator,
+            "tools/list",
+            protocol.ListToolsParams{ .cursor = cursor },
+            self.options.list_timeout_ms,
+        );
+
+        switch (outcome) {
+            .transport_closed => return error.TransportClosed,
+            .rpc_error => |*e| {
+                e.parsed.deinit();
+                return error.RpcError;
+            },
+            .result => |parsed_res| {
+                var parsed = parsed_res;
+                defer parsed.deinit();
+
+                const result_val = parsed.value.object.get("result") orelse return error.InvalidResponse;
+                const page_res = std.json.innerParseFromValue(
+                    protocol.ListToolsResult,
+                    arena_alloc,
+                    result_val,
+                    .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidResponse,
+                };
+
+                try all_tools.ensureUnusedCapacity(arena_alloc, page_res.tools.len);
+                for (page_res.tools) |tool_def| {
+                    var cloned = tool_def;
+                    cloned.inputSchema = try cloneJsonValue(arena_alloc, tool_def.inputSchema);
+                    all_tools.appendAssumeCapacity(cloned);
+                }
+
+                if (page_res.nextCursor) |next| {
+                    if (next.len == 0) break;
+                    if (cursor) |prev| {
+                        if (std.mem.eql(u8, prev, next)) return error.InvalidResponse;
+                    }
+                    cursor = next;
+                } else {
+                    break;
+                }
+            },
+        }
+    }
+
+    const owned_tools = try all_tools.toOwnedSlice(arena_alloc);
+
+    return .{
+        .arena = arena,
+        .tools = owned_tools,
+    };
+}
+
+/// Calls an MCP tool by name with JSON arguments and returns the parsed `CallResult`.
+pub fn callTool(
+    self: *Client,
+    allocator: Allocator,
+    name: []const u8,
+    arguments: std.json.Value,
+) Error!CallResult {
+    const args_opt: ?std.json.Value = if (arguments == .null) null else arguments;
+    const outcome = try self.sendRequest(
+        allocator,
+        "tools/call",
+        protocol.CallToolParams{
+            .name = name,
+            .arguments = args_opt,
+        },
+        self.options.call_timeout_ms,
+    );
+
+    switch (outcome) {
+        .transport_closed => return error.TransportClosed,
+        .rpc_error => |e| return .{
+            .rpc_error = .{
+                .parsed = e.parsed,
+                .err = e.err,
+            },
+        },
+        .result => |parsed_res| {
+            var parsed = parsed_res;
+            errdefer parsed.deinit();
+
+            const result_val = parsed.value.object.get("result") orelse return error.InvalidResponse;
+            const call_val = std.json.innerParseFromValue(
+                protocol.CallToolResult,
+                parsed.arena.allocator(),
+                result_val,
+                .{ .ignore_unknown_fields = true },
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidResponse,
+            };
+
+            return .{
+                .ok = .{
+                    .parsed = parsed,
+                    .value = call_val,
+                },
+            };
+        },
+    }
+}
+
+fn sendNotification(self: *Client, allocator: Allocator, method: []const u8, params: anytype) Transport.Error!void {
+    const notif = json_rpc.Notification([]const u8, @TypeOf(params)){
+        .method = method,
+        .params = params,
+    };
+    const msg = try common.json.stringifyAlloc(allocator, notif, .{});
+    defer allocator.free(msg);
+
+    try self.send_mutex.lock(self.io);
+    defer self.send_mutex.unlock(self.io);
+
+    try self.transport.send(self.io, msg);
+}
+
+fn sendRequest(
+    self: *Client,
+    allocator: Allocator,
+    method: []const u8,
+    params: anytype,
+    timeout_ms: ?u64,
+) (Transport.Error || Io.Timeout.Error)!ResponseOutcome {
+    const id = self.next_id.fetchAdd(1, .monotonic);
+    const req = json_rpc.Request([]const u8, @TypeOf(params)){
+        .id = .{ .integer = @intCast(id) },
+        .method = method,
+        .params = params,
+    };
+    const msg = try common.json.stringifyAlloc(allocator, req, .{});
+    defer allocator.free(msg);
+
+    var pending_req: PendingRequest = .{};
+    var registered = false;
+
+    try self.mutex.lock(self.io);
+    if (self.closed) {
+        self.mutex.unlock(self.io);
+        return error.TransportClosed;
+    }
+    self.pending.put(self.allocator, id, &pending_req) catch |err| {
+        self.mutex.unlock(self.io);
+        return err;
+    };
+    registered = true;
+    self.mutex.unlock(self.io);
+
+    defer {
+        self.mutex.lockUncancelable(self.io);
+        if (registered) {
+            _ = self.pending.remove(id);
+        }
+        pending_req.deinitOutcome();
+        self.mutex.unlock(self.io);
+    }
+
+    {
+        try self.send_mutex.lock(self.io);
+        defer self.send_mutex.unlock(self.io);
+        try self.transport.send(self.io, msg);
+    }
+
+    if (timeout_ms) |ms| {
+        const timeout: Io.Timeout = .{
+            .duration = .{
+                .raw = .fromMilliseconds(@intCast(ms)),
+                .clock = .awake,
+            },
+        };
+        try pending_req.event.waitTimeout(self.io, timeout);
+    } else {
+        try pending_req.event.wait(self.io);
+    }
+
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    if (registered) {
+        _ = self.pending.remove(id);
+        registered = false;
+    }
+    const outcome = pending_req.outcome orelse return error.TransportClosed;
+    pending_req.outcome = null;
+    return outcome;
+}
+
+fn sendReply(self: *Client, reply: anytype) Transport.Error!void {
+    const msg = try common.json.stringifyAlloc(self.allocator, reply, .{});
+    defer self.allocator.free(msg);
+
+    try self.send_mutex.lock(self.io);
+    defer self.send_mutex.unlock(self.io);
+
+    try self.transport.send(self.io, msg);
+}
+
+fn failAllPending(self: *Client) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+
+    self.closed = true;
+    var it = self.pending.valueIterator();
+    while (it.next()) |req_ptr| {
+        const req = req_ptr.*;
+        req.outcome = .transport_closed;
+        req.event.set(self.io);
+    }
+    self.pending.clearRetainingCapacity();
+}
+
+fn readerLoop(self: *Client) Io.Cancelable!void {
+    defer self.failAllPending();
+
+    while (true) {
+        const raw = self.transport.receive(self.allocator) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.TransportClosed, error.SendFailed, error.ReceiveFailed, error.OutOfMemory => return,
+        };
+        defer self.allocator.free(raw);
+
+        var parsed = std.json.parseFromSlice(
+            std.json.Value,
+            self.allocator,
+            raw,
+            .{ .allocate = .alloc_always },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return,
+            else => continue,
+        };
+        var parsed_consumed = false;
+        defer if (!parsed_consumed) parsed.deinit();
+
+        const msg = json_rpc.parseIncomingMessage(parsed.value) catch continue;
+        switch (msg) {
+            .response => |resp| {
+                if (resp.id != .integer or resp.id.integer < 0) continue;
+                const req_id: u64 = @intCast(resp.id.integer);
+
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+
+                if (self.pending.fetchRemove(req_id)) |kv| {
+                    const req = kv.value;
+                    switch (resp.payload) {
+                        .result => req.outcome = .{ .result = parsed },
+                        .@"error" => |rpc_err| req.outcome = .{
+                            .rpc_error = .{
+                                .parsed = parsed,
+                                .err = rpc_err,
+                            },
+                        },
+                    }
+                    parsed_consumed = true;
+                    req.event.set(self.io);
+                }
+            },
+            .request => |req| {
+                if (std.mem.eql(u8, req.method, "ping")) {
+                    self.sendReply(json_rpc.ResultResponse(struct {}){
+                        .id = req.id,
+                        .result = .{},
+                    }) catch |err| switch (err) {
+                        error.Canceled => return error.Canceled,
+                        else => {},
+                    };
+                } else {
+                    self.sendReply(json_rpc.ErrorResponse{
+                        .id = req.id,
+                        .@"error" = .{
+                            .code = json_rpc.ErrorCode.method_not_found,
+                            .message = "Method not found",
+                        },
+                    }) catch |err| switch (err) {
+                        error.Canceled => return error.Canceled,
+                        else => {},
+                    };
+                }
+            },
+            .notification => {},
+        }
+    }
+}
+
+// --- Tests ---
+
+const MockTransport = struct {
+    allocator: Allocator,
+    transport: Transport,
+    mutex: Io.Mutex = .init,
+    recv_cond: Io.Condition = .init,
+    sent_cond: Io.Condition = .init,
+    closed: bool = false,
+    sent: std.ArrayList([]u8) = .empty,
+    inbox: std.ArrayList([]u8) = .empty,
+
+    const vtable: Transport.VTable = .{
+        .send = sendImpl,
+        .receive = receiveImpl,
+        .close = closeImpl,
+        .deinit = deinitImpl,
+    };
+
+    fn init(allocator: Allocator) MockTransport {
+        return .{
+            .allocator = allocator,
+            .transport = .{ .vtable = &vtable },
+        };
+    }
+
+    fn pushIncoming(self: *MockTransport, io: Io, msg: []const u8) !void {
+        const copy = try self.allocator.dupe(u8, msg);
+        errdefer self.allocator.free(copy);
+
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        try self.inbox.append(self.allocator, copy);
+        self.recv_cond.signal(io);
+    }
+
+    fn popSentWait(self: *MockTransport, io: Io) ![]u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.sent.items.len == 0) {
+            if (self.closed) return error.TransportClosed;
+            try self.sent_cond.wait(io, &self.mutex);
+        }
+        return self.sent.orderedRemove(0);
+    }
+
+    fn sendImpl(t: *Transport, io: Io, message: []const u8) Transport.Error!void {
+        const self: *MockTransport = @fieldParentPtr("transport", t);
+        const copy = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(copy);
+
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.closed) {
+            self.allocator.free(copy);
+            return error.TransportClosed;
+        }
+        try self.sent.append(self.allocator, copy);
+        self.sent_cond.signal(io);
+    }
+
+    fn receiveImpl(t: *Transport, allocator: Allocator) Transport.Error![]u8 {
+        const self: *MockTransport = @fieldParentPtr("transport", t);
+        const io = std.testing.io;
+
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        while (self.inbox.items.len == 0) {
+            if (self.closed) return error.TransportClosed;
+            try self.recv_cond.wait(io, &self.mutex);
+        }
+
+        const raw = self.inbox.orderedRemove(0);
+        defer self.allocator.free(raw);
+        return try allocator.dupe(u8, raw);
+    }
+
+    fn closeImpl(t: *Transport, io: Io) void {
+        const self: *MockTransport = @fieldParentPtr("transport", t);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.closed = true;
+        self.recv_cond.broadcast(io);
+        self.sent_cond.broadcast(io);
+    }
+
+    fn deinitImpl(t: *Transport, io: Io) void {
+        const self: *MockTransport = @fieldParentPtr("transport", t);
+        closeImpl(t, io);
+        for (self.sent.items) |s| self.allocator.free(s);
+        self.sent.deinit(self.allocator);
+        for (self.inbox.items) |m| self.allocator.free(m);
+        self.inbox.deinit(self.allocator);
+    }
+};
+
+test "Client initialize handshake negotiates supported version and rejects unsupported version" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Supported version
+    {
+        var mock = MockTransport.init(allocator);
+        defer mock.transport.deinit(io);
+
+        const client = try Client.init(allocator, io, &mock.transport, .{});
+        defer client.deinit();
+
+        const ServerTask = struct {
+            fn run(m: *MockTransport, task_io: Io, alloc: Allocator) !void {
+                const req_raw = try m.popSentWait(task_io);
+                defer alloc.free(req_raw);
+                const parsed = try std.json.parseFromSlice(std.json.Value, alloc, req_raw, .{});
+                defer parsed.deinit();
+                try std.testing.expectEqualStrings("initialize", parsed.value.object.get("method").?.string);
+                const id = parsed.value.object.get("id").?.integer;
+
+                const reply = try std.fmt.allocPrint(alloc,
+                    \\{{"jsonrpc":"2.0","id":{d},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"mock","version":"1.0"}}}}}}
+                , .{id});
+                defer alloc.free(reply);
+                try m.pushIncoming(task_io, reply);
+
+                const notif_raw = try m.popSentWait(task_io);
+                defer alloc.free(notif_raw);
+                const notif = try std.json.parseFromSlice(std.json.Value, alloc, notif_raw, .{});
+                defer notif.deinit();
+                try std.testing.expectEqualStrings("notifications/initialized", notif.value.object.get("method").?.string);
+                try std.testing.expect(notif.value.object.get("id") == null);
+            }
+        };
+
+        var server_fut = try io.concurrent(ServerTask.run, .{ &mock, io, allocator });
+        defer _ = server_fut.cancel(io) catch {};
+
+        var init_res = try client.initialize();
+        defer init_res.deinit();
+        try std.testing.expectEqualStrings("2024-11-05", init_res.value.protocolVersion);
+        try std.testing.expectEqualStrings("mock", init_res.value.serverInfo.?.name);
+        try server_fut.await(io);
+    }
+
+    // Unsupported version
+    {
+        var mock = MockTransport.init(allocator);
+        defer mock.transport.deinit(io);
+
+        const client = try Client.init(allocator, io, &mock.transport, .{});
+        defer client.deinit();
+
+        const ServerTask = struct {
+            fn run(m: *MockTransport, task_io: Io, alloc: Allocator) !void {
+                const req_raw = try m.popSentWait(task_io);
+                defer alloc.free(req_raw);
+                const parsed = try std.json.parseFromSlice(std.json.Value, alloc, req_raw, .{});
+                defer parsed.deinit();
+                const id = parsed.value.object.get("id").?.integer;
+
+                const reply = try std.fmt.allocPrint(alloc,
+                    \\{{"jsonrpc":"2.0","id":{d},"result":{{"protocolVersion":"1999-01-01"}}}}
+                , .{id});
+                defer alloc.free(reply);
+                try m.pushIncoming(task_io, reply);
+            }
+        };
+
+        var server_fut = try io.concurrent(ServerTask.run, .{ &mock, io, allocator });
+        defer _ = server_fut.cancel(io) catch {};
+
+        try std.testing.expectError(error.UnsupportedProtocolVersion, client.initialize());
+        try server_fut.await(io);
+    }
+}
+
+test "Client listTools paginates across pages via nextCursor" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mock = MockTransport.init(allocator);
+    defer mock.transport.deinit(io);
+
+    const client = try Client.init(allocator, io, &mock.transport, .{});
+    defer client.deinit();
+
+    const ServerTask = struct {
+        fn run(m: *MockTransport, task_io: Io, alloc: Allocator) !void {
+            // Page 1
+            {
+                const req_raw = try m.popSentWait(task_io);
+                defer alloc.free(req_raw);
+                const parsed = try std.json.parseFromSlice(std.json.Value, alloc, req_raw, .{});
+                defer parsed.deinit();
+                const id = parsed.value.object.get("id").?.integer;
+
+                const reply = try std.fmt.allocPrint(alloc,
+                    \\{{"jsonrpc":"2.0","id":{d},"result":{{"tools":[{{"name":"t1","description":"first","inputSchema":{{"type":"object","properties":{{"a":{{"type":"string"}}}}}}}}],"nextCursor":"page2"}}}}
+                , .{id});
+                defer alloc.free(reply);
+                try m.pushIncoming(task_io, reply);
+            }
+            // Page 2
+            {
+                const req_raw = try m.popSentWait(task_io);
+                defer alloc.free(req_raw);
+                const parsed = try std.json.parseFromSlice(std.json.Value, alloc, req_raw, .{});
+                defer parsed.deinit();
+                const id = parsed.value.object.get("id").?.integer;
+                const cursor = parsed.value.object.get("params").?.object.get("cursor").?.string;
+                try std.testing.expectEqualStrings("page2", cursor);
+
+                const reply = try std.fmt.allocPrint(alloc,
+                    \\{{"jsonrpc":"2.0","id":{d},"result":{{"tools":[{{"name":"t2","description":"second","inputSchema":{{"type":"object"}}}}],"nextCursor":""}}}}
+                , .{id});
+                defer alloc.free(reply);
+                try m.pushIncoming(task_io, reply);
+            }
+        }
+    };
+
+    var server_fut = try io.concurrent(ServerTask.run, .{ &mock, io, allocator });
+    defer _ = server_fut.cancel(io) catch {};
+
+    var listed = try client.listTools(allocator);
+    defer listed.deinit();
+
+    try server_fut.await(io);
+    try std.testing.expectEqual(@as(usize, 2), listed.tools.len);
+    try std.testing.expectEqualStrings("t1", listed.tools[0].name);
+    try std.testing.expectEqualStrings("t2", listed.tools[1].name);
+    try std.testing.expect(listed.tools[0].inputSchema.object.get("properties") != null);
+}
+
+test "Client multiplexes concurrent tools/call out-of-order and handles ping, unknown request, notifications" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mock = MockTransport.init(allocator);
+    defer mock.transport.deinit(io);
+
+    const client = try Client.init(allocator, io, &mock.transport, .{});
+    defer client.deinit();
+
+    const ServerTask = struct {
+        fn run(m: *MockTransport, task_io: Io, alloc: Allocator) !void {
+            // Wait for two concurrent tool call requests
+            const raw1 = try m.popSentWait(task_io);
+            defer alloc.free(raw1);
+            const raw2 = try m.popSentWait(task_io);
+            defer alloc.free(raw2);
+
+            const p1 = try std.json.parseFromSlice(std.json.Value, alloc, raw1, .{});
+            defer p1.deinit();
+            const p2 = try std.json.parseFromSlice(std.json.Value, alloc, raw2, .{});
+            defer p2.deinit();
+
+            const id1 = p1.value.object.get("id").?.integer;
+            const name1 = p1.value.object.get("params").?.object.get("name").?.string;
+            const id2 = p2.value.object.get("id").?.integer;
+            const name2 = p2.value.object.get("params").?.object.get("name").?.string;
+
+            // Inject notification (should be ignored)
+            try m.pushIncoming(task_io,
+                \\{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":50}}
+            );
+
+            // Inject server ping request -> expect {} reply
+            try m.pushIncoming(task_io,
+                \\{"jsonrpc":"2.0","id":"srv-ping","method":"ping"}
+            );
+            const ping_reply_raw = try m.popSentWait(task_io);
+            defer alloc.free(ping_reply_raw);
+            const ping_reply = try std.json.parseFromSlice(std.json.Value, alloc, ping_reply_raw, .{});
+            defer ping_reply.deinit();
+            try std.testing.expectEqualStrings("srv-ping", ping_reply.value.object.get("id").?.string);
+            try std.testing.expect(ping_reply.value.object.get("result").? == .object);
+
+            // Inject unknown server request -> expect -32601 reply
+            try m.pushIncoming(task_io,
+                \\{"jsonrpc":"2.0","id":999,"method":"sampling/createMessage"}
+            );
+            const unk_reply_raw = try m.popSentWait(task_io);
+            defer alloc.free(unk_reply_raw);
+            const unk_reply = try std.json.parseFromSlice(std.json.Value, alloc, unk_reply_raw, .{});
+            defer unk_reply.deinit();
+            try std.testing.expectEqual(@as(i64, 999), unk_reply.value.object.get("id").?.integer);
+            try std.testing.expectEqual(@as(i64, -32601), unk_reply.value.object.get("error").?.object.get("code").?.integer);
+
+            // Also inject a malformed negative-id response (must not crash)
+            try m.pushIncoming(task_io,
+                \\{"jsonrpc":"2.0","id":-5,"result":{}}
+            );
+
+            // Reply out of order: second request first, then first request
+            const r2 = try std.fmt.allocPrint(alloc,
+                \\{{"jsonrpc":"2.0","id":{d},"result":{{"content":[{{"type":"text","text":"res:{s}"}}]}}}}
+            , .{ id2, name2 });
+            defer alloc.free(r2);
+            try m.pushIncoming(task_io, r2);
+
+            const r1 = try std.fmt.allocPrint(alloc,
+                \\{{"jsonrpc":"2.0","id":{d},"result":{{"content":[{{"type":"text","text":"res:{s}"}}]}}}}
+            , .{ id1, name1 });
+            defer alloc.free(r1);
+            try m.pushIncoming(task_io, r1);
+        }
+    };
+
+    var server_fut = try io.concurrent(ServerTask.run, .{ &mock, io, allocator });
+    defer _ = server_fut.cancel(io) catch {};
+
+    const Caller = struct {
+        fn call(c: *Client, alloc: Allocator, tool_name: []const u8) ![]u8 {
+            var res = try c.callTool(alloc, tool_name, .{ .object = .empty });
+            defer res.deinit();
+            return try alloc.dupe(u8, res.ok.value.content[0].text.text);
+        }
+    };
+
+    var f1 = try io.concurrent(Caller.call, .{ client, allocator, "alpha" });
+    var awaited1 = false;
+    defer if (!awaited1) if (f1.cancel(io)) |s| allocator.free(s) else |_| {};
+
+    var f2 = try io.concurrent(Caller.call, .{ client, allocator, "beta" });
+    var awaited2 = false;
+    defer if (!awaited2) if (f2.cancel(io)) |s| allocator.free(s) else |_| {};
+
+    const out1 = blk: {
+        awaited1 = true;
+        break :blk try f1.await(io);
+    };
+    defer allocator.free(out1);
+    const out2 = blk: {
+        awaited2 = true;
+        break :blk try f2.await(io);
+    };
+    defer allocator.free(out2);
+
+    try server_fut.await(io);
+    try std.testing.expectEqualStrings("res:alpha", out1);
+    try std.testing.expectEqualStrings("res:beta", out2);
+}
+
+test "Client request timeout cleans up pending map and late response without leaks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mock = MockTransport.init(allocator);
+    defer mock.transport.deinit(io);
+
+    const client = try Client.init(allocator, io, &mock.transport, .{
+        .call_timeout_ms = 20,
+    });
+    defer client.deinit();
+
+    try std.testing.expectError(error.Timeout, client.callTool(allocator, "slow", .null));
+
+    // Late response arriving after timeout must be discarded cleanly without leaking
+    const req_raw = try mock.popSentWait(io);
+    defer allocator.free(req_raw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, req_raw, .{});
+    defer parsed.deinit();
+    const id = parsed.value.object.get("id").?.integer;
+
+    const late_reply = try std.fmt.allocPrint(allocator,
+        \\{{"jsonrpc":"2.0","id":{d},"result":{{"content":[{{"type":"text","text":"late"}}]}}}}
+    , .{id});
+    defer allocator.free(late_reply);
+    try mock.pushIncoming(io, late_reply);
+
+    // Yield briefly so readerLoop processes the late reply before deinit
+    try io.sleep(.fromMilliseconds(15), .awake);
+}
+
+test "Client abrupt transport EOF wakes pending callers with error.TransportClosed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mock = MockTransport.init(allocator);
+    defer mock.transport.deinit(io);
+
+    const client = try Client.init(allocator, io, &mock.transport, .{
+        .call_timeout_ms = 5_000,
+    });
+    defer client.deinit();
+
+    const Caller = struct {
+        fn call(c: *Client, alloc: Allocator) !void {
+            var res = try c.callTool(alloc, "wait_forever", .null);
+            res.deinit();
+        }
+    };
+
+    var f = try io.concurrent(Caller.call, .{ client, allocator });
+    defer _ = f.cancel(io) catch {};
+
+    const sent = try mock.popSentWait(io);
+    allocator.free(sent);
+
+    // Abruptly close transport
+    mock.transport.close(io);
+
+    try std.testing.expectError(error.TransportClosed, f.await(io));
+}
+
+test "Client listTools OOM FailingAllocator sweep across 2-page pagination leaks nothing" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ServerTask = struct {
+        fn run(m: *MockTransport, task_io: Io, alloc: Allocator) void {
+            // Page 1
+            const req1 = m.popSentWait(task_io) catch return;
+            defer alloc.free(req1);
+            const p1 = std.json.parseFromSlice(std.json.Value, alloc, req1, .{}) catch return;
+            defer p1.deinit();
+            const id1 = p1.value.object.get("id").?.integer;
+
+            const r1 = std.fmt.allocPrint(alloc,
+                \\{{"jsonrpc":"2.0","id":{d},"result":{{"tools":[{{"name":"t1","description":"first","inputSchema":{{"type":"object","properties":{{"a":{{"type":"string"}}}}}}}}],"nextCursor":"page2"}}}}
+            , .{id1}) catch return;
+            defer alloc.free(r1);
+            m.pushIncoming(task_io, r1) catch return;
+
+            // Page 2
+            const req2 = m.popSentWait(task_io) catch return;
+            defer alloc.free(req2);
+            const p2 = std.json.parseFromSlice(std.json.Value, alloc, req2, .{}) catch return;
+            defer p2.deinit();
+            const id2 = p2.value.object.get("id").?.integer;
+
+            const r2 = std.fmt.allocPrint(alloc,
+                \\{{"jsonrpc":"2.0","id":{d},"result":{{"tools":[{{"name":"t2","description":"second","inputSchema":{{"type":"object"}}}}]}}}}
+            , .{id2}) catch return;
+            defer alloc.free(r2);
+            m.pushIncoming(task_io, r2) catch return;
+        }
+    };
+
+    var reached_success = false;
+    for (0..40) |fail_index| {
+        var mock = MockTransport.init(allocator);
+        defer mock.transport.deinit(io);
+
+        const client = try Client.init(allocator, io, &mock.transport, .{});
+        defer client.deinit();
+
+        var server_fut = try io.concurrent(ServerTask.run, .{ &mock, io, allocator });
+        defer server_fut.await(io);
+
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        if (client.listTools(failing.allocator())) |listed_val| {
+            var listed = listed_val;
+            defer listed.deinit();
+            try std.testing.expectEqual(@as(usize, 2), listed.tools.len);
+            reached_success = true;
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            mock.transport.close(io);
+        }
+    }
+    try std.testing.expect(reached_success);
+}
+
+test "Client readerLoop OOM during parseFromSlice fails pending calls immediately without waiting for timeout" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mock = MockTransport.init(allocator);
+    defer mock.transport.deinit(io);
+
+    // Allocations using client's allocator:
+    // 0: allocator.create(Client)
+    // 1: self.pending.put(self.allocator, ...)
+    // 2: self.transport.receive(self.allocator)
+    // 3+: std.json.parseFromSlice(std.json.Value, self.allocator, ...) -> triggers OOM
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 3 });
+    const client = try Client.init(failing.allocator(), io, &mock.transport, .{
+        .call_timeout_ms = 30_000,
+    });
+    defer client.deinit();
+
+    const ServerTask = struct {
+        fn run(m: *MockTransport, task_io: Io, alloc: Allocator) !void {
+            const req_raw = try m.popSentWait(task_io);
+            defer alloc.free(req_raw);
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, req_raw, .{});
+            defer parsed.deinit();
+            const id = parsed.value.object.get("id").?.integer;
+
+            const reply = try std.fmt.allocPrint(alloc,
+                \\{{"jsonrpc":"2.0","id":{d},"result":{{"content":[{{"type":"text","text":"ok"}}]}}}}
+            , .{id});
+            defer alloc.free(reply);
+            try m.pushIncoming(task_io, reply);
+        }
+    };
+
+    var server_fut = try io.concurrent(ServerTask.run, .{ &mock, io, allocator });
+    defer _ = server_fut.cancel(io) catch {};
+
+    const start_ts = Io.Clock.awake.now(io);
+    try std.testing.expectError(error.TransportClosed, client.callTool(allocator, "oom_test", .null));
+    const elapsed_ms = start_ts.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+
+    try server_fut.await(io);
+    try std.testing.expect(elapsed_ms < 5_000);
+}
