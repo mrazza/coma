@@ -113,7 +113,13 @@ pub fn printMarkdown(stream_ctx: *StreamContext, text: []const u8) void {
     }
 }
 
-fn printArgumentValue(value: llm.types.Argument.Value) void {
+const max_print_depth: usize = 64;
+
+fn printArgumentValue(value: llm.types.Argument.Value, depth: usize) void {
+    if (depth > max_print_depth) {
+        std.debug.print("...", .{});
+        return;
+    }
     switch (value) {
         .null => std.debug.print("null", .{}),
         .string => |s| std.debug.print("\"{s}\"", .{s}),
@@ -124,7 +130,7 @@ fn printArgumentValue(value: llm.types.Argument.Value) void {
             std.debug.print("[", .{});
             for (items, 0..) |item, idx| {
                 if (idx > 0) std.debug.print(", ", .{});
-                printArgumentValue(item);
+                printArgumentValue(item, depth + 1);
             }
             std.debug.print("]", .{});
         },
@@ -133,7 +139,7 @@ fn printArgumentValue(value: llm.types.Argument.Value) void {
             for (fields, 0..) |field, idx| {
                 if (idx > 0) std.debug.print(", ", .{});
                 std.debug.print("{s}: ", .{field.name});
-                printArgumentValue(field.value);
+                printArgumentValue(field.value, depth + 1);
             }
             std.debug.print("}}", .{});
         },
@@ -191,7 +197,7 @@ pub fn streamCallback(ctx: ?*anyopaque, agent_chunk: types.StreamingChunk) void 
                                 .tool_call => |dt| {
                                     for (dt.arguments) |arg| {
                                         std.debug.print("  {s}({s}): ", .{ dt.id, arg.name });
-                                        printArgumentValue(arg.value);
+                                        printArgumentValue(arg.value, 0);
                                         std.debug.print("\n", .{});
                                     }
                                 },

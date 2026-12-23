@@ -2,15 +2,43 @@ const std = @import("std");
 const common = @import("common");
 const llm = @import("llm");
 
-fn parseObjectMapToArguments(arena: std.mem.Allocator, obj: std.json.ObjectMap) std.mem.Allocator.Error![]const llm.types.Argument {
-    const result = try arena.alloc(llm.types.Argument, obj.count());
+const max_json_depth: usize = 64;
+
+fn isSkippedKey(key: []const u8, skip_keys: []const []const u8) bool {
+    for (skip_keys) |skip| {
+        if (std.mem.eql(u8, key, skip)) return true;
+    }
+    return false;
+}
+
+fn parseObjectMapToArguments(
+    arena: std.mem.Allocator,
+    obj: std.json.ObjectMap,
+    skip_keys: []const []const u8,
+    depth: usize,
+) (std.mem.Allocator.Error || error{UnexpectedToken})![]const llm.types.Argument {
+    if (depth > max_json_depth) return error.UnexpectedToken;
+
+    var count: usize = 0;
+    if (skip_keys.len == 0) {
+        count = obj.count();
+    } else {
+        var count_it = obj.iterator();
+        while (count_it.next()) |entry| {
+            if (!isSkippedKey(entry.key_ptr.*, skip_keys)) count += 1;
+        }
+    }
+
+    const result = try arena.alloc(llm.types.Argument, count);
     var it = obj.iterator();
     var i: usize = 0;
-    while (it.next()) |entry| : (i += 1) {
+    while (it.next()) |entry| {
+        if (skip_keys.len > 0 and isSkippedKey(entry.key_ptr.*, skip_keys)) continue;
         result[i] = .{
             .name = entry.key_ptr.*,
-            .value = try jsonValueToArgumentValue(arena, entry.value_ptr.*),
+            .value = try jsonValueToArgumentValue(arena, entry.value_ptr.*, depth + 1),
         };
+        i += 1;
     }
     return result;
 }
@@ -19,7 +47,12 @@ fn parseObjectMapToArguments(arena: std.mem.Allocator, obj: std.json.ObjectMap) 
 ///
 /// Arena contract: allocates `.array` and `.object` container slices from `arena`,
 /// while borrowing `.string` slices and `ObjectMap` keys from `val`.
-fn jsonValueToArgumentValue(arena: std.mem.Allocator, val: std.json.Value) std.mem.Allocator.Error!llm.types.Argument.Value {
+fn jsonValueToArgumentValue(
+    arena: std.mem.Allocator,
+    val: std.json.Value,
+    depth: usize,
+) (std.mem.Allocator.Error || error{UnexpectedToken})!llm.types.Argument.Value {
+    if (depth > max_json_depth) return error.UnexpectedToken;
     return switch (val) {
         .null => .null,
         .bool => |b| .{ .boolean = b },
@@ -29,11 +62,11 @@ fn jsonValueToArgumentValue(arena: std.mem.Allocator, val: std.json.Value) std.m
         .array => |arr| {
             const items = try arena.alloc(llm.types.Argument.Value, arr.items.len);
             for (arr.items, 0..) |item, i| {
-                items[i] = try jsonValueToArgumentValue(arena, item);
+                items[i] = try jsonValueToArgumentValue(arena, item, depth + 1);
             }
             return .{ .array = items };
         },
-        .object => |obj| .{ .object = try parseObjectMapToArguments(arena, obj) },
+        .object => |obj| .{ .object = try parseObjectMapToArguments(arena, obj, &.{}, depth + 1) },
     };
 }
 
@@ -100,8 +133,10 @@ pub const Function = struct {
                 switch (self.kind) {
                     .string => |maybe_enum| {
                         if (maybe_enum) |values| {
-                            try jw.objectField("enum");
-                            try jw.write(values);
+                            if (values.len > 0) {
+                                try jw.objectField("enum");
+                                try jw.write(values);
+                            }
                         }
                     },
                     .integer, .number, .boolean => {},
@@ -252,7 +287,7 @@ pub const FunctionArgument = llm.types.Argument;
 /// `.string` slices and `ObjectMap` keys from `source`.
 pub fn parseArgumentsFromJsonObject(arena: std.mem.Allocator, source: std.json.Value) ![]const FunctionArgument {
     if (source != .object) return error.UnexpectedToken;
-    return parseObjectMapToArguments(arena, source.object);
+    return parseObjectMapToArguments(arena, source.object, &.{}, 0);
 }
 
 /// Represents a request from the model to execute a function.
@@ -268,23 +303,11 @@ pub const FunctionCall = struct {
         const name = try std.json.innerParseFromValue([]const u8, arena, source.object.get("name") orelse return error.MissingField, options);
         const arguments_value = source.object.get("arguments") orelse return error.MissingField;
         if (arguments_value != .object) return error.UnexpectedToken;
-        var arguments: std.ArrayList(FunctionArgument) = .empty;
-        var argument_iterator = arguments_value.object.iterator();
-        while (argument_iterator.next()) |arg| {
-            const key = arg.key_ptr.*;
-            if (std.mem.eql(u8, key, "name") or std.mem.eql(u8, key, "id")) {
-                continue;
-            }
-            const value = try jsonValueToArgumentValue(arena, arg.value_ptr.*);
-            try arguments.append(arena, .{
-                .name = key,
-                .value = value,
-            });
-        }
+        const arguments = try parseObjectMapToArguments(arena, arguments_value.object, &.{ "name", "id" }, 0);
         return .{
             .id = id,
             .name = name,
-            .arguments = try arguments.toOwnedSlice(arena),
+            .arguments = arguments,
         };
     }
 };
@@ -938,4 +961,37 @@ test "InteractionStreamEvent jsonParse step.start function_call with invalid arg
     const allocator = std.testing.allocator;
     const payload = "{ \"index\": 0, \"step\": {\"type\": \"function_call\", \"id\":\"un6k8t18\", \"name\": \"get_weather\", \"arguments\":[]}, \"event_type\": \"step.start\" }";
     try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(InteractionStreamEvent, allocator, payload, .{ .ignore_unknown_fields = true }));
+}
+
+test "parseArgumentsFromJsonObject rejects nesting exceeding max_json_depth" {
+    const allocator = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+
+    try buf.appendSlice(allocator, "{\"deep\":");
+    for (0..max_json_depth + 5) |_| {
+        try buf.append(allocator, '[');
+    }
+    try buf.append(allocator, '1');
+    for (0..max_json_depth + 5) |_| {
+        try buf.append(allocator, ']');
+    }
+    try buf.append(allocator, '}');
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, buf.items, .{});
+    defer parsed.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.UnexpectedToken, parseArgumentsFromJsonObject(arena.allocator(), parsed.value));
+}
+
+test "Schema jsonStringify omits empty enum slice" {
+    const allocator = std.testing.allocator;
+    const schema: Function.Parameters.Schema = .{
+        .kind = .{ .string = &.{} },
+    };
+    const json_str = try std.json.Stringify.valueAlloc(allocator, schema, .{});
+    defer allocator.free(json_str);
+    try std.testing.expectEqualStrings("{\"type\":\"string\"}", json_str);
 }
