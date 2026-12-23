@@ -19,8 +19,8 @@ pub const McpServerConversionResult = union(enum) {
 /// Converts ACP `client_api.McpServer` wire entries into `agent.types.McpServerConfig` entries
 /// allocated inside `arena`.
 ///
-/// Validates all entries up front; if any entry uses an unsupported transport (`.http`,
-/// `.sse`, `.acp`), returns `.{ .unsupported_transport = tag }` without partial results.
+/// Validates all entries up front; if any entry uses an unsupported transport (`.sse`,
+/// `.acp`), returns `.{ .unsupported_transport = tag }` without partial results.
 /// String slices borrow from `acp_servers`.
 pub fn mcpServersFromAcp(
     arena: Allocator,
@@ -28,8 +28,8 @@ pub fn mcpServersFromAcp(
 ) Allocator.Error!McpServerConversionResult {
     for (acp_servers) |srv| {
         switch (srv) {
-            .stdio => {},
-            .http, .sse, .acp => return .{ .unsupported_transport = std.meta.activeTag(srv) },
+            .stdio, .http => {},
+            .sse, .acp => return .{ .unsupported_transport = std.meta.activeTag(srv) },
         }
     }
 
@@ -37,19 +37,36 @@ pub fn mcpServersFromAcp(
 
     const configs = try arena.alloc(agent.types.McpServerConfig, acp_servers.len);
     for (acp_servers, 0..) |srv, i| {
-        const stdio_cfg = srv.stdio;
-        const env_vars = try arena.alloc(agent.types.McpEnvVar, stdio_cfg.env.len);
-        for (stdio_cfg.env, 0..) |e, j| {
-            env_vars[j] = .{ .name = e.name, .value = e.value };
-        }
-        configs[i] = .{
-            .stdio = .{
-                .name = stdio_cfg.name,
-                .command = stdio_cfg.command,
-                .args = stdio_cfg.args,
-                .env = env_vars,
+        switch (srv) {
+            .stdio => |stdio_cfg| {
+                const env_vars = try arena.alloc(agent.types.McpEnvVar, stdio_cfg.env.len);
+                for (stdio_cfg.env, 0..) |e, j| {
+                    env_vars[j] = .{ .name = e.name, .value = e.value };
+                }
+                configs[i] = .{
+                    .stdio = .{
+                        .name = stdio_cfg.name,
+                        .command = stdio_cfg.command,
+                        .args = stdio_cfg.args,
+                        .env = env_vars,
+                    },
+                };
             },
-        };
+            .http => |http_cfg| {
+                const headers = try arena.alloc(agent.types.McpHttpHeader, http_cfg.headers.len);
+                for (http_cfg.headers, 0..) |h, j| {
+                    headers[j] = .{ .name = h.name, .value = h.value };
+                }
+                configs[i] = .{
+                    .http = .{
+                        .name = http_cfg.name,
+                        .url = http_cfg.url,
+                        .headers = headers,
+                    },
+                };
+            },
+            .sse, .acp => unreachable,
+        }
     }
 
     return .{ .ok = configs };
@@ -449,17 +466,38 @@ test mcpServersFromAcp {
         try std.testing.expectEqual(@as(?[]const u8, null), s.cwd);
     }
 
-    // 3. Unsupported transports fail fast before returning partial results
+    // 3. Valid http entries convert name, url, and headers (including mixed stdio + http)
+    {
+        const hdrs = [_]client_api.HttpHeader{
+            .{ .name = "Authorization", .value = "Bearer xyz" },
+        };
+        const res = try mcpServersFromAcp(alloc, &.{
+            .{ .stdio = .{ .name = "s1", .command = "mock-mcp-server" } },
+            .{ .http = .{
+                .name = "mm",
+                .url = "http://127.0.0.1:8000/mcp",
+                .headers = &hdrs,
+            } },
+        });
+        try std.testing.expect(res == .ok);
+        try std.testing.expectEqual(@as(usize, 2), res.ok.len);
+        try std.testing.expect(res.ok[0] == .stdio);
+        try std.testing.expect(res.ok[1] == .http);
+        const h = res.ok[1].http;
+        try std.testing.expectEqualStrings("mm", h.name);
+        try std.testing.expectEqualStrings("http://127.0.0.1:8000/mcp", h.url);
+        try std.testing.expectEqual(@as(usize, 1), h.headers.len);
+        try std.testing.expectEqualStrings("Authorization", h.headers[0].name);
+        try std.testing.expectEqualStrings("Bearer xyz", h.headers[0].value);
+    }
+
+    // 4. Unsupported transports fail fast before returning partial results
     {
         const res = try mcpServersFromAcp(alloc, &.{
             .{ .stdio = .{ .name = "ok", .command = "mock-mcp-server" } },
-            .{ .http = {} },
+            .{ .sse = {} },
         });
         try std.testing.expect(res == .unsupported_transport);
-        try std.testing.expectEqual(client_api.McpServerType.http, res.unsupported_transport);
-    }
-    {
-        const res = try mcpServersFromAcp(alloc, &.{.{ .sse = {} }});
         try std.testing.expectEqual(client_api.McpServerType.sse, res.unsupported_transport);
     }
     {

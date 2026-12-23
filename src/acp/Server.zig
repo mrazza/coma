@@ -191,7 +191,7 @@ fn handleInitialize(self: *const Server, writer: *JsonRpcWriter, id: shared_api.
                 .loadSession = null,
                 .promptCapabilities = null,
                 .mcpCapabilities = .{
-                    .http = false,
+                    .http = true,
                     .sse = false,
                 },
                 .sessionCapabilities = null,
@@ -229,10 +229,10 @@ fn handleSessionNew(self: *Server, arena: Allocator, writer: *JsonRpcWriter, id:
         .unsupported_transport => |transport_tag| {
             const msg = std.fmt.allocPrint(
                 arena,
-                "Unsupported MCP server transport '{s}': only stdio is supported",
+                "Unsupported MCP server transport '{s}': only stdio and http are supported",
                 .{@tagName(transport_tag)},
             ) catch null;
-            try self.sendError(writer, id, .invalid_params, msg orelse "Unsupported MCP server transport: only stdio is supported");
+            try self.sendError(writer, id, .invalid_params, msg orelse "Unsupported MCP server transport: only stdio and http are supported");
             return;
         },
     };
@@ -1251,7 +1251,7 @@ test "Server aborts loop on error.MessageTooLarge instead of continuing on desyn
     try std.testing.expectEqual(@as(?[]const u8, null), lines.next());
 }
 
-test "Server initialize advertises mcpCapabilities http=false sse=false" {
+test "Server initialize advertises mcpCapabilities http=true sse=false" {
     const allocator = std.testing.allocator;
 
     const input =
@@ -1273,11 +1273,11 @@ test "Server initialize advertises mcpCapabilities http=false sse=false" {
     const result = parsed.value.object.get("result").?.object;
     const caps = result.get("agentCapabilities").?.object;
     const mcp_caps = caps.get("mcpCapabilities").?.object;
-    try std.testing.expect(!mcp_caps.get("http").?.bool);
+    try std.testing.expect(mcp_caps.get("http").?.bool);
     try std.testing.expect(!mcp_caps.get("sse").?.bool);
 }
 
-test "Server session/new rejects http, sse, and acp MCP servers with -32602 without spawning" {
+test "Server session/new rejects sse and acp MCP servers with -32602 without spawning" {
     const allocator = std.testing.allocator;
 
     var tmp_cwd = std.testing.tmpDir(.{});
@@ -1286,12 +1286,11 @@ test "Server session/new rejects http, sse, and acp MCP servers with -32602 with
     defer allocator.free(valid_cwd);
 
     const cases = [_]struct { id: i64, transport_json: []const u8 }{
-        .{ .id = 1, .transport_json = "{\"type\":\"http\"}" },
-        .{ .id = 2, .transport_json = "{\"type\":\"sse\"}" },
-        .{ .id = 3, .transport_json = "{\"type\":\"acp\"}" },
+        .{ .id = 1, .transport_json = "{\"type\":\"sse\"}" },
+        .{ .id = 2, .transport_json = "{\"type\":\"acp\"}" },
         // Include a bad stdio entry before an unsupported transport to confirm
         // all entries are validated before any subprocess is spawned.
-        .{ .id = 4, .transport_json = "{\"name\":\"bad\",\"command\":\"/nonexistent/mcp/bin\"},{\"type\":\"http\"}" },
+        .{ .id = 3, .transport_json = "{\"name\":\"bad\",\"command\":\"/nonexistent/mcp/bin\"},{\"type\":\"sse\"}" },
     };
 
     for (cases) |c| {
@@ -1317,7 +1316,7 @@ test "Server session/new rejects http, sse, and acp MCP servers with -32602 with
 
         const err_obj = parsed.value.object.get("error").?.object;
         try std.testing.expectEqual(@as(i64, -32602), err_obj.get("code").?.integer);
-        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "only stdio is supported") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "only stdio and http are supported") != null);
         try std.testing.expectEqual(@as(usize, 0), server.sessions.sessions.count());
     }
 }
@@ -1828,4 +1827,333 @@ test "Server concatenates default_session_config.mcp_servers with session/new mc
     try std.testing.expectEqual(@as(usize, 2), session_entry.session.tools.len);
     try std.testing.expectEqualStrings("default_srv_ping", session_entry.session.tools[0].descriptor.name);
     try std.testing.expectEqualStrings("req_srv_ping", session_entry.session.tools[1].descriptor.name);
+}
+
+test "Server end-to-end session/new with HTTP MCP server and session/prompt invokes HTTP MCP tool" {
+    const testing = @import("testing");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const LoopbackHttpMcp = struct {
+        allocator: Allocator,
+        io: Io,
+        net_server: Io.net.Server,
+        group: Io.Group = .init,
+        mutex: Io.Mutex = .init,
+        saw_auth: bool = false,
+        saw_session_id: bool = false,
+        saw_proto_ver: bool = false,
+        saw_delete: bool = false,
+
+        fn start(alloc: Allocator, task_io: Io) !*@This() {
+            const addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+            const net_server = try addr.listen(task_io, .{ .reuse_address = true });
+            const self = try alloc.create(@This());
+            self.* = .{ .allocator = alloc, .io = task_io, .net_server = net_server };
+            try self.group.concurrent(task_io, acceptLoop, .{self});
+            return self;
+        }
+
+        fn stop(self: *@This()) void {
+            self.net_server.deinit(self.io);
+            self.group.cancel(self.io);
+            self.allocator.destroy(self);
+        }
+
+        fn acceptLoop(self: *@This()) Io.Cancelable!void {
+            while (true) {
+                const stream = self.net_server.accept(self.io) catch |err| {
+                    if (err == error.Canceled) return error.Canceled;
+                    return;
+                };
+                self.group.concurrent(self.io, handleConn, .{ self, stream }) catch {
+                    stream.close(self.io);
+                };
+            }
+        }
+
+        fn handleConn(self: *@This(), stream: Io.net.Stream) Io.Cancelable!void {
+            defer stream.close(self.io);
+            var rb: [4096]u8 = undefined;
+            var wb: [4096]u8 = undefined;
+            var sr = stream.reader(self.io, &rb);
+            var sw = stream.writer(self.io, &wb);
+            var srv = std.http.Server.init(&sr.interface, &sw.interface);
+
+            while (true) {
+                var req = srv.receiveHead() catch return;
+                var hdr_it = req.iterateHeaders();
+                var has_sid = false;
+                var has_proto = false;
+                while (hdr_it.next()) |h| {
+                    if (std.ascii.eqlIgnoreCase(h.name, "authorization") and std.mem.eql(u8, h.value, "Bearer mm-token")) {
+                        self.mutex.lockUncancelable(self.io);
+                        self.saw_auth = true;
+                        self.mutex.unlock(self.io);
+                    } else if (std.ascii.eqlIgnoreCase(h.name, "mcp-session-id") and std.mem.eql(u8, h.value, "acp-http-sess")) {
+                        has_sid = true;
+                    } else if (std.ascii.eqlIgnoreCase(h.name, "mcp-protocol-version") and std.mem.eql(u8, h.value, "2025-06-18")) {
+                        has_proto = true;
+                    }
+                }
+                if (req.head.method == .DELETE) {
+                    self.mutex.lockUncancelable(self.io);
+                    self.saw_delete = true;
+                    self.mutex.unlock(self.io);
+                    req.respond("", .{ .status = .ok }) catch return;
+                    continue;
+                }
+
+                var tb: [1024]u8 = undefined;
+                const br = req.readerExpectNone(&tb);
+                var body_out: Io.Writer.Allocating = .init(self.allocator);
+                defer body_out.deinit();
+                _ = br.streamRemaining(&body_out.writer) catch return;
+                const body = body_out.written();
+
+                if (std.mem.indexOf(u8, body, "\"notifications/initialized\"") != null) {
+                    if (has_sid and has_proto) {
+                        self.mutex.lockUncancelable(self.io);
+                        self.saw_session_id = true;
+                        self.saw_proto_ver = true;
+                        self.mutex.unlock(self.io);
+                    }
+                    req.respond("", .{ .status = .accepted }) catch return;
+                } else if (std.mem.indexOf(u8, body, "\"initialize\"") != null) {
+                    req.respond(
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}}}}\n\n",
+                        .{
+                            .status = .ok,
+                            .extra_headers = &.{
+                                .{ .name = "content-type", .value = "text/event-stream" },
+                                .{ .name = "mcp-session-id", .value = "acp-http-sess" },
+                            },
+                        },
+                    ) catch return;
+                } else if (std.mem.indexOf(u8, body, "\"tools/list\"") != null) {
+                    req.respond(
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"get_channels\",\"description\":\"List Mattermost channels\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n",
+                        .{
+                            .status = .ok,
+                            .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
+                        },
+                    ) catch return;
+                } else if (std.mem.indexOf(u8, body, "\"tools/call\"") != null) {
+                    req.respond(
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"town-square,off-topic\"}]}}\n\n",
+                        .{
+                            .status = .ok,
+                            .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
+                        },
+                    ) catch return;
+                }
+            }
+        }
+    };
+
+    const http_mcp = try LoopbackHttpMcp.start(allocator, io);
+    defer http_mcp.stop();
+
+    const mcp_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/mcp", .{http_mcp.net_server.socket.address.getPort()});
+    defer allocator.free(mcp_url);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, allocator);
+    defer allocator.free(tmp_path);
+
+    var shared_http: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer shared_http.deinit();
+
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+
+    const tool_calls = [_]llm.types.ToolCall{
+        .{
+            .id = "call_mm_1",
+            .name = "mattermost-bridge_get_channels",
+            .arguments = &.{},
+        },
+    };
+    const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
+        .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Channels listed" }} }, .continuation = testing.MockProvider.stepContinuation() },
+    };
+    mock_provider.execute_step_results = &outcomes;
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"type\":\"http\",\"name\":\"mattermost-bridge\",\"url\":{f},\"headers\":[{{\"name\":\"Authorization\",\"value\":\"Bearer mm-token\"}}]}}]}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"session_0\",\"prompt\":[{{\"type\":\"text\",\"text\":\"List channels\"}}]}}}}\n",
+        .{ std.json.fmt(tmp_path, .{}), std.json.fmt(mcp_url, .{}) },
+    );
+    defer allocator.free(input);
+
+    var done: Io.Event = .unset;
+
+    const SignalReader = struct {
+        reader: Io.Reader,
+        remaining: []const u8,
+        done: *Io.Event,
+        io: Io,
+        buf: [128]u8 = undefined,
+
+        fn init(data: []const u8, done_event: *Io.Event, reader_io: Io) @This() {
+            var self: @This() = .{
+                .reader = .{
+                    .vtable = &.{ .stream = stream },
+                    .buffer = &.{},
+                    .seek = 0,
+                    .end = 0,
+                },
+                .remaining = data,
+                .done = done_event,
+                .io = reader_io,
+            };
+            self.reader.buffer = &self.buf;
+            return self;
+        }
+
+        fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("reader", r);
+            if (self.remaining.len > 0) {
+                const to_take = limit.minInt(self.remaining.len);
+                const written = w.write(self.remaining[0..to_take]) catch return error.WriteFailed;
+                self.remaining = self.remaining[written..];
+                return written;
+            }
+            self.done.wait(self.io) catch return error.ReadFailed;
+            return error.EndOfStream;
+        }
+    };
+
+    const SignalWriter = struct {
+        writer: Io.Writer,
+        inner: Io.Writer.Allocating,
+        done: *Io.Event,
+        io: Io,
+
+        fn init(alloc: Allocator, done_event: *Io.Event, writer_io: Io) @This() {
+            return .{
+                .writer = .{
+                    .vtable = &.{ .drain = drain },
+                    .buffer = &.{},
+                    .end = 0,
+                },
+                .inner = Io.Writer.Allocating.init(alloc),
+                .done = done_event,
+                .io = writer_io,
+            };
+        }
+
+        fn deinit(self: *@This()) void {
+            self.inner.deinit();
+        }
+
+        fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            var total: usize = 0;
+            if (w.end > 0) {
+                self.inner.writer.writeAll(w.buffer[0..w.end]) catch return error.WriteFailed;
+                w.end = 0;
+            }
+            for (data[0 .. data.len - 1]) |slice| {
+                self.inner.writer.writeAll(slice) catch return error.WriteFailed;
+                total += slice.len;
+            }
+            const last = data[data.len - 1];
+            for (0..splat) |_| {
+                self.inner.writer.writeAll(last) catch return error.WriteFailed;
+                total += last.len;
+            }
+            if (std.mem.indexOf(u8, self.inner.written(), "stopReason") != null or
+                std.mem.indexOf(u8, self.inner.written(), "\"error\":{") != null)
+            {
+                self.done.set(self.io);
+            }
+            return total;
+        }
+    };
+
+    var sig_reader = SignalReader.init(input, &done, io);
+    var sig_writer = SignalWriter.init(allocator, &done, io);
+    defer sig_writer.deinit();
+
+    {
+        var server = Server.init(allocator, io, &sig_reader.reader, &sig_writer.writer);
+        defer server.deinit();
+
+        try server.run(.{
+            .provider = mock_provider.provider(),
+            .default_session_config = .{
+                .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+                .mcp_options = .{ .http_client = &shared_http },
+            },
+        });
+
+        const output = sig_writer.inner.written();
+        try std.testing.expect(std.mem.indexOf(u8, output, "\"sessionId\":\"session_0\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, output, "stopReason") != null);
+        try std.testing.expect(std.mem.indexOf(u8, output, "town-square,off-topic") != null);
+    }
+
+    try std.testing.expect(http_mcp.saw_auth);
+    try std.testing.expect(http_mcp.saw_session_id);
+    try std.testing.expect(http_mcp.saw_proto_ver);
+    try std.testing.expect(http_mcp.saw_delete);
+}
+
+test "Server session/new reports -32603 on invalid HTTP MCP url or header with zero leaks" {
+    const testing = @import("testing");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const valid_cwd = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, allocator);
+    defer allocator.free(valid_cwd);
+
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+
+    const cases = [_]struct { server_json: []const u8, expected_err: []const u8 }{
+        .{
+            .server_json = "{\"type\":\"http\",\"name\":\"bad_url\",\"url\":\"ftp://example.com/mcp\"}",
+            .expected_err = "UnsupportedUrlScheme",
+        },
+        .{
+            .server_json = "{\"type\":\"http\",\"name\":\"bad_hdr\",\"url\":\"http://127.0.0.1:8000/mcp\",\"headers\":[{\"name\":\"Bad:Hdr\",\"value\":\"x\"}]}",
+            .expected_err = "InvalidHeader",
+        },
+    };
+
+    for (cases, 1..) |c, idx| {
+        const input = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{s}]}}}}\n",
+            .{ idx, std.json.fmt(valid_cwd, .{}), c.server_json },
+        );
+        defer allocator.free(input);
+
+        var reader_buf = std.Io.Reader.fixed(input);
+        var buffer = std.Io.Writer.Allocating.init(allocator);
+        defer buffer.deinit();
+
+        var server = Server.init(allocator, io, &reader_buf, &buffer.writer);
+        defer server.deinit();
+
+        try server.run(.{
+            .provider = mock_provider.provider(),
+            .default_session_config = .{
+                .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+            },
+        });
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trim(u8, buffer.written(), "\r\n"), .{});
+        defer parsed.deinit();
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqual(@as(i64, -32603), err_obj.get("code").?.integer);
+        try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, c.expected_err) != null);
+        try std.testing.expectEqual(@as(usize, 0), server.sessions.sessions.count());
+    }
 }
