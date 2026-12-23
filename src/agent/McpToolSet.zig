@@ -33,12 +33,12 @@ pub const NamingPolicy = enum {
 
 /// A named MCP server backed by a pre-constructed `mcp.Transport`.
 ///
-/// Ownership of `transport` transfers to `McpToolSet.init`, which cleans up all
-/// supplied transports on failure or when `McpToolSet.deinit()` is called.
+/// `McpToolSet.init` takes responsibility for calling `transport.deinit(io)` on
+/// every supplied transport (both on `McpToolSet.deinit()` and on error).
 pub const Server = struct {
     /// Human-readable server name (used for tool name prefixing and logging).
     name: []const u8,
-    /// Heap-allocated transport whose ownership transfers to `McpToolSet`.
+    /// Pre-constructed transport whose lifecycle is closed and deinited by `McpToolSet`.
     transport: *Transport,
 };
 
@@ -306,79 +306,6 @@ test {
     std.testing.refAllDecls(McpTool);
 }
 
-const OwnedMockTransport = struct {
-    allocator: Allocator,
-    mock: mcp.testing.MockTransport,
-    transport: Transport,
-    init_response: ?[]const u8 = null,
-    tools_response: ?[]const u8 = null,
-
-    const vtable: Transport.VTable = .{
-        .send = sendImpl,
-        .receive = receiveImpl,
-        .close = closeImpl,
-        .deinit = deinitImpl,
-    };
-
-    const Config = struct {
-        init_response: ?[]const u8 = null,
-        tools_response: ?[]const u8 = null,
-    };
-
-    fn create(allocator: Allocator, io: Io, config: Config) !*OwnedMockTransport {
-        const self = try allocator.create(OwnedMockTransport);
-        self.* = .{
-            .allocator = allocator,
-            .mock = mcp.testing.MockTransport.init(allocator, io),
-            .transport = .{ .vtable = &vtable },
-            .init_response = config.init_response,
-            .tools_response = config.tools_response,
-        };
-        return self;
-    }
-
-    fn sendImpl(t: *Transport, io: Io, payload: Transport.JsonPayload) Transport.Error!void {
-        const self: *OwnedMockTransport = @fieldParentPtr("transport", t);
-        try self.mock.transport.vtable.send(&self.mock.transport, io, payload);
-
-        const last_sent = blk: {
-            self.mock.mutex.lockUncancelable(io);
-            defer self.mock.mutex.unlock(io);
-            break :blk if (self.mock.sent.items.len > 0)
-                self.mock.sent.items[self.mock.sent.items.len - 1]
-            else
-                return;
-        };
-
-        if (std.mem.indexOf(u8, last_sent, "\"method\":\"initialize\"") != null) {
-            if (self.init_response) |resp| {
-                self.mock.pushIncoming(io, resp) catch return error.OutOfMemory;
-            }
-        } else if (std.mem.indexOf(u8, last_sent, "\"method\":\"tools/list\"") != null) {
-            if (self.tools_response) |resp| {
-                self.mock.pushIncoming(io, resp) catch return error.OutOfMemory;
-            }
-        }
-    }
-
-    fn receiveImpl(t: *Transport, arena: Allocator) Transport.Error!@import("common").json_rpc.IncomingMessage {
-        const self: *OwnedMockTransport = @fieldParentPtr("transport", t);
-        return self.mock.transport.receive(arena);
-    }
-
-    fn closeImpl(t: *Transport, io: Io) void {
-        const self: *OwnedMockTransport = @fieldParentPtr("transport", t);
-        self.mock.transport.close(io);
-    }
-
-    fn deinitImpl(t: *Transport, io: Io) void {
-        const self: *OwnedMockTransport = @fieldParentPtr("transport", t);
-        const alloc = self.allocator;
-        self.mock.transport.deinit(io);
-        alloc.destroy(self);
-    }
-};
-
 test "McpToolSet subprocess integration: env, cwd, naming policy, sanitization, execution, and error formatting" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -474,10 +401,21 @@ test "McpToolSet naming policies (.raw, .prefix_on_collision) and DuplicateToolN
     const s1_tools = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"shared\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"unique\",\"inputSchema\":{\"type\":\"object\"}}]}}";
     const s2_tools = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"shared\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"shell\",\"inputSchema\":{\"type\":\"object\"}}]}}";
 
+    const s1_replies = [_]mcp.testing.MockTransport.MethodReply{
+        .{ .method = "initialize", .response = init_ok },
+        .{ .method = "tools/list", .response = s1_tools },
+    };
+    const s2_replies = [_]mcp.testing.MockTransport.MethodReply{
+        .{ .method = "initialize", .response = init_ok },
+        .{ .method = "tools/list", .response = s2_tools },
+    };
+
     // 1. `.prefix_on_collision` prefixes both sibling collisions (`shared`) and `reserved_names` collisions (`shell`)
     {
-        const t1 = try OwnedMockTransport.create(allocator, io, .{ .init_response = init_ok, .tools_response = s1_tools });
-        const t2 = try OwnedMockTransport.create(allocator, io, .{ .init_response = init_ok, .tools_response = s2_tools });
+        var t1 = mcp.testing.MockTransport.init(allocator, io);
+        t1.auto_replies = &s1_replies;
+        var t2 = mcp.testing.MockTransport.init(allocator, io);
+        t2.auto_replies = &s2_replies;
         var ts = try McpToolSet.init(allocator, io, &.{
             .{ .name = "s1", .transport = &t1.transport },
             .{ .name = "s2", .transport = &t2.transport },
@@ -497,8 +435,10 @@ test "McpToolSet naming policies (.raw, .prefix_on_collision) and DuplicateToolN
 
     // 2. `.raw` rejects duplicate names across servers
     {
-        const t1 = try OwnedMockTransport.create(allocator, io, .{ .init_response = init_ok, .tools_response = s1_tools });
-        const t2 = try OwnedMockTransport.create(allocator, io, .{ .init_response = init_ok, .tools_response = s2_tools });
+        var t1 = mcp.testing.MockTransport.init(allocator, io);
+        t1.auto_replies = &s1_replies;
+        var t2 = mcp.testing.MockTransport.init(allocator, io);
+        t2.auto_replies = &s2_replies;
         try std.testing.expectError(error.DuplicateToolName, McpToolSet.init(allocator, io, &.{
             .{ .name = "s1", .transport = &t1.transport },
             .{ .name = "s2", .transport = &t2.transport },
@@ -509,7 +449,8 @@ test "McpToolSet naming policies (.raw, .prefix_on_collision) and DuplicateToolN
 
     // 3. `.raw` rejects collision against `reserved_names`
     {
-        const t2 = try OwnedMockTransport.create(allocator, io, .{ .init_response = init_ok, .tools_response = s2_tools });
+        var t2 = mcp.testing.MockTransport.init(allocator, io);
+        t2.auto_replies = &s2_replies;
         try std.testing.expectError(error.DuplicateToolName, McpToolSet.init(allocator, io, &.{
             .{ .name = "s2", .transport = &t2.transport },
         }, .{
@@ -525,11 +466,12 @@ test "McpToolSet fail-fast cleanup on second server failure and value-move point
 
     // 1. First server succeeds, second server fails handshake -> both servers cleaned up with zero leaks.
     {
-        const ok = try OwnedMockTransport.create(allocator, io, .{
-            .init_response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}}}}",
-            .tools_response = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"inputSchema\":{\"type\":\"object\"}}]}}",
-        });
-        const broken = try OwnedMockTransport.create(allocator, io, .{});
+        var ok = mcp.testing.MockTransport.init(allocator, io);
+        ok.auto_replies = &.{
+            .{ .method = "initialize", .response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}}}}" },
+            .{ .method = "tools/list", .response = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"inputSchema\":{\"type\":\"object\"}}]}}" },
+        };
+        var broken = mcp.testing.MockTransport.init(allocator, io);
         broken.transport.close(io);
         try std.testing.expectError(error.TransportClosed, McpToolSet.init(allocator, io, &.{
             .{ .name = "ok", .transport = &ok.transport },
@@ -595,10 +537,11 @@ test "McpToolSet.init skips tools/list when server does not advertise capabiliti
 
     // 1. Server advertising only resources (would fail with -32601 if tools/list were called)
     {
-        const t = try OwnedMockTransport.create(allocator, io, .{
-            .init_response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"resources\":{}}}}",
-            .tools_response = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}",
-        });
+        var t = mcp.testing.MockTransport.init(allocator, io);
+        t.auto_replies = &.{
+            .{ .method = "initialize", .response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"resources\":{}}}}" },
+            .{ .method = "tools/list", .response = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}" },
+        };
         var ts = try McpToolSet.init(allocator, io, &.{
             .{ .name = "resources_only", .transport = &t.transport },
         }, .{});
@@ -609,7 +552,7 @@ test "McpToolSet.init skips tools/list when server does not advertise capabiliti
 
     // 2. Failing server returns TransportClosed cleanly
     {
-        const t = try OwnedMockTransport.create(allocator, io, .{});
+        var t = mcp.testing.MockTransport.init(allocator, io);
         t.transport.close(io);
         const res = McpToolSet.init(allocator, io, &.{
             .{ .name = "broken_srv", .transport = &t.transport },
