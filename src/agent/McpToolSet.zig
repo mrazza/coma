@@ -100,8 +100,8 @@ fn connectServer(
 /// MCP handshakes, listing tools, converting schemas, and exposing all tools as
 /// `*const Tool` entries.
 ///
-/// Takes ownership of every `server.transport` in `servers`: all transports are
-/// cleaned up automatically if `init` fails or when `McpToolSet.deinit()` runs.
+/// Takes responsibility for calling `transport.deinit(io)` on every `server.transport`
+/// in `servers` (both if `init` fails and when `McpToolSet.deinit()` runs).
 pub fn init(
     allocator: Allocator,
     io: Io,

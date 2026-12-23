@@ -98,17 +98,17 @@ fn sendImpl(t: *Transport, io: Io, payload: Transport.JsonPayload) Transport.Err
         null;
     errdefer if (reply_copy) |r| self.allocator.free(r);
 
-    try self.sent.append(self.allocator, copy);
-    self.sent_cond.signal(io);
+    try self.sent.ensureUnusedCapacity(self.allocator, 1);
+    if (reply_copy != null) {
+        try self.inbox.ensureUnusedCapacity(self.allocator, 1);
+    }
 
+    self.sent.appendAssumeCapacity(copy);
     if (reply_copy) |r| {
-        self.inbox.append(self.allocator, r) catch |err| {
-            // `copy` is already owned by `self.sent`; avoid double-free via `errdefer` above.
-            _ = self.sent.pop();
-            return err;
-        };
+        self.inbox.appendAssumeCapacity(r);
         self.recv_cond.signal(io);
     }
+    self.sent_cond.signal(io);
 }
 
 fn receiveImpl(t: *Transport, arena: Allocator) Transport.Error!json_rpc.IncomingMessage {
