@@ -5,9 +5,55 @@ const common = @import("common");
 const agent = @import("agent");
 const llm = @import("llm");
 const agent_api = @import("agent_api.zig");
+const client_api = @import("client_api.zig");
 const shared_api = @import("shared_api.zig");
 
 const Allocator = std.mem.Allocator;
+
+/// Result of translating ACP `McpServer` wire entries to `agent.types.McpServerConfig`.
+pub const McpServerConversionResult = union(enum) {
+    ok: []const agent.types.McpServerConfig,
+    unsupported_transport: client_api.McpServerType,
+};
+
+/// Converts ACP `client_api.McpServer` wire entries into `agent.types.McpServerConfig` entries
+/// allocated inside `arena`.
+///
+/// Validates all entries up front; if any entry uses an unsupported transport (`.http`,
+/// `.sse`, `.acp`), returns `.{ .unsupported_transport = tag }` without partial results.
+/// String slices borrow from `acp_servers`.
+pub fn mcpServersFromAcp(
+    arena: Allocator,
+    acp_servers: []const client_api.McpServer,
+) Allocator.Error!McpServerConversionResult {
+    for (acp_servers) |srv| {
+        switch (srv) {
+            .stdio => {},
+            .http, .sse, .acp => return .{ .unsupported_transport = std.meta.activeTag(srv) },
+        }
+    }
+
+    if (acp_servers.len == 0) return .{ .ok = &.{} };
+
+    const configs = try arena.alloc(agent.types.McpServerConfig, acp_servers.len);
+    for (acp_servers, 0..) |srv, i| {
+        const stdio_cfg = srv.stdio;
+        const env_vars = try arena.alloc(agent.types.McpEnvVar, stdio_cfg.env.len);
+        for (stdio_cfg.env, 0..) |e, j| {
+            env_vars[j] = .{ .name = e.name, .value = e.value };
+        }
+        configs[i] = .{
+            .stdio = .{
+                .name = stdio_cfg.name,
+                .command = stdio_cfg.command,
+                .args = stdio_cfg.args,
+                .env = env_vars,
+            },
+        };
+    }
+
+    return .{ .ok = configs };
+}
 
 /// Extracts the `Delta` payload from a `StreamingChunk` if it is a step delta event.
 ///
@@ -362,4 +408,62 @@ test "streamingChunkToNotification converts streaming chunks correctly" {
         },
     };
     try std.testing.expectEqual(null, try streamingChunkToNotification(arena.allocator(), session_id, chunk_other));
+}
+
+test mcpServersFromAcp {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // 1. Empty slice returns empty `.ok`
+    {
+        const res = try mcpServersFromAcp(alloc, &.{});
+        try std.testing.expect(res == .ok);
+        try std.testing.expectEqual(@as(usize, 0), res.ok.len);
+    }
+
+    // 2. Valid stdio entries convert name, command, args, and env
+    {
+        const args = [_][]const u8{ "-c", "echo hi" };
+        const env = [_]client_api.EnvVariable{
+            .{ .name = "FOO", .value = "bar" },
+        };
+        const res = try mcpServersFromAcp(alloc, &.{.{
+            .stdio = .{
+                .name = "srv1",
+                .command = "sh",
+                .args = &args,
+                .env = &env,
+            },
+        }});
+        try std.testing.expect(res == .ok);
+        try std.testing.expectEqual(@as(usize, 1), res.ok.len);
+        const s = res.ok[0].stdio;
+        try std.testing.expectEqualStrings("srv1", s.name);
+        try std.testing.expectEqualStrings("sh", s.command);
+        try std.testing.expectEqual(@as(usize, 2), s.args.len);
+        try std.testing.expectEqualStrings("-c", s.args[0]);
+        try std.testing.expectEqual(@as(usize, 1), s.env.len);
+        try std.testing.expectEqualStrings("FOO", s.env[0].name);
+        try std.testing.expectEqualStrings("bar", s.env[0].value);
+        try std.testing.expectEqual(@as(?[]const u8, null), s.cwd);
+    }
+
+    // 3. Unsupported transports fail fast before returning partial results
+    {
+        const res = try mcpServersFromAcp(alloc, &.{
+            .{ .stdio = .{ .name = "ok", .command = "sh" } },
+            .{ .http = {} },
+        });
+        try std.testing.expect(res == .unsupported_transport);
+        try std.testing.expectEqual(client_api.McpServerType.http, res.unsupported_transport);
+    }
+    {
+        const res = try mcpServersFromAcp(alloc, &.{.{ .sse = {} }});
+        try std.testing.expectEqual(client_api.McpServerType.sse, res.unsupported_transport);
+    }
+    {
+        const res = try mcpServersFromAcp(alloc, &.{.{ .acp = {} }});
+        try std.testing.expectEqual(client_api.McpServerType.acp, res.unsupported_transport);
+    }
 }
