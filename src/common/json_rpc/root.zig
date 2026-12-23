@@ -15,7 +15,6 @@ pub const ResultResponse = types.ResultResponse;
 pub const ErrorResponse = types.ErrorResponse;
 pub const IncomingMessage = types.IncomingMessage;
 pub const ParseMessageError = types.ParseMessageError;
-pub const ParsedMessage = types.ParsedMessage;
 pub const parseIncomingMessage = types.parseIncomingMessage;
 
 test {

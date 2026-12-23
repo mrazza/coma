@@ -30,11 +30,12 @@ pub const Error = error{
 } || Transport.Error || Io.Timeout.Error;
 
 pub const InitResult = struct {
-    parsed: std.json.Parsed(std.json.Value),
+    arena: std.heap.ArenaAllocator,
     value: protocol.InitializeResult,
 
     pub fn deinit(self: *InitResult) void {
-        self.parsed.deinit();
+        self.arena.deinit();
+        self.* = undefined;
     }
 };
 
@@ -50,19 +51,19 @@ pub const ListedTools = struct {
 
 pub const CallResult = union(enum) {
     ok: struct {
-        parsed: std.json.Parsed(std.json.Value),
+        arena: std.heap.ArenaAllocator,
         value: protocol.CallToolResult,
 
         pub fn deinit(self: *@This()) void {
-            self.parsed.deinit();
+            self.arena.deinit();
         }
     },
     rpc_error: struct {
-        parsed: std.json.Parsed(std.json.Value),
+        arena: std.heap.ArenaAllocator,
         err: json_rpc.Error,
 
         pub fn deinit(self: *@This()) void {
-            self.parsed.deinit();
+            self.arena.deinit();
         }
     },
 
@@ -71,21 +72,25 @@ pub const CallResult = union(enum) {
             .ok => |*v| v.deinit(),
             .rpc_error => |*e| e.deinit(),
         }
+        self.* = undefined;
     }
 };
 
 const ResponseOutcome = union(enum) {
-    result: std.json.Parsed(std.json.Value),
+    result: struct {
+        arena: std.heap.ArenaAllocator,
+        value: std.json.Value,
+    },
     rpc_error: struct {
-        parsed: std.json.Parsed(std.json.Value),
+        arena: std.heap.ArenaAllocator,
         err: json_rpc.Error,
     },
     transport_closed,
 
     fn deinit(self: *ResponseOutcome) void {
         switch (self.*) {
-            .result => |*p| p.deinit(),
-            .rpc_error => |*e| e.parsed.deinit(),
+            .result => |*r| r.arena.deinit(),
+            .rpc_error => |*e| e.arena.deinit(),
             .transport_closed => {},
         }
     }
@@ -168,18 +173,17 @@ pub fn initialize(self: *Client) Error!InitResult {
     switch (outcome) {
         .transport_closed => return error.TransportClosed,
         .rpc_error => |*e| {
-            e.parsed.deinit();
+            e.arena.deinit();
             return error.RpcError;
         },
-        .result => |parsed_res| {
-            var parsed = parsed_res;
-            errdefer parsed.deinit();
+        .result => |res| {
+            var res_arena = res.arena;
+            errdefer res_arena.deinit();
 
-            const result_val = parsed.value.object.get("result") orelse return error.InvalidResponse;
             const init_val = std.json.innerParseFromValue(
                 protocol.InitializeResult,
-                parsed.arena.allocator(),
-                result_val,
+                res_arena.allocator(),
+                res.value,
                 .{ .ignore_unknown_fields = true },
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -193,7 +197,7 @@ pub fn initialize(self: *Client) Error!InitResult {
             try self.sendNotification("notifications/initialized", @as(?struct {}, null));
 
             return .{
-                .parsed = parsed,
+                .arena = res_arena,
                 .value = init_val,
             };
         },
@@ -256,18 +260,17 @@ pub fn listTools(self: *Client, allocator: Allocator) Error!ListedTools {
         switch (outcome) {
             .transport_closed => return error.TransportClosed,
             .rpc_error => |*e| {
-                e.parsed.deinit();
+                e.arena.deinit();
                 return error.RpcError;
             },
-            .result => |parsed_res| {
-                var parsed = parsed_res;
-                defer parsed.deinit();
+            .result => |res| {
+                var res_arena = res.arena;
+                defer res_arena.deinit();
 
-                const result_val = parsed.value.object.get("result") orelse return error.InvalidResponse;
                 const page_res = std.json.innerParseFromValue(
                     protocol.ListToolsResult,
                     arena_alloc,
-                    result_val,
+                    res.value,
                     .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
                 ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -326,19 +329,18 @@ pub fn callTool(
         .transport_closed => return error.TransportClosed,
         .rpc_error => |e| return .{
             .rpc_error = .{
-                .parsed = e.parsed,
+                .arena = e.arena,
                 .err = e.err,
             },
         },
-        .result => |parsed_res| {
-            var parsed = parsed_res;
-            errdefer parsed.deinit();
+        .result => |res| {
+            var res_arena = res.arena;
+            errdefer res_arena.deinit();
 
-            const result_val = parsed.value.object.get("result") orelse return error.InvalidResponse;
             const call_val = std.json.innerParseFromValue(
                 protocol.CallToolResult,
-                parsed.arena.allocator(),
-                result_val,
+                res_arena.allocator(),
+                res.value,
                 .{ .ignore_unknown_fields = true },
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -347,7 +349,7 @@ pub fn callTool(
 
             return .{
                 .ok = .{
-                    .parsed = parsed,
+                    .arena = res_arena,
                     .value = call_val,
                 },
             };
@@ -455,15 +457,17 @@ fn readerLoop(self: *Client) Io.Cancelable!void {
     defer self.failAllPending();
 
     while (true) {
-        const parsed_msg = self.transport.receive(self.allocator) catch |err| switch (err) {
+        var msg_arena = std.heap.ArenaAllocator.init(self.allocator);
+        var arena_consumed = false;
+        defer if (!arena_consumed) msg_arena.deinit();
+
+        const message = self.transport.receive(msg_arena.allocator()) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.InvalidMessage => continue,
             error.TransportClosed, error.SendFailed, error.ReceiveFailed, error.OutOfMemory => return,
         };
-        var parsed_consumed = false;
-        defer if (!parsed_consumed) parsed_msg.deinit();
 
-        switch (parsed_msg.message) {
+        switch (message) {
             .response => |resp| {
                 if (resp.id != .integer or resp.id.integer < 0) continue;
                 const req_id: u64 = @intCast(resp.id.integer);
@@ -474,15 +478,20 @@ fn readerLoop(self: *Client) Io.Cancelable!void {
                 if (self.pending.fetchRemove(req_id)) |kv| {
                     const req = kv.value;
                     switch (resp.payload) {
-                        .result => req.outcome = .{ .result = parsed_msg.parsed },
+                        .result => |res_val| req.outcome = .{
+                            .result = .{
+                                .arena = msg_arena,
+                                .value = res_val,
+                            },
+                        },
                         .@"error" => |rpc_err| req.outcome = .{
                             .rpc_error = .{
-                                .parsed = parsed_msg.parsed,
+                                .arena = msg_arena,
                                 .err = rpc_err,
                             },
                         },
                     }
-                    parsed_consumed = true;
+                    arena_consumed = true;
                     req.event.set(self.io);
                 }
             },

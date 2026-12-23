@@ -75,7 +75,7 @@ fn sendImpl(t: *Transport, io: Io, payload: Transport.JsonPayload) Transport.Err
     self.sent_cond.signal(io);
 }
 
-fn receiveImpl(t: *Transport, allocator: Allocator) Transport.Error!json_rpc.ParsedMessage {
+fn receiveImpl(t: *Transport, arena: Allocator) Transport.Error!json_rpc.IncomingMessage {
     const self: *MockTransport = @fieldParentPtr("transport", t);
     const io = self.io;
 
@@ -90,22 +90,17 @@ fn receiveImpl(t: *Transport, allocator: Allocator) Transport.Error!json_rpc.Par
     const raw = self.inbox.orderedRemove(0);
     defer self.allocator.free(raw);
 
-    var parsed = std.json.parseFromSlice(
+    const json_val = std.json.parseFromSliceLeaky(
         std.json.Value,
-        allocator,
+        arena,
         raw,
         .{ .allocate = .alloc_always },
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidMessage,
     };
-    errdefer parsed.deinit();
 
-    const message = json_rpc.parseIncomingMessage(parsed.value) catch return error.InvalidMessage;
-    return .{
-        .parsed = parsed,
-        .message = message,
-    };
+    return json_rpc.parseIncomingMessage(json_val) catch return error.InvalidMessage;
 }
 
 fn closeImpl(t: *Transport, io: Io) void {
