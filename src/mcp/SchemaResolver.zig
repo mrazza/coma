@@ -18,14 +18,6 @@ pub const ResolvedType = struct {
     description: ?[]const u8 = null,
 };
 
-const TypeArrayOutcome = union(enum) {
-    resolved: ResolvedType,
-    single: struct {
-        type_name: []const u8,
-        nullable: bool,
-    },
-};
-
 scratch: Allocator,
 arena: Allocator,
 root: std.json.Value,
@@ -160,6 +152,9 @@ fn resolveTyped(
 ) Allocator.Error!ResolvedType {
     var nullable = false;
     var type_name: ?[]const u8 = null;
+    var has_empty_type_array = false;
+    var multi_types: std.ArrayList([]const u8) = .empty;
+    defer multi_types.deinit(self.scratch);
 
     if (obj.get("type")) |type_val| {
         switch (type_val) {
@@ -170,19 +165,55 @@ fn resolveTyped(
                     type_name = s;
                 }
             },
-            .array => |arr| switch (try self.resolveTypeArray(obj, arr.items, depth, outer_desc)) {
-                .resolved => |r| return r,
-                .single => |s| {
-                    type_name = s.type_name;
-                    nullable = s.nullable;
-                },
+            .array => |arr| {
+                for (arr.items) |item| {
+                    if (item != .string) continue;
+                    if (std.mem.eql(u8, item.string, "null")) {
+                        nullable = true;
+                    } else if (!containsString(multi_types.items, item.string)) {
+                        try multi_types.append(self.scratch, item.string);
+                    }
+                }
+                if (multi_types.items.len == 1) {
+                    type_name = multi_types.items[0];
+                    multi_types.clearRetainingCapacity();
+                } else if (multi_types.items.len == 0) {
+                    has_empty_type_array = true;
+                }
             },
             else => {},
         }
     }
 
-    if (try self.resolveConst(obj, &type_name, &nullable, outer_desc)) |resolved| return resolved;
-    if (try self.resolveEnum(obj, type_name, &nullable, outer_desc)) |resolved| return resolved;
+    const is_multi_type = multi_types.items.len > 0;
+    const allows_string = if (is_multi_type)
+        containsString(multi_types.items, "string")
+    else if (has_empty_type_array)
+        false
+    else
+        isStringOrOmitted(type_name);
+
+    if (try self.resolveConst(obj, &type_name, &nullable, allows_string, is_multi_type, outer_desc)) |resolved| return resolved;
+    if (try self.resolveEnum(obj, allows_string, is_multi_type, &nullable, outer_desc)) |resolved| return resolved;
+
+    if (is_multi_type) {
+        var variants: std.ArrayList(llm.types.Tool.Param.Type) = .empty;
+        defer variants.deinit(self.scratch);
+
+        for (multi_types.items) |t_str| {
+            const resolved_t = try self.resolveNamedType(obj, t_str, depth);
+            try appendVariantFlattened(self.scratch, &variants, resolved_t);
+        }
+        return try self.finalizeVariants(variants.items, nullable, outer_desc);
+    }
+
+    if (has_empty_type_array) {
+        return .{
+            .param_type = .string,
+            .nullable = nullable,
+            .description = outer_desc,
+        };
+    }
 
     // Infer object when "properties" is present even if "type" is omitted.
     if (type_name == null and obj.get("properties") != null) {
@@ -204,59 +235,19 @@ fn resolveTyped(
     };
 }
 
-fn resolveTypeArray(
-    self: *SchemaResolver,
-    obj: std.json.ObjectMap,
-    items: []const std.json.Value,
-    depth: usize,
-    outer_desc: ?[]const u8,
-) Allocator.Error!TypeArrayOutcome {
-    var nullable = false;
-    var non_null_types: std.ArrayList([]const u8) = .empty;
-    defer non_null_types.deinit(self.scratch);
-
-    for (items) |item| {
-        if (item != .string) continue;
-        if (std.mem.eql(u8, item.string, "null")) {
-            nullable = true;
-        } else if (!containsString(non_null_types.items, item.string)) {
-            try non_null_types.append(self.scratch, item.string);
-        }
-    }
-
-    if (non_null_types.items.len == 1) {
-        return .{ .single = .{ .type_name = non_null_types.items[0], .nullable = nullable } };
-    }
-
-    if (non_null_types.items.len > 1) {
-        var variants: std.ArrayList(llm.types.Tool.Param.Type) = .empty;
-        defer variants.deinit(self.scratch);
-
-        for (non_null_types.items) |t_str| {
-            const resolved_t = try self.resolveNamedType(obj, t_str, depth);
-            try appendVariantFlattened(self.scratch, &variants, resolved_t);
-        }
-        return .{ .resolved = try self.finalizeVariants(variants.items, nullable, outer_desc) };
-    }
-
-    return .{ .resolved = .{
-        .param_type = .string,
-        .nullable = nullable,
-        .description = outer_desc,
-    } };
-}
-
 fn resolveConst(
     self: *SchemaResolver,
     obj: std.json.ObjectMap,
     type_name: *?[]const u8,
     nullable: *bool,
+    allows_string: bool,
+    is_multi_type: bool,
     outer_desc: ?[]const u8,
 ) Allocator.Error!?ResolvedType {
     const const_val = obj.get("const") orelse return null;
     switch (const_val) {
         .string => |s| {
-            if (isStringOrOmitted(type_name.*)) {
+            if (allows_string) {
                 const enum_slice = try self.arena.alloc([]const u8, 1);
                 enum_slice[0] = try self.arena.dupe(u8, s);
                 return .{
@@ -267,13 +258,13 @@ fn resolveConst(
             }
         },
         .null => nullable.* = true,
-        .integer => if (type_name.* == null) {
+        .integer => if (!is_multi_type and type_name.* == null) {
             type_name.* = "integer";
         },
-        .float => if (type_name.* == null) {
+        .float => if (!is_multi_type and type_name.* == null) {
             type_name.* = "number";
         },
-        .bool => if (type_name.* == null) {
+        .bool => if (!is_multi_type and type_name.* == null) {
             type_name.* = "boolean";
         },
         else => {},
@@ -284,31 +275,40 @@ fn resolveConst(
 fn resolveEnum(
     self: *SchemaResolver,
     obj: std.json.ObjectMap,
-    type_name: ?[]const u8,
+    allows_string: bool,
+    is_multi_type: bool,
     nullable: *bool,
     outer_desc: ?[]const u8,
 ) Allocator.Error!?ResolvedType {
     const enum_val = obj.get("enum") orelse return null;
-    if (enum_val != .array or !isStringOrOmitted(type_name)) return null;
+    if (enum_val != .array or !allows_string) return null;
 
-    var values: std.ArrayList([]const u8) = .empty;
-    defer values.deinit(self.scratch);
+    var raw_values: std.ArrayList([]const u8) = .empty;
+    defer raw_values.deinit(self.scratch);
+    var has_non_string_value = false;
 
     for (enum_val.array.items) |item| {
         switch (item) {
             .string => |s| {
-                if (!containsString(values.items, s)) {
-                    try values.append(self.scratch, try self.arena.dupe(u8, s));
+                if (!containsString(raw_values.items, s)) {
+                    try raw_values.append(self.scratch, s);
                 }
             },
             .null => nullable.* = true,
-            else => {},
+            else => has_non_string_value = true,
         }
     }
 
-    if (values.items.len == 0) return null;
+    // On a multi-type `type: [...]` array (e.g. `["string", "integer"]`), only narrow to
+    // string `.enumeration` when all non-null enum values are strings; otherwise preserve `.any_of`.
+    if (raw_values.items.len == 0 or (is_multi_type and has_non_string_value)) return null;
+
+    const owned_values = try self.arena.alloc([]const u8, raw_values.items.len);
+    for (raw_values.items, 0..) |s, i| {
+        owned_values[i] = try self.arena.dupe(u8, s);
+    }
     return .{
-        .param_type = .{ .enumeration = try self.arena.dupe([]const u8, values.items) },
+        .param_type = .{ .enumeration = owned_values },
         .nullable = nullable.*,
         .description = outer_desc,
     };
@@ -385,6 +385,34 @@ fn finalizeVariants(
     nullable: bool,
     outer_desc: ?[]const u8,
 ) Allocator.Error!ResolvedType {
+    if (variants.len > 1) {
+        var all_enum = true;
+        for (variants) |v| {
+            if (v != .enumeration) {
+                all_enum = false;
+                break;
+            }
+        }
+        if (all_enum) {
+            var merged: std.ArrayList([]const u8) = .empty;
+            defer merged.deinit(self.scratch);
+            for (variants) |v| {
+                for (v.enumeration) |s| {
+                    if (!containsString(merged.items, s)) {
+                        try merged.append(self.scratch, s);
+                    }
+                }
+            }
+            if (merged.items.len > 0) {
+                return .{
+                    .param_type = .{ .enumeration = try self.arena.dupe([]const u8, merged.items) },
+                    .nullable = nullable,
+                    .description = outer_desc,
+                };
+            }
+        }
+    }
+
     const param_type: llm.types.Tool.Param.Type = switch (variants.len) {
         0 => .string,
         1 => variants[0],
@@ -432,6 +460,15 @@ fn isNullTypeSchema(self: *SchemaResolver, schema_node: std.json.Value, depth: u
             }
         }
         return false;
+    }
+
+    if (obj.get("anyOf") orelse obj.get("oneOf")) |union_val| {
+        if (union_val == .array and union_val.array.items.len > 0) {
+            for (union_val.array.items) |branch| {
+                if (!try self.isNullTypeSchema(branch, depth + 1)) return false;
+            }
+            return true;
+        }
     }
 
     if (obj.get("const")) |const_val| {

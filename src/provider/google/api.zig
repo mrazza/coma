@@ -124,63 +124,56 @@ pub const Function = struct {
 
             pub fn jsonStringify(self: Schema, jw: anytype) !void {
                 try jw.beginObject();
+                const is_non_empty_any_of = switch (self.kind) {
+                    .any_of => |variants| variants.len > 0,
+                    else => false,
+                };
+                if (!is_non_empty_any_of) {
+                    try jw.objectField("type");
+                    // Defensive fallback: Gemini rejects empty `"anyOf": []`.
+                    try jw.write(switch (self.kind) {
+                        .any_of => "string",
+                        else => @tagName(self.kind),
+                    });
+                }
+
+                if (self.description) |desc| {
+                    try jw.objectField("description");
+                    try jw.write(desc);
+                }
+
                 switch (self.kind) {
-                    .any_of => |variants| {
-                        if (variants.len == 0) {
-                            // Defensive fallback: Gemini rejects empty `"anyOf": []`.
-                            try jw.objectField("type");
-                            try jw.write("string");
-                            if (self.description) |desc| {
-                                try jw.objectField("description");
-                                try jw.write(desc);
+                    .string => |maybe_enum| {
+                        if (maybe_enum) |values| {
+                            if (values.len > 0) {
+                                try jw.objectField("enum");
+                                try jw.write(values);
                             }
-                        } else {
-                            if (self.description) |desc| {
-                                try jw.objectField("description");
-                                try jw.write(desc);
-                            }
-                            try jw.objectField("anyOf");
-                            try jw.write(variants);
                         }
                     },
-                    else => {
-                        try jw.objectField("type");
-                        try jw.write(@tagName(self.kind));
-
-                        if (self.description) |desc| {
-                            try jw.objectField("description");
-                            try jw.write(desc);
+                    .integer, .number, .boolean => {},
+                    .array => |items| {
+                        try jw.objectField("items");
+                        try jw.write(items.*);
+                    },
+                    .object => |obj| {
+                        if (obj.properties) |properties| {
+                            try jw.objectField("properties");
+                            try jw.beginObject();
+                            for (properties) |prop| {
+                                try jw.write(prop);
+                            }
+                            try jw.endObject();
                         }
-
-                        switch (self.kind) {
-                            .string => |maybe_enum| {
-                                if (maybe_enum) |values| {
-                                    if (values.len > 0) {
-                                        try jw.objectField("enum");
-                                        try jw.write(values);
-                                    }
-                                }
-                            },
-                            .integer, .number, .boolean => {},
-                            .array => |items| {
-                                try jw.objectField("items");
-                                try jw.write(items.*);
-                            },
-                            .object => |obj| {
-                                if (obj.properties) |properties| {
-                                    try jw.objectField("properties");
-                                    try jw.beginObject();
-                                    for (properties) |prop| {
-                                        try jw.write(prop);
-                                    }
-                                    try jw.endObject();
-                                }
-                                if (obj.required) |required| {
-                                    try jw.objectField("required");
-                                    try jw.write(required);
-                                }
-                            },
-                            .any_of => unreachable,
+                        if (obj.required) |required| {
+                            try jw.objectField("required");
+                            try jw.write(required);
+                        }
+                    },
+                    .any_of => |variants| {
+                        if (variants.len > 0) {
+                            try jw.objectField("anyOf");
+                            try jw.write(variants);
                         }
                     },
                 }

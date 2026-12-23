@@ -538,4 +538,66 @@ test "convertInputSchema preserves discriminated unions, const literals, multi-t
         try std.testing.expectEqual(@as(usize, 1), p_cs.type.enumeration.len);
         try std.testing.expectEqualStrings("fixed", p_cs.type.enumeration[0]);
     }
+
+    // 3. Null-only nested anyOf/oneOf, multi-type array with const/enum, and all-const union collapsing
+    {
+        const schema_json =
+            \\{
+            \\  "$defs": {
+            \\    "NullOnly": { "oneOf": [{ "type": "null" }, { "const": null }] }
+            \\  },
+            \\  "type": "object",
+            \\  "properties": {
+            \\    "nested_null_union": { "anyOf": [{ "type": "integer" }, { "anyOf": [{ "type": "null" }] }] },
+            \\    "ref_null_union": { "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/NullOnly" }] },
+            \\    "multi_const": { "type": ["string", "integer"], "const": "ping" },
+            \\    "multi_str_enum": { "type": ["string", "integer", "null"], "enum": ["a", "b", "a"] },
+            \\    "multi_mixed_enum": { "type": ["string", "integer"], "enum": ["a", 1] },
+            \\    "literal_union": { "oneOf": [{ "const": "alpha" }, { "type": "string", "const": "beta" }, { "const": "alpha" }] }
+            \\  },
+            \\  "required": ["nested_null_union", "ref_null_union", "multi_const", "multi_str_enum", "multi_mixed_enum", "literal_union"]
+            \\}
+        ;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, schema_json, .{});
+        const tool = try convertInputSchema(std.testing.allocator, alloc, "union_refinements", "", parsed.value);
+
+        // Nested null-only anyOf unwraps cleanly to nullable integer (not any_of [.integer, .string])
+        const p_nnu = findParam(tool.parameters, "nested_null_union").?;
+        try std.testing.expect(!p_nnu.required);
+        try std.testing.expect(p_nnu.type == .integer);
+
+        // $ref to null-only oneOf unwraps cleanly to nullable boolean
+        const p_rnu = findParam(tool.parameters, "ref_null_union").?;
+        try std.testing.expect(!p_rnu.required);
+        try std.testing.expect(p_rnu.type == .boolean);
+
+        // Multi-type array with string `const` preserves 1-element enumeration
+        const p_mc = findParam(tool.parameters, "multi_const").?;
+        try std.testing.expect(p_mc.required);
+        try std.testing.expect(p_mc.type == .enumeration);
+        try std.testing.expectEqual(@as(usize, 1), p_mc.type.enumeration.len);
+        try std.testing.expectEqualStrings("ping", p_mc.type.enumeration[0]);
+
+        // Multi-type array with all-string `enum` + null narrows to deduplicated nullable enumeration
+        const p_mse = findParam(tool.parameters, "multi_str_enum").?;
+        try std.testing.expect(!p_mse.required);
+        try std.testing.expect(p_mse.type == .enumeration);
+        try std.testing.expectEqual(@as(usize, 2), p_mse.type.enumeration.len);
+        try std.testing.expectEqualStrings("a", p_mse.type.enumeration[0]);
+        try std.testing.expectEqualStrings("b", p_mse.type.enumeration[1]);
+
+        // Multi-type array with mixed string+int `enum` preserves `.any_of` rather than dropping integers
+        const p_mme = findParam(tool.parameters, "multi_mixed_enum").?;
+        try std.testing.expect(p_mme.required);
+        try std.testing.expect(p_mme.type == .any_of);
+        try std.testing.expectEqual(@as(usize, 2), p_mme.type.any_of.len);
+
+        // All-enumeration `oneOf` collapses into a single deduplicated `.enumeration`
+        const p_lu = findParam(tool.parameters, "literal_union").?;
+        try std.testing.expect(p_lu.required);
+        try std.testing.expect(p_lu.type == .enumeration);
+        try std.testing.expectEqual(@as(usize, 2), p_lu.type.enumeration.len);
+        try std.testing.expectEqualStrings("alpha", p_lu.type.enumeration[0]);
+        try std.testing.expectEqualStrings("beta", p_lu.type.enumeration[1]);
+    }
 }
