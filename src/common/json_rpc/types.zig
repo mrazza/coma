@@ -36,9 +36,10 @@ pub const RequestId = union(enum) {
             .null, .string, .number => {},
             else => return error.UnexpectedToken,
         }
+        const default_alloc_mode: std.json.AllocWhen = if (@TypeOf(source) == *std.json.Scanner) .alloc_if_needed else .alloc_always;
         const token = try source.nextAllocMax(
             allocator,
-            options.allocate orelse .alloc_if_needed,
+            options.allocate orelse default_alloc_mode,
             options.max_value_len orelse std.json.default_max_value_len,
         );
         return switch (token) {
@@ -488,4 +489,21 @@ test "parseIncomingMessage validates jsonrpc version and envelope structure" {
         error.UnexpectedToken,
         std.json.parseFromSliceLeaky(RequestId, std.testing.failing_allocator, "{\"nested\":{\"deep\":1}}", .{}),
     );
+
+    // RequestId.jsonParse rejects floats, scientific notation, and i64 overflow
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSliceLeaky(RequestId, allocator, "1.5", .{}));
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSliceLeaky(RequestId, allocator, "1e2", .{}));
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSliceLeaky(RequestId, allocator, "9223372036854775808", .{}));
+
+    // RequestId.jsonParse handles .allocated_number (allocate = .alloc_always) without leaking, and escaped strings
+    {
+        const parsed_num = try std.json.parseFromSlice(RequestId, allocator, "123456", .{ .allocate = .alloc_always });
+        defer parsed_num.deinit();
+        try std.testing.expect(RequestId.eql(.{ .integer = 123456 }, parsed_num.value));
+    }
+    {
+        const parsed_str = try std.json.parseFromSlice(RequestId, allocator, "\"a\\\"b\\\\c\"", .{ .allocate = .alloc_always });
+        defer parsed_str.deinit();
+        try std.testing.expect(RequestId.eql(.{ .string = "a\"b\\c" }, parsed_str.value));
+    }
 }
