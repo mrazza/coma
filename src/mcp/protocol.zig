@@ -103,6 +103,40 @@ pub const EmbeddedResource = struct {
     blob: ?[]const u8 = null,
 };
 
+const max_clone_depth: usize = 64;
+
+/// Deep-clones a `std.json.Value` tree into `arena`, guarding against excessive nesting depth.
+pub fn cloneJsonValue(arena: Allocator, val: std.json.Value) (Allocator.Error || error{NestingTooDeep})!std.json.Value {
+    return cloneJsonValueDepth(arena, val, 0);
+}
+
+fn cloneJsonValueDepth(arena: Allocator, val: std.json.Value, depth: usize) (Allocator.Error || error{NestingTooDeep})!std.json.Value {
+    if (depth > max_clone_depth) return error.NestingTooDeep;
+    return switch (val) {
+        .null, .bool, .integer, .float => val,
+        .string => |s| .{ .string = try arena.dupe(u8, s) },
+        .number_string => |s| .{ .number_string = try arena.dupe(u8, s) },
+        .array => |arr| blk: {
+            var cloned = try std.json.Array.initCapacity(arena, arr.items.len);
+            for (arr.items) |item| {
+                cloned.appendAssumeCapacity(try cloneJsonValueDepth(arena, item, depth + 1));
+            }
+            break :blk .{ .array = cloned };
+        },
+        .object => |obj| blk: {
+            var cloned: std.json.ObjectMap = .empty;
+            try cloned.ensureTotalCapacity(arena, obj.count());
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const key = try arena.dupe(u8, entry.key_ptr.*);
+                const cloned_val = try cloneJsonValueDepth(arena, entry.value_ptr.*, depth + 1);
+                cloned.putAssumeCapacityNoClobber(key, cloned_val);
+            }
+            break :blk .{ .object = cloned };
+        },
+    };
+}
+
 /// Content block returned inside an MCP `tools/call` result.
 pub const ContentBlock = union(enum) {
     text: struct {
@@ -135,7 +169,13 @@ pub const ContentBlock = union(enum) {
 
     pub fn jsonParseFromValue(allocator: Allocator, source: std.json.Value, options: std.json.ParseOptions) !ContentBlock {
         if (source != .object) return error.UnexpectedToken;
-        const type_val = source.object.get("type") orelse return .{ .unknown = source };
+        const alloc_always = options.allocate == .alloc_always;
+        const type_val = source.object.get("type") orelse return .{
+            .unknown = if (alloc_always) cloneJsonValue(allocator, source) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NestingTooDeep => return error.UnexpectedToken,
+            } else source,
+        };
         if (type_val != .string) return error.UnexpectedToken;
 
         var variant_opts = options;
@@ -145,19 +185,27 @@ pub const ContentBlock = union(enum) {
         if (std.mem.eql(u8, kind, "text")) {
             const text_val = source.object.get("text") orelse return error.MissingField;
             if (text_val != .string) return error.UnexpectedToken;
-            return .{ .text = .{ .text = text_val.string } };
+            return .{ .text = .{
+                .text = if (alloc_always) try allocator.dupe(u8, text_val.string) else text_val.string,
+            } };
         } else if (std.mem.eql(u8, kind, "image")) {
             const data_val = source.object.get("data") orelse return error.MissingField;
             if (data_val != .string) return error.UnexpectedToken;
             const mime_val = source.object.get("mimeType") orelse return error.MissingField;
             if (mime_val != .string) return error.UnexpectedToken;
-            return .{ .image = .{ .data = data_val.string, .mimeType = mime_val.string } };
+            return .{ .image = .{
+                .data = if (alloc_always) try allocator.dupe(u8, data_val.string) else data_val.string,
+                .mimeType = if (alloc_always) try allocator.dupe(u8, mime_val.string) else mime_val.string,
+            } };
         } else if (std.mem.eql(u8, kind, "audio")) {
             const data_val = source.object.get("data") orelse return error.MissingField;
             if (data_val != .string) return error.UnexpectedToken;
             const mime_val = source.object.get("mimeType") orelse return error.MissingField;
             if (mime_val != .string) return error.UnexpectedToken;
-            return .{ .audio = .{ .data = data_val.string, .mimeType = mime_val.string } };
+            return .{ .audio = .{
+                .data = if (alloc_always) try allocator.dupe(u8, data_val.string) else data_val.string,
+                .mimeType = if (alloc_always) try allocator.dupe(u8, mime_val.string) else mime_val.string,
+            } };
         } else if (std.mem.eql(u8, kind, "resource")) {
             const res_val = source.object.get("resource") orelse return error.MissingField;
             const resource = try std.json.innerParseFromValue(EmbeddedResource, allocator, res_val, variant_opts);
@@ -166,28 +214,28 @@ pub const ContentBlock = union(enum) {
             const uri_val = source.object.get("uri") orelse return error.MissingField;
             if (uri_val != .string) return error.UnexpectedToken;
             const name_val = if (source.object.get("name")) |v| switch (v) {
-                .string => |s| s,
+                .string => |s| if (alloc_always) try allocator.dupe(u8, s) else s,
                 .null => null,
                 else => return error.UnexpectedToken,
             } else null;
             const title_val = if (source.object.get("title")) |v| switch (v) {
-                .string => |s| s,
+                .string => |s| if (alloc_always) try allocator.dupe(u8, s) else s,
                 .null => null,
                 else => return error.UnexpectedToken,
             } else null;
             const desc_val = if (source.object.get("description")) |v| switch (v) {
-                .string => |s| s,
+                .string => |s| if (alloc_always) try allocator.dupe(u8, s) else s,
                 .null => null,
                 else => return error.UnexpectedToken,
             } else null;
             const mime_val = if (source.object.get("mimeType")) |v| switch (v) {
-                .string => |s| s,
+                .string => |s| if (alloc_always) try allocator.dupe(u8, s) else s,
                 .null => null,
                 else => return error.UnexpectedToken,
             } else null;
             return .{
                 .resource_link = .{
-                    .uri = uri_val.string,
+                    .uri = if (alloc_always) try allocator.dupe(u8, uri_val.string) else uri_val.string,
                     .name = name_val,
                     .title = title_val,
                     .description = desc_val,
@@ -195,7 +243,12 @@ pub const ContentBlock = union(enum) {
                 },
             };
         } else {
-            return .{ .unknown = source };
+            return .{
+                .unknown = if (alloc_always) cloneJsonValue(allocator, source) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.NestingTooDeep => return error.UnexpectedToken,
+                } else source,
+            };
         }
     }
 };
