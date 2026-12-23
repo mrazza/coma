@@ -103,34 +103,33 @@ pub fn deinit(self: *Session) void {
 /// Executes a single non-streaming turn in the agentic session.
 ///
 /// The session sends the turn's prompt to the LLM, handles any tool calls recommended by the model
-/// sequentially/concurrently, and returns a `TurnResult` containing the final output and history
-/// when the model is finished thinking and using tools.
+/// concurrently, and returns a passive `TurnResult` allocated into `arena` when the model is
+/// finished thinking and using tools.
 ///
-/// `turn` contains the prompt to send to the LLM.
-///
-/// The caller is responsible for deinitializing the returned `TurnResult` by calling deinit() on it.
-pub fn executeTurn(self: *Session, turn: types.Turn) SessionError!types.TurnResult {
-    return self.executeTurnInternal(turn, null);
+/// `arena` must be thread-safe (e.g. `std.heap.ArenaAllocator.init(thread_safe_gpa)`), as
+/// concurrent tool executions write their retained `ToolResult`s into `arena`.
+/// All data in the returned `TurnResult` lives until the caller frees or resets `arena`.
+pub fn executeTurn(self: *Session, arena: Allocator, turn: types.Turn) SessionError!types.TurnResult {
+    return self.executeTurnInternal(arena, turn, null);
 }
 
 /// Executes a single turn in the agentic session while streaming progress back via a callback.
 ///
 /// Model chunks and tool results are streamed back via `callback`.
-/// Like `executeTurn`, this handles intermediate tool executions, and returns a final `TurnResult`.
+/// Like `executeTurn`, this handles intermediate tool executions and returns a passive
+/// `TurnResult` allocated into `arena`.
 ///
-/// `turn` contains the prompt to send to the LLM.
-/// `callback` is called with the `callback_context` whenever a new streaming chunk or tool execution result is available.
-/// `callback_context` is arbitrary data to be passed to the callback as a opaque pointer.
-///
-/// The caller is responsible for deinitializing the returned `TurnResult` by calling deinit() on it.
+/// `arena` must be thread-safe (e.g. `std.heap.ArenaAllocator.init(thread_safe_gpa)`).
+/// All data in the returned `TurnResult` lives until the caller frees or resets `arena`.
 pub fn executeTurnStreaming(
     self: *Session,
+    arena: Allocator,
     turn: types.Turn,
     callback: types.StreamingCallback,
     callback_context: ?*anyopaque,
 ) SessionError!types.TurnResult {
     var agent_streaming_ctx: StreamingContext = .{ .callback = callback, .context = callback_context };
-    return self.executeTurnInternal(turn, &agent_streaming_ctx);
+    return self.executeTurnInternal(arena, turn, &agent_streaming_ctx);
 }
 
 const StreamingContext = struct {
@@ -143,7 +142,7 @@ fn streamingCallbackProxy(ctx: ?*anyopaque, chunk: llm.types.StreamingChunk) voi
     streaming_ctx.callback(streaming_ctx.context, .{ .model_chunk = chunk });
 }
 
-fn executeToolCall(self: *Session, tool_call: llm.types.ToolCall) ToolError!llm.types.OwnedToolResult {
+fn executeToolCall(self: *Session, arena: Allocator, tool_call: llm.types.ToolCall) ToolError!llm.types.ToolResult {
     const tool = for (self.tools) |t| {
         if (std.mem.eql(u8, t.descriptor.name, tool_call.name)) {
             break t;
@@ -152,43 +151,35 @@ fn executeToolCall(self: *Session, tool_call: llm.types.ToolCall) ToolError!llm.
         return ToolError.ToolNotFound;
     };
 
-    return try tool.execute(self.allocator, self.io, &self.session_state, tool_call.id, tool_call.arguments);
+    return try tool.execute(self.allocator, arena, self.io, &self.session_state, tool_call.id, tool_call.arguments);
 }
 
-fn executeTurnInternal(self: *Session, turn: types.Turn, callback_context: ?*StreamingContext) SessionError!types.TurnResult {
+fn executeTurnInternal(self: *Session, arena: Allocator, turn: types.Turn, callback_context: ?*StreamingContext) SessionError!types.TurnResult {
     if (!self.turn_mutex.tryLock()) {
         return SessionError.TurnAlreadyRunning;
     }
     defer self.turn_mutex.unlock(self.io);
 
-    var next_steps: std.ArrayList(llm.types.Step) = .empty;
-    const allocator = self.allocator;
+    const scratch = self.allocator;
     const io = self.io;
-    defer next_steps.deinit(allocator);
 
-    const maybe_context = try self.session_state.getInjectedContextString(allocator);
-    defer if (maybe_context) |context_str| allocator.free(context_str);
+    var next_steps: std.ArrayList(llm.types.Step) = .empty;
+    defer next_steps.deinit(scratch);
+
+    const maybe_context = try self.session_state.getInjectedContextString(scratch);
+    defer if (maybe_context) |context_str| scratch.free(context_str);
     if (maybe_context) |context_str| {
-        try next_steps.append(allocator, .{ .prompt = context_str });
+        try next_steps.append(scratch, .{ .prompt = context_str });
     }
-    try next_steps.append(allocator, .{ .prompt = turn.prompt });
+    try next_steps.append(scratch, .{ .prompt = turn.prompt });
 
     var intermediate_results: std.ArrayList(types.IntermediateStepResult) = .empty;
-    defer {
-        // `intermediate_results` will own the memory for all non-final steps; that is, all steps
-        // that are model or tool outputs but not the initial user input or final result.
-        // These values will, in the event of a non-error, have their ownership transfered to
-        // the returned `TurnResult`.
-        for (intermediate_results.items) |*ir| {
-            ir.deinit();
-        }
-        intermediate_results.deinit(allocator);
-    }
+    defer intermediate_results.deinit(scratch);
 
     while (true) {
         const step_outcome = if (callback_context) |ctx|
             try self.provider.executeStepStreaming(
-                allocator,
+                arena,
                 self.session_config,
                 next_steps.items,
                 self.prev_continuation,
@@ -197,7 +188,7 @@ fn executeTurnInternal(self: *Session, turn: types.Turn, callback_context: ?*Str
             )
         else
             try self.provider.executeStep(
-                allocator,
+                arena,
                 self.session_config,
                 next_steps.items,
                 self.prev_continuation,
@@ -211,46 +202,33 @@ fn executeTurnInternal(self: *Session, turn: types.Turn, callback_context: ?*Str
         self.prev_continuation = step_continuation;
 
         if (step_result.tool_calls.len > 0) {
-            intermediate_results.append(allocator, .{ .step_result = step_result }) catch |err| {
-                step_result.deinit();
-                return err;
-            };
+            try intermediate_results.append(scratch, .{ .step_result = step_result });
 
-            const SingleToolResult = union(enum) { result: ToolError!llm.types.OwnedToolResult };
-            const tool_futures_buf: []SingleToolResult = try allocator.alloc(SingleToolResult, step_result.tool_calls.len);
-            defer allocator.free(tool_futures_buf);
+            const SingleToolResult = union(enum) { result: ToolError!llm.types.ToolResult };
+            const tool_futures_buf: []SingleToolResult = try scratch.alloc(SingleToolResult, step_result.tool_calls.len);
+            defer scratch.free(tool_futures_buf);
             var tool_futures = Io.Select(SingleToolResult).init(io, tool_futures_buf);
-            defer while (tool_futures.cancel()) |tool_result| {
-                var curr_result = tool_result;
-                if (curr_result.result) |*tr| {
-                    tr.deinit();
-                } else |_| {}
-            };
+            defer while (tool_futures.cancel()) |_| {};
+
             for (step_result.tool_calls) |tool_call| {
-                tool_futures.async(.result, executeToolCall, .{ self, tool_call });
+                tool_futures.async(.result, executeToolCall, .{ self, arena, tool_call });
             }
             for (0..step_result.tool_calls.len) |_| {
                 const tool_result_wrapper = try tool_futures.await();
-                var owned_result = try tool_result_wrapper.result;
-                const tool_result = owned_result.value;
+                const tool_result = try tool_result_wrapper.result;
 
-                intermediate_results.append(allocator, .{ .tool_result = owned_result }) catch |err| {
-                    owned_result.deinit();
-                    return err;
-                };
-                try next_steps.append(allocator, .{ .tool_result = tool_result });
+                try intermediate_results.append(scratch, .{ .tool_result = tool_result });
+                try next_steps.append(scratch, .{ .tool_result = tool_result });
 
                 if (callback_context) |cb| {
                     cb.callback(cb.context, .{ .tool_result = tool_result });
                 }
             }
         } else {
-            errdefer step_result.deinit();
-            const owned_intermediate = try intermediate_results.toOwnedSlice(allocator);
+            const retained_intermediate = try arena.dupe(types.IntermediateStepResult, intermediate_results.items);
             return .{
-                .allocator = allocator,
                 .final_step = step_result,
-                .intermediate_steps = owned_intermediate,
+                .intermediate_steps = retained_intermediate,
             };
         }
     }
@@ -283,16 +261,17 @@ test "Session.executeTurn - no tool calls" {
     });
     defer session.deinit();
 
-    var step_result = testing.MockProvider.stepResult(&.{.{ .text = "Hello user!" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &step_result, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Hello user!" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
     const turn = types.Turn{ .prompt = "Hi session" };
 
-    var result = try session.executeTurn(turn);
-    defer result.deinit();
+    const result = try session.executeTurn(turn_arena.allocator(), turn);
 
     try std.testing.expectEqual(@as(usize, 1), mock_provider.execute_step_calls);
     try std.testing.expect(session.prev_continuation != null);
@@ -322,9 +301,8 @@ test "Session.executeTurnStreaming - no tool calls" {
     );
     defer session.deinit();
 
-    var step_result = testing.MockProvider.stepResult(&.{.{ .text = "Hello user!" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &step_result, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Hello user!" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
@@ -343,8 +321,10 @@ test "Session.executeTurnStreaming - no tool calls" {
         }
     }.cb;
 
-    var result = try session.executeTurnStreaming(turn, callback, &dummy_ctx);
-    defer result.deinit();
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
+    const result = try session.executeTurnStreaming(turn_arena.allocator(), turn, callback, &dummy_ctx);
 
     try std.testing.expectEqual(@as(usize, 1), mock_provider.execute_step_streaming_calls);
     try std.testing.expectEqual(@as(usize, 0), mock_provider.execute_step_calls);
@@ -402,25 +382,22 @@ test "Session.executeTurn - executes tool call and runs again" {
         },
     };
 
-    var result1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
-    const continuation1 = testing.MockProvider.stepContinuation();
-
     const final_outputs = [_]llm.types.ModelOutput{
         .{ .text = "Final output after tool" },
     };
-    var result2 = testing.MockProvider.stepResult(&final_outputs, &.{}, &.{});
-    const continuation2 = testing.MockProvider.stepContinuation();
 
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        llm.types.StepOutcome{ .result = &result1, .continuation = continuation1 },
-        llm.types.StepOutcome{ .result = &result2, .continuation = continuation2 },
+        .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &final_outputs }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
     const turn = types.Turn{ .prompt = "Hi session, run mock_tool" };
 
-    var result = try session.executeTurn(turn);
-    defer result.deinit();
+    const result = try session.executeTurn(turn_arena.allocator(), turn);
 
     try std.testing.expectEqual(@as(usize, 2), mock_provider.execute_step_calls);
     try std.testing.expect(session.prev_continuation != null);
@@ -474,9 +451,8 @@ test "Session.executeTurnStreaming - model chunks streaming" {
     const chunks_list = [_][]const llm.types.StreamingChunk{&chunks};
     mock_provider.execute_step_streaming_chunks = &chunks_list;
 
-    var step_result = testing.MockProvider.stepResult(&.{.{ .text = "Hello world!" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &step_result, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Hello world!" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
@@ -502,9 +478,11 @@ test "Session.executeTurnStreaming - model chunks streaming" {
     var cb_state = CallbackState.init(allocator);
     defer cb_state.deinit();
 
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
     const turn = types.Turn{ .prompt = "Hi session" };
-    var result = try session.executeTurnStreaming(turn, CallbackState.cb, &cb_state);
-    defer result.deinit();
+    const result = try session.executeTurnStreaming(turn_arena.allocator(), turn, CallbackState.cb, &cb_state);
 
     try std.testing.expectEqual(@as(usize, 2), cb_state.chunks.items.len);
     try std.testing.expectEqualStrings("Hello ", cb_state.chunks.items[0].model_chunk.event.step_event.event.delta.model_output.text);
@@ -531,11 +509,9 @@ test "Session.executeTurnStreaming - with tool calls" {
         },
     };
 
-    var step_result1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls_buf);
-    var step_result2 = testing.MockProvider.stepResult(&.{.{ .text = "Tool executed!" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &step_result1, .continuation = testing.MockProvider.stepContinuation() },
-        .{ .result = &step_result2, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .tool_calls = &tool_calls_buf }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Tool executed!" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
@@ -587,9 +563,11 @@ test "Session.executeTurnStreaming - with tool calls" {
     var cb_state = CallbackState.init(allocator);
     defer cb_state.deinit();
 
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
     const turn = types.Turn{ .prompt = "Hi session" };
-    var result = try session.executeTurnStreaming(turn, CallbackState.cb, &cb_state);
-    defer result.deinit();
+    _ = try session.executeTurnStreaming(turn_arena.allocator(), turn, CallbackState.cb, &cb_state);
 
     try std.testing.expectEqual(@as(usize, 1), cb_state.chunks.items.len);
     try std.testing.expect(cb_state.chunks.items[0] == .tool_result);
@@ -622,7 +600,10 @@ test "Session.executeToolCall - tool not found" {
         .arguments = &.{},
     };
 
-    try std.testing.expectError(error.ToolNotFound, session.executeToolCall(tool_call));
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
+    try std.testing.expectError(error.ToolNotFound, session.executeToolCall(turn_arena.allocator(), tool_call));
 }
 
 test "Session.executeTurn - tool call error cleanup" {
@@ -664,15 +645,17 @@ test "Session.executeTurn - tool call error cleanup" {
             .arguments = &.{},
         },
     };
-    var step_result = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
     const step_continuation = testing.MockProvider.stepContinuation();
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &step_result, .continuation = step_continuation },
+        .{ .result = .{ .tool_calls = &tool_calls }, .continuation = step_continuation },
     };
     mock_provider.execute_step_results = &outcomes;
 
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
     const turn = types.Turn{ .prompt = "Run error_tool" };
-    try std.testing.expectError(error.ArgumentTypeMismatch, session.executeTurn(turn));
+    try std.testing.expectError(error.ArgumentTypeMismatch, session.executeTurn(turn_arena.allocator(), turn));
 }
 
 test "Session.executeTurn - tool receives ToolCallContext" {
@@ -734,17 +717,17 @@ test "Session.executeTurn - tool receives ToolCallContext" {
         },
     };
 
-    var result1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
-    var result2 = testing.MockProvider.stepResult(&.{.{ .text = "Done" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &result1, .continuation = testing.MockProvider.stepContinuation() },
-        .{ .result = &result2, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Done" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
     const turn = types.Turn{ .prompt = "Run state_tool" };
-    var turn_res = try session.executeTurn(turn);
-    defer turn_res.deinit();
+    _ = try session.executeTurn(turn_arena.allocator(), turn);
 
     const state_obj = session.session_state.getState(StateObj);
     try std.testing.expect(state_obj != null);
@@ -775,7 +758,7 @@ test "Session.init forwards system_prompt to session_config" {
 test "Session.executeTurn prepends injected context from session_state" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var mock_provider = testing.MockProvider{};
+    var mock_provider = testing.MockProvider{ .allocator = allocator };
     defer mock_provider.deinit();
     const prov = mock_provider.provider();
 
@@ -799,15 +782,16 @@ test "Session.executeTurn prepends injected context from session_state" {
 
     try session.session_state.setInjectedContext(session.tools[0], "Injected tool info");
 
-    var step_result = testing.MockProvider.stepResult(&.{.{ .text = "Response text" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &step_result, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Response text" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
     const turn = types.Turn{ .prompt = "Hello with context" };
-    var result = try session.executeTurn(turn);
-    defer result.deinit();
+    _ = try session.executeTurn(turn_arena.allocator(), turn);
 
     try std.testing.expectEqual(2, mock_provider.last_input_steps.?.len);
     const expected_ctx = "[TOOL_CONTEXT: ctx_tool]\nInjected tool info\n[/TOOL_CONTEXT]\n\n";
@@ -818,7 +802,7 @@ test "Session.executeTurn prepends injected context from session_state" {
 test "Session.executeTurn prepends injected context added during tool execution" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var mock_provider = testing.MockProvider{};
+    var mock_provider = testing.MockProvider{ .allocator = allocator };
     defer mock_provider.deinit();
     const prov = mock_provider.provider();
 
@@ -857,28 +841,28 @@ test "Session.executeTurn prepends injected context added during tool execution"
         },
     };
 
-    var result1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
-    var result2 = testing.MockProvider.stepResult(&.{.{ .text = "Final turn output" }}, &.{}, &.{});
-    var result3 = testing.MockProvider.stepResult(&.{.{ .text = "Second turn output" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &result1, .continuation = testing.MockProvider.stepContinuation() },
-        .{ .result = &result2, .continuation = testing.MockProvider.stepContinuation() },
-        .{ .result = &result3, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Final turn output" }} }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Second turn output" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
     const turn = types.Turn{ .prompt = "Run tool and get context" };
-    var turn_res = try session.executeTurn(turn);
-    defer turn_res.deinit();
+    _ = try session.executeTurn(turn_arena.allocator(), turn);
 
     // On step 2 of turn 1 (tool response), tool_result is sent directly without prepending prompt
     try std.testing.expectEqual(@as(usize, 1), mock_provider.last_input_steps.?.len);
     try std.testing.expectEqualStrings("Tool completed successfully", mock_provider.last_input_steps.?[0].tool_result.result);
 
+    _ = turn_arena.reset(.retain_capacity);
+
     // On turn 2, injected context set by tool execution is prepended ahead of turn prompt
     const turn2 = types.Turn{ .prompt = "Follow up prompt" };
-    var turn2_res = try session.executeTurn(turn2);
-    defer turn2_res.deinit();
+    _ = try session.executeTurn(turn_arena.allocator(), turn2);
 
     try std.testing.expectEqual(@as(usize, 2), mock_provider.last_input_steps.?.len);
     const expected_ctx = "[TOOL_CONTEXT: context_setter_tool]\nNew context from tool execution\n[/TOOL_CONTEXT]\n\n";
@@ -914,21 +898,20 @@ test "Session.executeTurn - error.TurnAlreadyRunning when turn is in progress" {
             .arguments = &.{},
         },
     };
-    var result1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
-    var result2 = testing.MockProvider.stepResult(&.{.{ .text = "Finished blocking turn" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &result1, .continuation = testing.MockProvider.stepContinuation() },
-        .{ .result = &result2, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Finished blocking turn" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
     const Helper = struct {
         finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-        fn runTurn(self: *@This(), s: *Session) std.Io.Cancelable!void {
+        fn runTurn(self: *@This(), alloc: Allocator, s: *Session) std.Io.Cancelable!void {
             defer self.finished.store(true, .monotonic);
-            var res = s.executeTurn(.{ .prompt = "Turn 1" }) catch return;
-            res.deinit();
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            _ = s.executeTurn(arena.allocator(), .{ .prompt = "Turn 1" }) catch return;
         }
 
         fn waitUntilFinished(self: *@This()) void {
@@ -943,12 +926,15 @@ test "Session.executeTurn - error.TurnAlreadyRunning when turn is in progress" {
     var group: std.Io.Group = .init;
     defer group.cancel(io);
 
-    group.async(io, Helper.runTurn, .{ &helper, &session });
+    group.async(io, Helper.runTurn, .{ &helper, allocator, &session });
 
     blocking_tool.waitUntilStarted();
 
+    var turn2_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn2_arena.deinit();
+
     const turn2 = types.Turn{ .prompt = "Turn 2 concurrent" };
-    try std.testing.expectError(error.TurnAlreadyRunning, session.executeTurn(turn2));
+    try std.testing.expectError(error.TurnAlreadyRunning, session.executeTurn(turn2_arena.allocator(), turn2));
 
     blocking_tool.stop();
     helper.waitUntilFinished();
@@ -983,21 +969,20 @@ test "Session.executeTurnStreaming - error.TurnAlreadyRunning when turn is in pr
             .arguments = &.{},
         },
     };
-    var result1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
-    var result2 = testing.MockProvider.stepResult(&.{.{ .text = "Finished blocking turn" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &result1, .continuation = testing.MockProvider.stepContinuation() },
-        .{ .result = &result2, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Finished blocking turn" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
     const Helper = struct {
         finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-        fn runTurn(self: *@This(), s: *Session) std.Io.Cancelable!void {
+        fn runTurn(self: *@This(), alloc: Allocator, s: *Session) std.Io.Cancelable!void {
             defer self.finished.store(true, .monotonic);
-            var res = s.executeTurn(.{ .prompt = "Turn 1" }) catch return;
-            res.deinit();
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            _ = s.executeTurn(arena.allocator(), .{ .prompt = "Turn 1" }) catch return;
         }
 
         fn waitUntilFinished(self: *@This()) void {
@@ -1012,7 +997,7 @@ test "Session.executeTurnStreaming - error.TurnAlreadyRunning when turn is in pr
     var group: std.Io.Group = .init;
     defer group.cancel(io);
 
-    group.async(io, Helper.runTurn, .{ &helper, &session });
+    group.async(io, Helper.runTurn, .{ &helper, allocator, &session });
 
     blocking_tool.waitUntilStarted();
 
@@ -1020,8 +1005,11 @@ test "Session.executeTurnStreaming - error.TurnAlreadyRunning when turn is in pr
         fn cb(_: ?*anyopaque, _: types.StreamingChunk) void {}
     }.cb;
 
+    var turn2_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn2_arena.deinit();
+
     const turn2 = types.Turn{ .prompt = "Turn 2 streaming concurrent" };
-    try std.testing.expectError(error.TurnAlreadyRunning, session.executeTurnStreaming(turn2, nop_cb, null));
+    try std.testing.expectError(error.TurnAlreadyRunning, session.executeTurnStreaming(turn2_arena.allocator(), turn2, nop_cb, null));
 
     blocking_tool.stop();
     helper.waitUntilFinished();
@@ -1046,21 +1034,21 @@ test "Session.executeTurn - sequential turns execute successfully" {
     );
     defer session.deinit();
 
-    var step_result1 = testing.MockProvider.stepResult(&.{.{ .text = "Turn 1 output" }}, &.{}, &.{});
-    var step_result2 = testing.MockProvider.stepResult(&.{.{ .text = "Turn 2 output" }}, &.{}, &.{});
-
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &step_result1, .continuation = testing.MockProvider.stepContinuation() },
-        .{ .result = &step_result2, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Turn 1 output" }} }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Turn 2 output" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
-    var res1 = try session.executeTurn(.{ .prompt = "Turn 1" });
-    defer res1.deinit();
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
+    const res1 = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "Turn 1" });
     try std.testing.expectEqualStrings("Turn 1 output", res1.final_step.model_output[0].text);
 
-    var res2 = try session.executeTurn(.{ .prompt = "Turn 2" });
-    defer res2.deinit();
+    _ = turn_arena.reset(.retain_capacity);
+
+    const res2 = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "Turn 2" });
     try std.testing.expectEqualStrings("Turn 2 output", res2.final_step.model_output[0].text);
 }
 
@@ -1181,16 +1169,16 @@ test "Session.init deep-copies SessionConfig value and string fields" {
     const tool_calls = [_]llm.types.ToolCall{
         .{ .id = "call_1", .name = "lifetime_tool", .arguments = &.{} },
     };
-    var step1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
-    var step2 = testing.MockProvider.stepResult(&.{.{ .text = "done" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &step1, .continuation = testing.MockProvider.stepContinuation() },
-        .{ .result = &step2, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "done" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
-    var res = try session.executeTurn(.{ .prompt = "run" });
-    defer res.deinit();
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
+    const res = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "run" });
     try std.testing.expectEqualStrings("done", res.final_step.model_output[0].text);
 }
 
@@ -1284,53 +1272,25 @@ test "Session.executeTurn - tool with nested struct, array, and enum args" {
         .{ .id = "call-complex", .name = "search", .arguments = &args },
     };
 
-    var result1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
-    var result2 = testing.MockProvider.stepResult(&.{.{ .text = "Found it" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &result1, .continuation = testing.MockProvider.stepContinuation() },
-        .{ .result = &result2, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Found it" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
-    var turn_result = try session.executeTurn(.{ .prompt = "search" });
-    defer turn_result.deinit();
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
+    const turn_result = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "search" });
 
     try std.testing.expectEqual(@as(usize, 2), mock_provider.execute_step_calls);
-    try std.testing.expectEqualStrings("thorough:zig,mcp", turn_result.intermediate_steps[1].tool_result.value.result);
+    try std.testing.expectEqualStrings("thorough:zig,mcp", turn_result.intermediate_steps[1].tool_result.result);
     try std.testing.expectEqualStrings("Found it", turn_result.final_step.model_output[0].text);
 }
 
-test "Session.executeTurn cleans up final_step when intermediate_results.toOwnedSlice OOMs" {
+test "Session.executeTurn cleans up cleanly on OOM across scratch and turn_arena" {
     const base_alloc = std.testing.allocator;
     const io = std.testing.io;
-
-    const OwnedStep = struct {
-        interface: llm.types.StepResult,
-        allocator: Allocator,
-
-        const vtable: llm.types.StepResult.VTable = .{
-            .deinit = deinitImpl,
-        };
-
-        fn init(alloc: Allocator, output: []const llm.types.ModelOutput, calls: []const llm.types.ToolCall) !*llm.types.StepResult {
-            const self = try alloc.create(@This());
-            self.* = .{
-                .interface = .{
-                    .model_output = output,
-                    .thoughts = &.{},
-                    .tool_calls = calls,
-                    .vtable = &vtable,
-                },
-                .allocator = alloc,
-            };
-            return &self.interface;
-        }
-
-        fn deinitImpl(res: *llm.types.StepResult) void {
-            const self: *@This() = @fieldParentPtr("interface", res);
-            self.allocator.destroy(self);
-        }
-    };
 
     const tool = Tool.fromFn(.{
         .name = "noop",
@@ -1350,21 +1310,12 @@ test "Session.executeTurn cleans up final_step when intermediate_results.toOwned
         const tool_calls = [_]llm.types.ToolCall{
             .{ .id = "tc-1", .name = "noop", .arguments = &.{} },
         };
-        const step1 = OwnedStep.init(alloc, &.{}, &tool_calls) catch |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            continue;
-        };
-        const step2 = OwnedStep.init(alloc, &.{.{ .text = "done" }}, &.{}) catch |err| {
-            step1.deinit();
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            continue;
-        };
 
         var mock_provider = testing.MockProvider{};
         defer mock_provider.deinit();
         const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-            .{ .result = step1, .continuation = testing.MockProvider.stepContinuation() },
-            .{ .result = step2, .continuation = testing.MockProvider.stepContinuation() },
+            .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+            .{ .result = .{ .model_output = &.{.{ .text = "done" }} }, .continuation = testing.MockProvider.stepContinuation() },
         };
         mock_provider.execute_step_results = &outcomes;
 
@@ -1372,24 +1323,18 @@ test "Session.executeTurn cleans up final_step when intermediate_results.toOwned
             .model = .{ .id = "m", .display_name = "M" },
             .tools = &.{&tool},
         }) catch |err| {
-            step1.deinit();
-            step2.deinit();
             try std.testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
         defer session.deinit();
 
-        var turn_res = session.executeTurn(.{ .prompt = "hi" }) catch |err| {
+        var turn_arena = std.heap.ArenaAllocator.init(alloc);
+        defer turn_arena.deinit();
+
+        _ = session.executeTurn(turn_arena.allocator(), .{ .prompt = "hi" }) catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
-            if (mock_provider.execute_step_calls == 0) {
-                step1.deinit();
-                step2.deinit();
-            } else if (mock_provider.execute_step_calls == 1) {
-                step2.deinit();
-            }
             continue;
         };
-        turn_res.deinit();
         break;
     }
 }

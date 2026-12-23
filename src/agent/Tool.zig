@@ -8,7 +8,7 @@ const ToolCallContext = @import("ToolCallContext.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Argument = llm.types.Argument;
-const OwnedToolResult = llm.types.OwnedToolResult;
+const ToolResult = llm.types.ToolResult;
 
 pub const BuiltIn = @import("tool/root.zig");
 
@@ -73,20 +73,33 @@ pub const VTable = struct {
 
 /// Executes the tool with the given arguments.
 ///
-/// `allocator` is used to allocate memory for the result.
+/// `scratch` is used for transient tool execution allocations (e.g. process stdout buffers)
+/// and is freed before returning.
+/// `arena` owns the retained `tool_name`, `id`, and `result` slices in the returned passive
+/// `ToolResult`.
 /// `io` is the IO to use for the tool call.
 /// `session_state` is the session-scoped state object store to use for the tool call.
 /// `id` is the identifier of the tool call.
 /// `args` is the list of arguments to pass to the tool function. All required arguments must be present.
 /// Order is not relevant. Unexpected arguments are ignored.
-///
-/// Returns an `OwnedToolResult` containing the result of the tool call. The caller is responsible
-/// for freeing the `OwnedToolResult` by calling `deinit()`.
-pub fn execute(self: *const Tool, allocator: Allocator, io: Io, session_state: *SessionState, id: []const u8, args: []const Argument) CallError!OwnedToolResult {
+pub fn execute(
+    self: *const Tool,
+    scratch: Allocator,
+    arena: Allocator,
+    io: Io,
+    session_state: *SessionState,
+    id: []const u8,
+    args: []const Argument,
+) CallError!ToolResult {
     const call_ctx: ToolCallContext = .{ .tool = self, .session_state = session_state };
-    const result = try self.vtable.execute(self, allocator, io, call_ctx, args);
-    errdefer allocator.free(result);
-    return OwnedToolResult.initTakingResultOwnership(allocator, self.descriptor.name, id, result);
+    const raw_result = try self.vtable.execute(self, scratch, io, call_ctx, args);
+    defer scratch.free(raw_result);
+
+    return .{
+        .tool_name = try arena.dupe(u8, self.descriptor.name),
+        .id = try arena.dupe(u8, id),
+        .result = try arena.dupe(u8, raw_result),
+    };
 }
 
 /// Wraps an execution function into a `ToolExecuteFn` suitable for a `Tool.VTable`.
@@ -612,12 +625,13 @@ test fromFn {
         .{ .name = "arg2", .value = .{ .string = "hello" } },
     };
 
-    var result = try tool.execute(allocator, io, &session_state, "123", &args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const result = try tool.execute(allocator, arena.allocator(), io, &session_state, "123", &args);
 
-    try std.testing.expectEqualStrings("example_function", result.value.tool_name);
-    try std.testing.expectEqualStrings("123", result.value.id);
-    try std.testing.expectEqualStrings("12hello", result.value.result);
+    try std.testing.expectEqualStrings("example_function", result.tool_name);
+    try std.testing.expectEqualStrings("123", result.id);
+    try std.testing.expectEqualStrings("12hello", result.result);
 }
 
 test "stateful tool with @fieldParentPtr" {
@@ -670,12 +684,13 @@ test "stateful tool with @fieldParentPtr" {
         .{ .name = "arg2", .value = .{ .string = "hello" } },
     };
 
-    var result = try stateful_tool.tool.execute(allocator, io, &session_state, "123", &args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const result = try stateful_tool.tool.execute(allocator, arena.allocator(), io, &session_state, "123", &args);
 
-    try std.testing.expectEqualStrings("example_context_function", result.value.tool_name);
-    try std.testing.expectEqualStrings("123", result.value.id);
-    try std.testing.expectEqualStrings("ctx-12hello", result.value.result);
+    try std.testing.expectEqualStrings("example_context_function", result.tool_name);
+    try std.testing.expectEqualStrings("123", result.id);
+    try std.testing.expectEqualStrings("ctx-12hello", result.result);
 }
 
 test "makeExecuteFn - ExpectedFunctionOrPointer" {
@@ -925,12 +940,13 @@ test execute {
             .value = .{ .string = "value" },
         },
     };
-    var result = try tool.execute(testing_allocator, io, &session_state, "id", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "id", args);
 
-    try std.testing.expectEqualStrings("test_tool", result.value.tool_name);
-    try std.testing.expectEqualStrings("id", result.value.id);
-    try std.testing.expectEqualStrings("value", result.value.result);
+    try std.testing.expectEqualStrings("test_tool", result.tool_name);
+    try std.testing.expectEqualStrings("id", result.id);
+    try std.testing.expectEqualStrings("value", result.result);
 }
 
 test "execute - unknown argument" {
@@ -963,7 +979,9 @@ test "execute - unknown argument" {
             .value = .{ .string = "value" },
         },
     };
-    try std.testing.expectError(CallError.RequiredArgumentMissing, tool.execute(testing_allocator, io, &session_state, "id", args));
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    try std.testing.expectError(CallError.RequiredArgumentMissing, tool.execute(testing_allocator, arena.allocator(), io, &session_state, "id", args));
 }
 
 test "execute - extra argument ignored" {
@@ -1000,9 +1018,10 @@ test "execute - extra argument ignored" {
             .value = .{ .string = "value2" },
         },
     };
-    var result = try tool.execute(testing_allocator, io, &session_state, "id", args);
-    defer result.deinit();
-    try std.testing.expectEqualStrings("value1", result.value.result);
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "id", args);
+    try std.testing.expectEqualStrings("value1", result.result);
 }
 
 test "execute - missing required argument" {
@@ -1030,7 +1049,9 @@ test "execute - missing required argument" {
     };
     const tool = Tool.fromFn(desc, Impl.run);
     const args: []const Argument = &.{};
-    try std.testing.expectError(CallError.RequiredArgumentMissing, tool.execute(testing_allocator, io, &session_state, "id", args));
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    try std.testing.expectError(CallError.RequiredArgumentMissing, tool.execute(testing_allocator, arena.allocator(), io, &session_state, "id", args));
 }
 
 test "execute - missing optional argument" {
@@ -1059,12 +1080,13 @@ test "execute - missing optional argument" {
     };
     const tool = Tool.fromFn(desc, Impl.run);
     const args: []const Argument = &.{};
-    var result = try tool.execute(testing_allocator, io, &session_state, "id", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "id", args);
 
-    try std.testing.expectEqualStrings("test_tool", result.value.tool_name);
-    try std.testing.expectEqualStrings("id", result.value.id);
-    try std.testing.expectEqualStrings("default", result.value.result);
+    try std.testing.expectEqualStrings("test_tool", result.tool_name);
+    try std.testing.expectEqualStrings("id", result.id);
+    try std.testing.expectEqualStrings("default", result.result);
 }
 
 test "execute - optional argument provided" {
@@ -1095,12 +1117,13 @@ test "execute - optional argument provided" {
     const args: []const Argument = &.{
         .{ .name = "arg1", .value = .{ .string = "provided" } },
     };
-    var result = try tool.execute(testing_allocator, io, &session_state, "id", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "id", args);
 
-    try std.testing.expectEqualStrings("test_tool", result.value.tool_name);
-    try std.testing.expectEqualStrings("id", result.value.id);
-    try std.testing.expectEqualStrings("provided", result.value.result);
+    try std.testing.expectEqualStrings("test_tool", result.tool_name);
+    try std.testing.expectEqualStrings("id", result.id);
+    try std.testing.expectEqualStrings("provided", result.result);
 }
 
 test "execute - argument type mismatch" {
@@ -1133,7 +1156,9 @@ test "execute - argument type mismatch" {
             .value = .{ .integer = 10 },
         },
     };
-    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(testing_allocator, io, &session_state, "id", args));
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(testing_allocator, arena.allocator(), io, &session_state, "id", args));
 }
 
 test "execute - no Allocator parameter" {
@@ -1165,12 +1190,13 @@ test "execute - no Allocator parameter" {
         .{ .name = "arg1", .value = .{ .string = "hello" } },
     };
 
-    var result = try tool.execute(allocator, io, &session_state, "abc", &args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const result = try tool.execute(allocator, arena.allocator(), io, &session_state, "abc", &args);
 
-    try std.testing.expectEqualStrings("no_allocator_func", result.value.tool_name);
-    try std.testing.expectEqualStrings("abc", result.value.id);
-    try std.testing.expectEqualStrings("hello", result.value.result);
+    try std.testing.expectEqualStrings("no_allocator_func", result.tool_name);
+    try std.testing.expectEqualStrings("abc", result.id);
+    try std.testing.expectEqualStrings("hello", result.result);
 }
 
 test "execute - Allocator as middle/last parameter" {
@@ -1209,12 +1235,13 @@ test "execute - Allocator as middle/last parameter" {
         .{ .name = "arg2", .value = .{ .string = "test" } },
     };
 
-    var result = try tool.execute(allocator, io, &session_state, "xyz", &args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const result = try tool.execute(allocator, arena.allocator(), io, &session_state, "xyz", &args);
 
-    try std.testing.expectEqualStrings("middle_last_allocator_func", result.value.tool_name);
-    try std.testing.expectEqualStrings("xyz", result.value.id);
-    try std.testing.expectEqualStrings("middle-99-test", result.value.result);
+    try std.testing.expectEqualStrings("middle_last_allocator_func", result.tool_name);
+    try std.testing.expectEqualStrings("xyz", result.id);
+    try std.testing.expectEqualStrings("middle-99-test", result.result);
 }
 
 test "execute - multiple Allocator parameters" {
@@ -1247,12 +1274,13 @@ test "execute - multiple Allocator parameters" {
         .{ .name = "arg1", .value = .{ .integer = 7 } },
     };
 
-    var result = try tool.execute(allocator, io, &session_state, "multi", &args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const result = try tool.execute(allocator, arena.allocator(), io, &session_state, "multi", &args);
 
-    try std.testing.expectEqualStrings("multi_allocator_func", result.value.tool_name);
-    try std.testing.expectEqualStrings("multi", result.value.id);
-    try std.testing.expectEqualStrings("multi-7", result.value.result);
+    try std.testing.expectEqualStrings("multi_allocator_func", result.tool_name);
+    try std.testing.expectEqualStrings("multi", result.id);
+    try std.testing.expectEqualStrings("multi-7", result.result);
 }
 
 test "execute - Io parameter" {
@@ -1285,12 +1313,13 @@ test "execute - Io parameter" {
         .{ .name = "arg1", .value = .{ .string = "test" } },
     };
 
-    var result = try tool.execute(allocator, io, &session_state, "io-test", &args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const result = try tool.execute(allocator, arena.allocator(), io, &session_state, "io-test", &args);
 
-    try std.testing.expectEqualStrings("io_func", result.value.tool_name);
-    try std.testing.expectEqualStrings("io-test", result.value.id);
-    try std.testing.expectEqualStrings("io-test", result.value.result);
+    try std.testing.expectEqualStrings("io_func", result.tool_name);
+    try std.testing.expectEqualStrings("io-test", result.id);
+    try std.testing.expectEqualStrings("io-test", result.result);
 }
 
 test "execute - multiple Io parameters" {
@@ -1324,12 +1353,13 @@ test "execute - multiple Io parameters" {
         .{ .name = "arg1", .value = .{ .integer = 77 } },
     };
 
-    var result = try tool.execute(allocator, io, &session_state, "multi-io", &args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const result = try tool.execute(allocator, arena.allocator(), io, &session_state, "multi-io", &args);
 
-    try std.testing.expectEqualStrings("multi_io_func", result.value.tool_name);
-    try std.testing.expectEqualStrings("multi-io", result.value.id);
-    try std.testing.expectEqualStrings("multi-io-77", result.value.result);
+    try std.testing.expectEqualStrings("multi_io_func", result.tool_name);
+    try std.testing.expectEqualStrings("multi-io", result.id);
+    try std.testing.expectEqualStrings("multi-io-77", result.result);
 }
 
 test "execute - inject *const Tool with wrapExecute" {
@@ -1355,9 +1385,10 @@ test "execute - inject *const Tool with wrapExecute" {
         .descriptor = desc,
         .vtable = &vtable,
     };
-    var res = try tool.execute(allocator, io, &session_state, "id", &.{});
-    defer res.deinit();
-    try std.testing.expectEqualStrings("tool_ptr_test", res.value.result);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const res = try tool.execute(allocator, arena.allocator(), io, &session_state, "id", &.{});
+    try std.testing.expectEqualStrings("tool_ptr_test", res.result);
 }
 
 test "execute with ToolCallContext" {
@@ -1400,19 +1431,19 @@ test "execute with ToolCallContext" {
 
     const args = [_]Argument{.{ .name = "increment", .value = .{ .integer = 5 } }};
 
-    const tool_inc = fromFn(tool_descriptor, tool_impl.increment);
-    var res1 = try tool_inc.execute(allocator, io, &session_state, "id1", &args);
-    defer res1.deinit();
-    try std.testing.expectEqualStrings("Count: 5", res1.value.result);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
 
-    var res2 = try tool_inc.execute(allocator, io, &session_state, "id2", &args);
-    defer res2.deinit();
-    try std.testing.expectEqualStrings("Count: 10", res2.value.result);
+    const tool_inc = fromFn(tool_descriptor, tool_impl.increment);
+    const res1 = try tool_inc.execute(allocator, arena.allocator(), io, &session_state, "id1", &args);
+    try std.testing.expectEqualStrings("Count: 5", res1.result);
+
+    const res2 = try tool_inc.execute(allocator, arena.allocator(), io, &session_state, "id2", &args);
+    try std.testing.expectEqualStrings("Count: 10", res2.result);
 
     const tool_read = fromFn(tool_descriptor, tool_impl.read_const);
-    var res3 = try tool_read.execute(allocator, io, &session_state, "id3", &args);
-    defer res3.deinit();
-    try std.testing.expectEqualStrings("ConstCount: 15", res3.value.result);
+    const res3 = try tool_read.execute(allocator, arena.allocator(), io, &session_state, "id3", &args);
+    try std.testing.expectEqualStrings("ConstCount: 15", res3.result);
 }
 
 test "custom VTable implementation" {
@@ -1465,11 +1496,12 @@ test "custom VTable implementation" {
     var custom: CustomTool = undefined;
     custom.initTool(&calls, &deinited);
 
-    var res = try custom.tool.execute(allocator, io, &session_state, "id_vtable", &.{});
-    defer res.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const res = try custom.tool.execute(allocator, arena.allocator(), io, &session_state, "id_vtable", &.{});
 
     try std.testing.expectEqual(@as(usize, 1), calls.load(.monotonic));
-    try std.testing.expectEqualStrings("custom vtable called", res.value.result);
+    try std.testing.expectEqualStrings("custom vtable called", res.result);
 
     try std.testing.expect(!deinited);
     custom.tool.deinit();
@@ -1746,9 +1778,10 @@ test "execute - arrays, nested structs, enums, and int-to-float coercion" {
         .{ .name = "ratio", .value = .{ .integer = 2 } },
     };
 
-    var result = try tool.execute(allocator, io, &session_state, "tc-1", &args);
-    defer result.deinit();
-    try std.testing.expectEqualStrings("high:fast:6:alpha:4.0:none:1:2.0", result.value.result);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const result = try tool.execute(allocator, arena.allocator(), io, &session_state, "tc-1", &args);
+    try std.testing.expectEqualStrings("high:fast:6:alpha:4.0:none:1:2.0", result.result);
 }
 
 test "execute - complex param runtime error paths" {
@@ -1776,8 +1809,11 @@ test "execute - complex param runtime error paths" {
         }
     }.run);
 
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
     // Invalid enum value.
-    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, io, &session_state, "id", &.{
+    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, arena.allocator(), io, &session_state, "id", &.{
         .{ .name = "mode", .value = .{ .string = "invalid" } },
         .{ .name = "item", .value = .{ .object = &.{
             .{ .name = "name", .value = .{ .string = "x" } },
@@ -1787,7 +1823,7 @@ test "execute - complex param runtime error paths" {
     }));
 
     // Missing required nested field.
-    try std.testing.expectError(CallError.RequiredArgumentMissing, tool.execute(allocator, io, &session_state, "id", &.{
+    try std.testing.expectError(CallError.RequiredArgumentMissing, tool.execute(allocator, arena.allocator(), io, &session_state, "id", &.{
         .{ .name = "mode", .value = .{ .string = "a" } },
         .{ .name = "item", .value = .{ .object = &.{
             .{ .name = "name", .value = .{ .string = "x" } },
@@ -1796,7 +1832,7 @@ test "execute - complex param runtime error paths" {
     }));
 
     // Null for required nested field.
-    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, io, &session_state, "id", &.{
+    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, arena.allocator(), io, &session_state, "id", &.{
         .{ .name = "mode", .value = .{ .string = "a" } },
         .{ .name = "item", .value = .{ .object = &.{
             .{ .name = "name", .value = .null },
@@ -1806,7 +1842,7 @@ test "execute - complex param runtime error paths" {
     }));
 
     // Wrong array element type.
-    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, io, &session_state, "id", &.{
+    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(allocator, arena.allocator(), io, &session_state, "id", &.{
         .{ .name = "mode", .value = .{ .string = "a" } },
         .{ .name = "item", .value = .{ .object = &.{
             .{ .name = "name", .value = .{ .string = "x" } },
@@ -1957,8 +1993,9 @@ test "execute - nested array decoding OOM cleanup" {
 
     const Helper = struct {
         fn run(test_alloc: Allocator, test_io: Io, t: *const Tool, ss: *SessionState, a: []const Argument) !void {
-            var res = try t.execute(test_alloc, test_io, ss, "oom-id", a);
-            res.deinit();
+            var arena = std.heap.ArenaAllocator.init(test_alloc);
+            defer arena.deinit();
+            _ = try t.execute(test_alloc, arena.allocator(), test_io, ss, "oom-id", a);
         }
     };
 
@@ -1993,10 +2030,11 @@ test "execute - null value for optional argument" {
     const args: []const Argument = &.{
         .{ .name = "arg1", .value = .null },
     };
-    var result = try tool.execute(testing_allocator, io, &session_state, "id", args);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const result = try tool.execute(testing_allocator, arena.allocator(), io, &session_state, "id", args);
 
-    try std.testing.expectEqualStrings("got_null", result.value.result);
+    try std.testing.expectEqualStrings("got_null", result.result);
 }
 
 test "execute - null value for required argument returns ArgumentTypeMismatch" {
@@ -2026,7 +2064,9 @@ test "execute - null value for required argument returns ArgumentTypeMismatch" {
     const args: []const Argument = &.{
         .{ .name = "arg1", .value = .null },
     };
-    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(testing_allocator, io, &session_state, "id", args));
+    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    try std.testing.expectError(CallError.ArgumentTypeMismatch, tool.execute(testing_allocator, arena.allocator(), io, &session_state, "id", args));
 }
 
 test "Tool propagates error.Canceled on execution" {
@@ -2049,5 +2089,7 @@ test "Tool propagates error.Canceled on execution" {
     var tool = Tool.fromFn(descriptor, tool_impl.run);
     defer tool.deinit();
 
-    try std.testing.expectError(error.Canceled, tool.execute(allocator, io, &session_state, "id_cancel", &.{}));
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.Canceled, tool.execute(allocator, arena.allocator(), io, &session_state, "id_cancel", &.{}));
 }

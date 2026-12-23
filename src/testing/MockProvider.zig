@@ -17,6 +17,10 @@ const MockProvider = @This();
 
 interface: Provider = .{ .vtable = &vtable },
 
+/// Optional allocator used to record `last_input_steps` independently of the caller's
+/// step `arena`. When `null`, `last_input_steps` is not recorded.
+allocator: ?Allocator = null,
+
 /// Tracks the number of times `listModels` was called.
 list_models_calls: usize = 0,
 /// Tracks the number of times `executeStep` was called.
@@ -26,17 +30,17 @@ execute_step_streaming_calls: usize = 0,
 /// Tracks the number of times `deinit` was called.
 deinit_calls: usize = 0,
 
-/// Stores the allocator used in the last method call.
-last_allocator: ?Allocator = null,
+/// Stores the arena allocator passed to the last method call.
+last_arena: ?Allocator = null,
 /// Stores the session configuration from the last `executeStep` call.
 last_session_config: ?SessionConfig = null,
-/// Stores the input steps from the last `executeStep` call.
+/// Stores the input steps from the last `executeStep` call (recorded only when `allocator != null`).
 last_input_steps: ?[]const Step = null,
 /// Stores the previous step from the last `executeStep` call.
 last_previous_step: ?*const StepContinuation = null,
 
 /// Optional fixed result to return from `listModels`.
-list_models_result: ?(Provider.ProviderError!*ListModelsResult) = null,
+list_models_result: ?(Provider.ProviderError!ListModelsResult) = null,
 /// Optional sequence of results/outcomes to return from successive `executeStep` or `executeStepStreaming` calls.
 execute_step_results: ?[]const (Provider.ProviderError!StepOutcome) = null,
 /// Whether to loop back to the start of execute_step_results when more calls are made than outcomes available.
@@ -56,67 +60,41 @@ pub fn provider(self: *MockProvider) *Provider {
     return &self.interface;
 }
 
-/// A dummy virtual table for `ListModelsResult` used by the mock.
-pub const mock_list_models_vtable = ListModelsResult.VTable{
-    .deinit = dummyDeinitListModels,
-};
-
-/// A dummy virtual table for `StepResult` used by the mock.
-pub const mock_step_vtable = StepResult.VTable{
-    .deinit = dummyDeinitStepResult,
-};
-
 /// A dummy virtual table for `StepContinuation` used by the mock.
 pub const mock_continuation_vtable = StepContinuation.VTable{
     .deinit = dummyDeinitStepContinuation,
-};
-
-var default_step_result: StepResult = .{
-    .model_output = &.{},
-    .thoughts = &.{},
-    .tool_calls = &.{},
-    .vtable = &mock_step_vtable,
 };
 
 var default_step_continuation: StepContinuation = .{
     .vtable = &mock_continuation_vtable,
 };
 
-var default_list_models_result: ListModelsResult = .{
-    .models = &.{},
-    .vtable = &mock_list_models_vtable,
-};
-
-fn dummyDeinitListModels(self: *ListModelsResult) void {
-    _ = self;
-}
-
-fn dummyDeinitStepResult(self: *StepResult) void {
-    _ = self;
-}
-
 fn dummyDeinitStepContinuation(self: *StepContinuation) void {
     _ = self;
 }
 
 /// Mock implementation of `listModels`.
-fn list_models(prov: *Provider, allocator: Allocator) Provider.ProviderError!*ListModelsResult {
+fn list_models(prov: *Provider, arena: Allocator) Provider.ProviderError!ListModelsResult {
     const self: *MockProvider = @fieldParentPtr("interface", prov);
     self.list_models_calls += 1;
-    self.last_allocator = allocator;
+    self.last_arena = arena;
     if (self.list_models_result) |res| {
         return res;
     }
-    return &default_list_models_result;
+    return .{};
 }
 
 fn clearLastInputSteps(self: *MockProvider) void {
     if (self.last_input_steps) |steps| {
-        if (self.last_allocator) |alloc| {
+        if (self.allocator) |alloc| {
             for (steps) |step| {
                 switch (step) {
                     .prompt => |p| alloc.free(p),
-                    .tool_result => {},
+                    .tool_result => |tr| {
+                        alloc.free(tr.tool_name);
+                        alloc.free(tr.id);
+                        alloc.free(tr.result);
+                    },
                 }
             }
             alloc.free(steps);
@@ -125,39 +103,63 @@ fn clearLastInputSteps(self: *MockProvider) void {
     }
 }
 
-fn recordInputSteps(self: *MockProvider, allocator: Allocator, input: []const Step) void {
+fn recordInputSteps(self: *MockProvider, input: []const Step) void {
     self.clearLastInputSteps();
+    const alloc = self.allocator orelse return;
     var list: std.ArrayList(Step) = .empty;
+    errdefer {
+        for (list.items) |step| {
+            switch (step) {
+                .prompt => |p| alloc.free(p),
+                .tool_result => |tr| {
+                    alloc.free(tr.tool_name);
+                    alloc.free(tr.id);
+                    alloc.free(tr.result);
+                },
+            }
+        }
+        list.deinit(alloc);
+    }
     for (input) |step| {
         switch (step) {
             .prompt => |p| {
-                const p_copy = allocator.dupe(u8, p) catch return;
-                list.append(allocator, .{ .prompt = p_copy }) catch {
-                    allocator.free(p_copy);
+                const p_copy = alloc.dupe(u8, p) catch return;
+                list.append(alloc, .{ .prompt = p_copy }) catch {
+                    alloc.free(p_copy);
                     return;
                 };
             },
             .tool_result => |tr| {
-                list.append(allocator, .{ .tool_result = tr }) catch return;
+                const name_copy = alloc.dupe(u8, tr.tool_name) catch return;
+                errdefer alloc.free(name_copy);
+                const id_copy = alloc.dupe(u8, tr.id) catch return;
+                errdefer alloc.free(id_copy);
+                const res_copy = alloc.dupe(u8, tr.result) catch return;
+                errdefer alloc.free(res_copy);
+                list.append(alloc, .{ .tool_result = .{
+                    .tool_name = name_copy,
+                    .id = id_copy,
+                    .result = res_copy,
+                } }) catch return;
             },
         }
     }
-    self.last_input_steps = list.toOwnedSlice(allocator) catch return;
+    self.last_input_steps = list.toOwnedSlice(alloc) catch return;
 }
 
 /// Mock implementation of `executeStep`.
 fn execute_step(
     prov: *Provider,
-    allocator: Allocator,
+    arena: Allocator,
     session_config: SessionConfig,
     input: []const Step,
     previous_step: ?*const StepContinuation,
 ) Provider.ProviderError!StepOutcome {
     const self: *MockProvider = @fieldParentPtr("interface", prov);
     self.execute_step_calls += 1;
-    self.last_allocator = allocator;
+    self.last_arena = arena;
     self.last_session_config = session_config;
-    self.recordInputSteps(allocator, input);
+    self.recordInputSteps(input);
     self.last_previous_step = previous_step;
     if (self.execute_step_results) |results| {
         if (results.len == 0) {
@@ -173,7 +175,7 @@ fn execute_step(
         }
     }
     return StepOutcome{
-        .result = &default_step_result,
+        .result = .{},
         .continuation = &default_step_continuation,
     };
 }
@@ -181,7 +183,7 @@ fn execute_step(
 /// Mock implementation of `executeStepStreaming`.
 fn execute_step_streaming(
     prov: *Provider,
-    allocator: Allocator,
+    arena: Allocator,
     session_config: SessionConfig,
     input: []const Step,
     previous_step: ?*const StepContinuation,
@@ -190,9 +192,9 @@ fn execute_step_streaming(
 ) Provider.ProviderError!StepOutcome {
     const self: *MockProvider = @fieldParentPtr("interface", prov);
     self.execute_step_streaming_calls += 1;
-    self.last_allocator = allocator;
+    self.last_arena = arena;
     self.last_session_config = session_config;
-    self.recordInputSteps(allocator, input);
+    self.recordInputSteps(input);
     self.last_previous_step = previous_step;
     if (self.execute_step_streaming_chunks) |chunks_list| {
         if (chunks_list.len > 0) {
@@ -221,7 +223,7 @@ fn execute_step_streaming(
         }
     }
     return StepOutcome{
-        .result = &default_step_result,
+        .result = .{},
         .continuation = &default_step_continuation,
     };
 }
@@ -237,29 +239,7 @@ pub fn deinit(self: *MockProvider) void {
     self.clearLastInputSteps();
 }
 
-/// Helper constructor to create a mock `StepResult` with standard mock vtable.
-pub fn stepResult(
-    model_output: []const types.ModelOutput,
-    thoughts: []const types.Thought,
-    tool_calls: []const types.ToolCall,
-) StepResult {
-    return .{
-        .model_output = model_output,
-        .thoughts = thoughts,
-        .tool_calls = tool_calls,
-        .vtable = &mock_step_vtable,
-    };
-}
-
 /// Helper constructor to create a mock `StepContinuation` with standard mock vtable.
 pub fn stepContinuation() *StepContinuation {
     return &default_step_continuation;
-}
-
-/// Helper constructor to create a mock `ListModelsResult` with standard mock vtable.
-pub fn listModelsResult(models: []const types.Model) ListModelsResult {
-    return .{
-        .models = models,
-        .vtable = &mock_list_models_vtable,
-    };
 }

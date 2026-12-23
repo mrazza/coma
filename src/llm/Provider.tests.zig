@@ -3,20 +3,22 @@ const llm = @import("llm");
 const testing = @import("testing");
 
 test "Provider.listModels delegates to VTable" {
-    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
     var mock_impl = testing.MockProvider{};
     const prov = mock_impl.provider();
 
-    const result = try prov.listModels(allocator);
-    defer result.deinit();
-
+    const result = try prov.listModels(arena.allocator());
+    try std.testing.expectEqual(@as(usize, 0), result.models.len);
     try std.testing.expectEqual(@as(usize, 1), mock_impl.list_models_calls);
-    try std.testing.expectEqual(allocator, mock_impl.last_allocator.?);
+    try std.testing.expectEqual(arena.allocator(), mock_impl.last_arena.?);
 }
 
 test "Provider.executeStep delegates to VTable" {
     const allocator = std.testing.allocator;
-    var mock_impl = testing.MockProvider{};
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var mock_impl = testing.MockProvider{ .allocator = allocator };
     defer mock_impl.deinit();
     const prov = mock_impl.provider();
 
@@ -31,12 +33,11 @@ test "Provider.executeStep delegates to VTable" {
 
     const last_step_continuation = testing.MockProvider.stepContinuation();
 
-    const outcome = try prov.executeStep(allocator, session_config, input_steps, last_step_continuation);
-    defer outcome.result.deinit();
+    const outcome = try prov.executeStep(arena.allocator(), session_config, input_steps, last_step_continuation);
     defer outcome.continuation.deinit();
 
     try std.testing.expectEqual(@as(usize, 1), mock_impl.execute_step_calls);
-    try std.testing.expectEqual(allocator, mock_impl.last_allocator.?);
+    try std.testing.expectEqual(arena.allocator(), mock_impl.last_arena.?);
     try std.testing.expectEqualStrings("test-model-id", mock_impl.last_session_config.?.model.id);
     try std.testing.expectEqualStrings("hello", mock_impl.last_input_steps.?[0].prompt);
     try std.testing.expectEqual(last_step_continuation, mock_impl.last_previous_step.?);
@@ -51,7 +52,8 @@ test "Provider.deinit delegates to VTable" {
 }
 
 test "Provider.listModels returns custom success and error" {
-    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
 
     // Test custom success
     {
@@ -59,12 +61,10 @@ test "Provider.listModels returns custom success and error" {
         const dummy_models = &[_]llm.types.Model{
             .{ .id = "custom-id", .display_name = "Custom Name" },
         };
-        var expected_result = testing.MockProvider.listModelsResult(dummy_models);
-        mock_impl.list_models_result = &expected_result;
+        mock_impl.list_models_result = .{ .models = dummy_models };
 
         const prov = mock_impl.provider();
-        const result = try prov.listModels(allocator);
-        defer result.deinit();
+        const result = try prov.listModels(arena.allocator());
 
         try std.testing.expectEqual(@as(usize, 1), mock_impl.list_models_calls);
         try std.testing.expectEqualStrings("custom-id", result.models[0].id);
@@ -76,12 +76,13 @@ test "Provider.listModels returns custom success and error" {
         mock_impl.list_models_result = error.HttpRequestFailed;
 
         const prov = mock_impl.provider();
-        try std.testing.expectError(error.HttpRequestFailed, prov.listModels(allocator));
+        try std.testing.expectError(error.HttpRequestFailed, prov.listModels(arena.allocator()));
     }
 }
 
 test "Provider.executeStep returns custom success and error" {
-    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
     const model = llm.types.Model{ .id = "id", .display_name = "name" };
     const session_config = llm.types.SessionConfig{ .model = model };
 
@@ -91,16 +92,14 @@ test "Provider.executeStep returns custom success and error" {
         const dummy_outputs = &[_]llm.types.ModelOutput{
             .{ .text = "custom-output" },
         };
-        var step_result = testing.MockProvider.stepResult(dummy_outputs, &.{}, &.{});
         const step_continuation = testing.MockProvider.stepContinuation();
         const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-            .{ .result = &step_result, .continuation = step_continuation },
+            .{ .result = .{ .model_output = dummy_outputs }, .continuation = step_continuation },
         };
         mock_impl.execute_step_results = &outcomes;
 
         const prov = mock_impl.provider();
-        const outcome = try prov.executeStep(allocator, session_config, &.{}, null);
-        defer outcome.result.deinit();
+        const outcome = try prov.executeStep(arena.allocator(), session_config, &.{}, null);
         defer outcome.continuation.deinit();
 
         try std.testing.expectEqual(@as(usize, 1), mock_impl.execute_step_calls);
@@ -116,13 +115,15 @@ test "Provider.executeStep returns custom success and error" {
         mock_impl.execute_step_results = &outcomes;
 
         const prov = mock_impl.provider();
-        try std.testing.expectError(error.HttpRequestFailed, prov.executeStep(allocator, session_config, &.{}, null));
+        try std.testing.expectError(error.HttpRequestFailed, prov.executeStep(arena.allocator(), session_config, &.{}, null));
     }
 }
 
 test "Provider.executeStepStreaming delegates to VTable" {
     const allocator = std.testing.allocator;
-    var mock_impl = testing.MockProvider{};
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var mock_impl = testing.MockProvider{ .allocator = allocator };
     defer mock_impl.deinit();
     const prov = mock_impl.provider();
 
@@ -144,20 +145,20 @@ test "Provider.executeStepStreaming delegates to VTable" {
         }
     };
 
-    const outcome = try prov.executeStepStreaming(allocator, session_config, input_steps, prev_continuation, CallbackState.callback, null);
-    defer outcome.result.deinit();
+    const outcome = try prov.executeStepStreaming(arena.allocator(), session_config, input_steps, prev_continuation, CallbackState.callback, null);
     defer outcome.continuation.deinit();
 
     try std.testing.expectEqual(@as(usize, 1), mock_impl.execute_step_streaming_calls);
     try std.testing.expectEqual(@as(usize, 0), mock_impl.execute_step_calls);
-    try std.testing.expectEqual(allocator, mock_impl.last_allocator.?);
+    try std.testing.expectEqual(arena.allocator(), mock_impl.last_arena.?);
     try std.testing.expectEqualStrings("test-model-id", mock_impl.last_session_config.?.model.id);
     try std.testing.expectEqualStrings("hello", mock_impl.last_input_steps.?[0].prompt);
     try std.testing.expectEqual(prev_continuation, mock_impl.last_previous_step.?);
 }
 
 test "Provider.executeStepStreaming returns custom success and error" {
-    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
     const model = llm.types.Model{ .id = "id", .display_name = "name" };
     const session_config = llm.types.SessionConfig{ .model = model };
 
@@ -174,16 +175,14 @@ test "Provider.executeStepStreaming returns custom success and error" {
         const dummy_outputs = &[_]llm.types.ModelOutput{
             .{ .text = "custom-output" },
         };
-        var step_result = testing.MockProvider.stepResult(dummy_outputs, &.{}, &.{});
         const step_continuation = testing.MockProvider.stepContinuation();
         const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-            .{ .result = &step_result, .continuation = step_continuation },
+            .{ .result = .{ .model_output = dummy_outputs }, .continuation = step_continuation },
         };
         mock_impl.execute_step_results = &outcomes;
 
         const prov = mock_impl.provider();
-        const outcome = try prov.executeStepStreaming(allocator, session_config, &.{}, null, CallbackState.callback, null);
-        defer outcome.result.deinit();
+        const outcome = try prov.executeStepStreaming(arena.allocator(), session_config, &.{}, null, CallbackState.callback, null);
         defer outcome.continuation.deinit();
 
         try std.testing.expectEqual(@as(usize, 1), mock_impl.execute_step_streaming_calls);
@@ -199,6 +198,6 @@ test "Provider.executeStepStreaming returns custom success and error" {
         mock_impl.execute_step_results = &outcomes;
 
         const prov = mock_impl.provider();
-        try std.testing.expectError(error.HttpRequestFailed, prov.executeStepStreaming(allocator, session_config, &.{}, null, CallbackState.callback, null));
+        try std.testing.expectError(error.HttpRequestFailed, prov.executeStepStreaming(arena.allocator(), session_config, &.{}, null, CallbackState.callback, null));
     }
 }

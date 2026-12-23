@@ -495,16 +495,16 @@ test "ToolSet subprocess integration: env, cwd, naming policy, sanitization, exe
         .{ .id = "call_3", .name = "my_srv_rpc_err_tool", .arguments = &.{} },
     };
 
-    var step1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
-    var step2 = testing.MockProvider.stepResult(&.{.{ .text = "done" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &step1, .continuation = testing.MockProvider.stepContinuation() },
-        .{ .result = &step2, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "done" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
-    var turn_res = try session.executeTurn(.{ .prompt = "run mcp tools" });
-    defer turn_res.deinit();
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
+    const turn_res = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "run mcp tools" });
 
     const expected_echo = try std.fmt.allocPrint(allocator, "env=hello_mcp cwd={s}", .{tmp_path});
     defer allocator.free(expected_echo);
@@ -514,7 +514,7 @@ test "ToolSet subprocess integration: env, cwd, naming policy, sanitization, exe
     var found_rpc_err = false;
     for (turn_res.intermediate_steps) |step| {
         if (step != .tool_result) continue;
-        const tr = step.tool_result.value;
+        const tr = step.tool_result;
         if (std.mem.eql(u8, tr.id, "call_1")) {
             found_echo = true;
             try std.testing.expectEqualStrings(expected_echo, tr.result);
@@ -638,16 +638,16 @@ test "ToolSet fail-fast cleanup on second server failure and value-move pointer 
 
     const args = [_]llm.types.Argument{.{ .name = "msg", .value = .{ .string = "x" } }};
     const calls = [_]llm.types.ToolCall{.{ .id = "c1", .name = "srv_echo_v1", .arguments = &args }};
-    var s1 = testing.MockProvider.stepResult(&.{}, &.{}, &calls);
-    var s2 = testing.MockProvider.stepResult(&.{.{ .text = "ok" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &s1, .continuation = testing.MockProvider.stepContinuation() },
-        .{ .result = &s2, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .tool_calls = &calls }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "ok" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
-    var res = try session.executeTurn(.{ .prompt = "go" });
-    defer res.deinit();
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
+    const res = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "go" });
     try std.testing.expectEqualStrings("ok", res.final_step.model_output[0].text);
 }
 

@@ -74,24 +74,24 @@ fn MakeProvider(comptime ClientType: type) type {
             self.deinit();
         }
 
-        /// Lists all available Gemini models from the remote API.
+        /// Lists all available Gemini models from the remote API into `arena`.
         ///
         /// `prov` is a pointer to the `llm.Provider` interface.
-        /// `allocator` is used to allocate internal structures.
-        ///
-        /// The caller **MUST** call `deinit()` on the returned `ListModelsResult` to free the allocated model details.
-        ///
-        /// Returns a `ListModelsResult` structure mapping the remote models, or a `ProviderError` on failure.
-        pub fn listModels(prov: *Provider, allocator: Allocator) ProviderError!*llm.types.ListModelsResult {
+        /// `arena` owns all retained slices in the returned `ListModelsResult`.
+        /// Transient scratch allocations use `self.allocator` and are freed before returning.
+        pub fn listModels(prov: *Provider, arena: Allocator) ProviderError!llm.types.ListModelsResult {
             const self: *Self = @fieldParentPtr("interface", prov);
 
-            const str_uri = try makeUri(allocator, .{ .path = &.{"models"}, .api_key = self.api_key });
-            defer allocator.free(str_uri);
+            const str_uri = try makeUri(self.allocator, .{ .path = &.{"models"}, .api_key = self.api_key });
+            defer self.allocator.free(str_uri);
             const uri = std.Uri.parse(str_uri) catch return ProviderError.BadUri;
 
-            var response = self.rpc_client.getRequest(allocator, api.ListModelsResponse, uri) catch return ProviderError.HttpRequestFailed;
-            errdefer response.deinit();
-            return try gemini_types.ListModelsResult.init(allocator, response);
+            const response = self.rpc_client.getRequest(self.allocator, arena, api.ListModelsResponse, uri) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return ProviderError.HttpRequestFailed,
+            };
+            const models = try converter.toModels(arena, response.models);
+            return .{ .models = models };
         }
 
         /// Helper to construct the API URI and Request Payload.
@@ -149,57 +149,90 @@ fn MakeProvider(comptime ClientType: type) type {
         /// Executes a single interaction step using the Gemini API, waiting for the full response.
         ///
         /// `prov` is a pointer to the `llm.Provider` interface.
-        /// `allocator` is used to allocate the structures and strings in the returned `StepResult`.
-        /// `session_config` provides the model ID and active tools configuration.
-        /// `input` contains the array of steps to send as context/prompts.
-        /// `previous_step` is an optional reference to the previous step's result to persist conversation state.
-        ///
-        /// The caller **MUST** call `deinit()` on the returned `StepResult` to free its allocated contents.
-        ///
-        /// Returns the `StepResult` detailing thoughts, outputs, and tool calls, or a `ProviderError` on failure.
+        /// `arena` owns all retained slices and argument trees in `StepOutcome.result`.
+        /// Transient request/HTTP buffers and `StepOutcome.continuation` are allocated on `self.allocator`.
+        /// The caller **MUST** call `deinit()` on `StepOutcome.continuation`.
         pub fn executeStep(
             prov: *Provider,
-            allocator: Allocator,
+            arena: Allocator,
             session_config: llm.types.SessionConfig,
             input: []const llm.types.Step,
             previous_step: ?*const llm.types.StepContinuation,
         ) ProviderError!llm.types.StepOutcome {
             const self: *Self = @fieldParentPtr("interface", prov);
-            var arena = std.heap.ArenaAllocator.init(allocator);
-            defer arena.deinit();
+            var req_arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer req_arena.deinit();
 
-            const req_data = try self.buildCreateInteractionRequest(arena.allocator(), session_config, input, previous_step, false);
-            var response = self.rpc_client.postRequest(allocator, api.CreateInteractionRequest, api.Interaction, req_data.uri, req_data.payload) catch return ProviderError.HttpRequestFailed;
-            var response_owned = true;
-            errdefer if (response_owned) response.deinit();
+            const req_data = try self.buildCreateInteractionRequest(req_arena.allocator(), session_config, input, previous_step, false);
+            const response = self.rpc_client.postRequest(self.allocator, arena, api.CreateInteractionRequest, api.Interaction, req_data.uri, req_data.payload) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return ProviderError.HttpRequestFailed,
+            };
 
-            const step_continuation = try gemini_types.StepContinuation.init(allocator, response.value.id);
+            const step_continuation = try gemini_types.StepContinuation.init(self.allocator, response.id);
             errdefer step_continuation.deinit();
 
-            const step_result = try gemini_types.StepResult.init(allocator, response);
-            response_owned = false;
-            return .{ .result = step_result, .continuation = step_continuation };
+            var model_output_list: std.ArrayList(llm.types.ModelOutput) = .empty;
+            defer model_output_list.deinit(self.allocator);
+            var thoughts_list: std.ArrayList(llm.types.Thought) = .empty;
+            defer thoughts_list.deinit(self.allocator);
+            var tool_calls_list: std.ArrayList(llm.types.ToolCall) = .empty;
+            defer tool_calls_list.deinit(self.allocator);
+
+            for (response.steps) |step| {
+                switch (step) {
+                    .model_output => |contents| {
+                        for (contents) |content| {
+                            if (content.text) |text| {
+                                try model_output_list.append(self.allocator, .{ .text = text });
+                            }
+                        }
+                    },
+                    .thought => |thoughts| {
+                        for (thoughts) |thought| {
+                            if (thought.text) |text| {
+                                try thoughts_list.append(self.allocator, .{ .text = text });
+                            }
+                        }
+                    },
+                    .function_call => |call| {
+                        try tool_calls_list.append(self.allocator, .{
+                            .id = call.id,
+                            .name = call.name,
+                            .arguments = call.arguments,
+                        });
+                    },
+                }
+            }
+
+            const model_output = try arena.dupe(llm.types.ModelOutput, model_output_list.items);
+            const thoughts = try arena.dupe(llm.types.Thought, thoughts_list.items);
+            const tool_calls = try arena.dupe(llm.types.ToolCall, tool_calls_list.items);
+
+            return .{
+                .result = .{
+                    .model_output = model_output,
+                    .thoughts = thoughts,
+                    .tool_calls = tool_calls,
+                },
+                .continuation = step_continuation,
+            };
         }
 
         /// Executes a single interaction step using the Gemini API, streaming chunks of the response back.
         ///
         /// `prov` is a pointer to the `llm.Provider` interface.
-        /// `allocator` is used to allocate internal streaming state and structures in the final returned `StepResult`.
-        /// `session_config` provides the model ID and active tools configuration.
-        /// `input` contains the array of steps to send as context/prompts.
-        /// `previous_step` is an optional reference to the previous step's result to persist conversation state.
-        /// `callback` is called periodically with streaming response chunks as they arrive.
-        /// `callback_context` is user-provided context passed back to the callback function.
+        /// `arena` owns all retained slices and argument trees in the final `StepOutcome.result`.
+        /// All transient request, HTTP, SSE parsing, and accumulation buffers use `self.allocator`
+        /// and are freed before returning.
         ///
         /// **Memory Alert**:
         /// - The chunks sent to `callback` are managed by the Provider and will be freed after the callback returns.
         ///   The callback must copy/duplicate any data it needs to retain past the execution of the callback.
-        /// - The caller **MUST** call `deinit()` on the returned final `StepResult` to free the accumulated response contents.
-        ///
-        /// Returns the accumulated `StepResult` once the stream completes, or a `ProviderError` on failure.
+        /// - `StepOutcome.result` lives in `arena`; the caller **MUST** call `deinit()` on `StepOutcome.continuation`.
         pub fn executeStepStreaming(
             prov: *Provider,
-            allocator: Allocator,
+            arena: Allocator,
             session_config: llm.types.SessionConfig,
             input: []const llm.types.Step,
             previous_step: ?*const llm.types.StepContinuation,
@@ -207,19 +240,21 @@ fn MakeProvider(comptime ClientType: type) type {
             callback_context: ?*anyopaque,
         ) ProviderError!llm.types.StepOutcome {
             const self: *Self = @fieldParentPtr("interface", prov);
-            var arena = std.heap.ArenaAllocator.init(allocator);
-            defer arena.deinit();
+            const scratch = self.allocator;
 
-            const req_data = try self.buildCreateInteractionRequest(arena.allocator(), session_config, input, previous_step, true);
-            var streaming_response = self.rpc_client.postRequestStreaming(allocator, api.CreateInteractionRequest, req_data.uri, req_data.payload) catch return ProviderError.HttpRequestFailed;
+            var req_arena = std.heap.ArenaAllocator.init(scratch);
+            defer req_arena.deinit();
+
+            const req_data = try self.buildCreateInteractionRequest(req_arena.allocator(), session_config, input, previous_step, true);
+            var streaming_response = self.rpc_client.postRequestStreaming(scratch, api.CreateInteractionRequest, req_data.uri, req_data.payload) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return ProviderError.HttpRequestFailed,
+            };
             defer streaming_response.deinit();
 
             var reader = streaming_response.reader();
-            var line_writer = std.Io.Writer.Allocating.init(allocator);
+            var line_writer = std.Io.Writer.Allocating.init(scratch);
             defer line_writer.deinit();
-
-            var result_arena = std.heap.ArenaAllocator.init(allocator);
-            errdefer result_arena.deinit();
 
             const Helper = struct {
                 fn mapError(err: anyerror) ProviderError {
@@ -231,8 +266,14 @@ fn MakeProvider(comptime ClientType: type) type {
             };
 
             var step_accumulators: std.ArrayList(StepAccumulator) = .empty;
-            defer step_accumulators.deinit(result_arena.allocator());
-            var interaction_id: ?[]const u8 = null;
+            defer {
+                for (step_accumulators.items) |*acc| {
+                    acc.deinit(scratch);
+                }
+                step_accumulators.deinit(scratch);
+            }
+            var interaction_id: ?[]u8 = null;
+            defer if (interaction_id) |id| scratch.free(id);
 
             while (true) {
                 line_writer.clearRetainingCapacity();
@@ -249,13 +290,14 @@ fn MakeProvider(comptime ClientType: type) type {
 
                 var stream_event = std.json.parseFromSlice(
                     api.InteractionStreamEvent,
-                    allocator,
+                    scratch,
                     json_data,
                     .{
                         .ignore_unknown_fields = true,
                         .allocate = .alloc_always,
                     },
                 ) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
                     if (err == error.InvalidEnumTag) continue else return ProviderError.BadResponse;
                 };
                 defer stream_event.deinit();
@@ -264,7 +306,7 @@ fn MakeProvider(comptime ClientType: type) type {
                 switch (event_type) {
                     .interaction_created => |e| {
                         if (interaction_id != null) return ProviderError.BadResponse;
-                        interaction_id = try result_arena.allocator().dupe(u8, e.interaction.id);
+                        interaction_id = try scratch.dupe(u8, e.interaction.id);
                         callback(callback_context, .{ .event = .{ .interaction_created = {} } });
                     },
                     .interaction_status_update => {
@@ -272,13 +314,13 @@ fn MakeProvider(comptime ClientType: type) type {
                     },
                     .step_start => |e| {
                         if (step_accumulators.items.len <= e.index) {
-                            try step_accumulators.appendNTimes(result_arena.allocator(), .empty, e.index + 1 - step_accumulators.items.len);
+                            try step_accumulators.appendNTimes(scratch, .empty, e.index + 1 - step_accumulators.items.len);
                         }
                         if (step_accumulators.items[e.index] != .empty) {
                             return ProviderError.BadResponse;
                         }
 
-                        step_accumulators.items[e.index] = StepAccumulator.init(result_arena.allocator(), e.step) catch |err| return Helper.mapError(err);
+                        step_accumulators.items[e.index] = StepAccumulator.init(scratch, e.step) catch |err| return Helper.mapError(err);
 
                         const payload = converter.toStepStartPayload(e.step);
                         callback(callback_context, .{
@@ -295,7 +337,7 @@ fn MakeProvider(comptime ClientType: type) type {
                         const acc: *StepAccumulator = &step_accumulators.items[e.index];
                         acc.appendStep(e.delta) catch |err| return Helper.mapError(err);
 
-                        if (try acc.buildDelta(allocator, e.delta)) |delta_val| {
+                        if (try acc.buildDelta(scratch, e.delta)) |delta_val| {
                             var t_delta = delta_val;
                             defer t_delta.deinit();
                             callback(callback_context, .{
@@ -326,33 +368,41 @@ fn MakeProvider(comptime ClientType: type) type {
             }
 
             var final_model_outputs: std.ArrayList(llm.types.ModelOutput) = .empty;
+            defer final_model_outputs.deinit(scratch);
             var final_thoughts: std.ArrayList(llm.types.Thought) = .empty;
+            defer final_thoughts.deinit(scratch);
             var final_tool_calls: std.ArrayList(llm.types.ToolCall) = .empty;
+            defer final_tool_calls.deinit(scratch);
 
             for (step_accumulators.items) |*acc| {
                 switch (acc.*) {
                     .thought => |*list| {
-                        try final_thoughts.append(result_arena.allocator(), .{
-                            .text = list.written(),
+                        try final_thoughts.append(scratch, .{
+                            .text = try arena.dupe(u8, list.written()),
                         });
                     },
                     .model_output => |*list| {
-                        try final_model_outputs.append(result_arena.allocator(), .{
-                            .text = list.written(),
+                        try final_model_outputs.append(scratch, .{
+                            .text = try arena.dupe(u8, list.written()),
                         });
                     },
                     .tool_call => |*tc| {
-                        const json_parsed_args = std.json.parseFromSliceLeaky(std.json.Value, result_arena.allocator(), tc.arguments_json.written(), .{}) catch |err| {
+                        const json_parsed_args = std.json.parseFromSliceLeaky(
+                            std.json.Value,
+                            arena,
+                            tc.arguments_json.written(),
+                            .{ .allocate = .alloc_always },
+                        ) catch |err| {
                             if (err == error.OutOfMemory) return error.OutOfMemory;
                             return ProviderError.BadResponse;
                         };
-                        const parsed_args = api.parseArgumentsFromJsonObject(result_arena.allocator(), json_parsed_args) catch |err| {
+                        const parsed_args = api.parseArgumentsFromJsonObject(arena, json_parsed_args) catch |err| {
                             if (err == error.OutOfMemory) return error.OutOfMemory;
                             return ProviderError.BadResponse;
                         };
-                        try final_tool_calls.append(result_arena.allocator(), .{
-                            .id = tc.id,
-                            .name = tc.name,
+                        try final_tool_calls.append(scratch, .{
+                            .id = try arena.dupe(u8, tc.id),
+                            .name = try arena.dupe(u8, tc.name),
                             .arguments = parsed_args,
                         });
                     },
@@ -360,22 +410,20 @@ fn MakeProvider(comptime ClientType: type) type {
                 }
             }
 
-            const final_id = interaction_id orelse try result_arena.allocator().dupe(u8, "unknown");
-            const owned_outputs = try final_model_outputs.toOwnedSlice(result_arena.allocator());
-            const owned_thoughts = try final_thoughts.toOwnedSlice(result_arena.allocator());
-            const owned_tool_calls = try final_tool_calls.toOwnedSlice(result_arena.allocator());
+            const owned_outputs = try arena.dupe(llm.types.ModelOutput, final_model_outputs.items);
+            const owned_thoughts = try arena.dupe(llm.types.Thought, final_thoughts.items);
+            const owned_tool_calls = try arena.dupe(llm.types.ToolCall, final_tool_calls.items);
 
-            const step_continuation = try gemini_types.StepContinuation.init(allocator, final_id);
-            errdefer step_continuation.deinit();
+            const step_continuation = try gemini_types.StepContinuation.init(scratch, interaction_id orelse "unknown");
 
-            const step_result = try gemini_types.StreamingStepResult.init(
-                allocator,
-                result_arena,
-                owned_outputs,
-                owned_thoughts,
-                owned_tool_calls,
-            );
-            return .{ .result = step_result, .continuation = step_continuation };
+            return .{
+                .result = .{
+                    .model_output = owned_outputs,
+                    .thoughts = owned_thoughts,
+                    .tool_calls = owned_tool_calls,
+                },
+                .continuation = step_continuation,
+            };
         }
     };
 }
@@ -430,8 +478,10 @@ test "Gemini.listModels success" {
     const p = prov.provider();
     defer p.deinit();
 
-    const result = try p.listModels(allocator);
-    defer result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const result = try p.listModels(arena.allocator());
 
     try std.testing.expectEqual(1, result.models.len);
     try std.testing.expectEqualStrings("models/gemini-2.0-flash", result.models[0].id);
@@ -460,7 +510,10 @@ test "Gemini.listModels HTTP failure" {
     const p = prov.provider();
     defer p.deinit();
 
-    try std.testing.expectError(error.HttpRequestFailed, p.listModels(allocator));
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    try std.testing.expectError(error.HttpRequestFailed, p.listModels(arena.allocator()));
 }
 
 test "Gemini.executeStep success" {
@@ -523,8 +576,10 @@ test "Gemini.executeStep success" {
         .{ .prompt = "Hello" },
     };
 
-    const outcome = try p.executeStep(allocator, config, input, null);
-    defer outcome.result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const outcome = try p.executeStep(arena.allocator(), config, input, null);
     defer outcome.continuation.deinit();
     const result = outcome.result;
     const continuation = outcome.continuation;
@@ -615,12 +670,14 @@ test "Gemini.executeStep with previous step" {
         .model = .{ .id = "gemini-2.0-flash", .display_name = "Gemini 2.0 Flash" },
     };
 
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
     // First call
     const input1 = &[_]llm.types.Step{
         .{ .prompt = "Hello" },
     };
-    const outcome1 = try p.executeStep(allocator, config, input1, null);
-    defer outcome1.result.deinit();
+    const outcome1 = try p.executeStep(arena.allocator(), config, input1, null);
     defer outcome1.continuation.deinit();
     const result1 = outcome1.result;
     const continuation1 = outcome1.continuation;
@@ -631,8 +688,7 @@ test "Gemini.executeStep with previous step" {
     const input2 = &[_]llm.types.Step{
         .{ .prompt = "Next prompt" },
     };
-    const outcome2 = try p.executeStep(allocator, config, input2, continuation1);
-    defer outcome2.result.deinit();
+    const outcome2 = try p.executeStep(arena.allocator(), config, input2, continuation1);
     defer outcome2.continuation.deinit();
     const result2 = outcome2.result;
 
@@ -704,8 +760,10 @@ test "Gemini.executeStep with tools" {
         .{ .prompt = "Hello" },
     };
 
-    const outcome = try p.executeStep(allocator, config, input, null);
-    defer outcome.result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const outcome = try p.executeStep(arena.allocator(), config, input, null);
     defer outcome.continuation.deinit();
     const result = outcome.result;
 
@@ -742,7 +800,10 @@ test "Gemini.executeStep HTTP failure" {
         .{ .prompt = "Hello" },
     };
 
-    try std.testing.expectError(error.HttpRequestFailed, p.executeStep(allocator, config, input, null));
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    try std.testing.expectError(error.HttpRequestFailed, p.executeStep(arena.allocator(), config, input, null));
 }
 
 test "Gemini.executeStepStreaming success" {
@@ -868,8 +929,10 @@ test "Gemini.executeStepStreaming success" {
     defer ctx.model_output_text.deinit();
     defer ctx.thought_text.deinit();
 
-    const outcome = try p.executeStepStreaming(allocator, config, input, null, Context.callback, &ctx);
-    defer outcome.result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const outcome = try p.executeStepStreaming(arena.allocator(), config, input, null, Context.callback, &ctx);
     defer outcome.continuation.deinit();
     const result = outcome.result;
     const continuation = outcome.continuation;
@@ -1030,8 +1093,10 @@ test "Gemini.executeStepStreaming with CRLF line endings" {
     defer ctx.model_output_text.deinit();
     defer ctx.thought_text.deinit();
 
-    const outcome = try p.executeStepStreaming(allocator, config, input, null, Context.callback, &ctx);
-    defer outcome.result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const outcome = try p.executeStepStreaming(arena.allocator(), config, input, null, Context.callback, &ctx);
     defer outcome.continuation.deinit();
     const result = outcome.result;
     const continuation = outcome.continuation;
@@ -1103,8 +1168,10 @@ test "Gemini.executeStep returns function call" {
         .model = .{ .id = "gemini-model", .display_name = "Gemini Model" },
     };
 
-    const outcome = try p.executeStep(allocator, config, &.{}, null);
-    defer outcome.result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const outcome = try p.executeStep(arena.allocator(), config, &.{}, null);
     defer outcome.continuation.deinit();
     const result = outcome.result;
     const gemini_continuation: *const gemini_types.StepContinuation = @fieldParentPtr("interface", outcome.continuation);
@@ -1153,7 +1220,9 @@ test "Gemini.executeStepStreaming multiple interaction_created" {
     const config = llm.types.SessionConfig{
         .model = .{ .id = "gemini-model", .display_name = "Gemini Model" },
     };
-    try std.testing.expectError(error.BadResponse, p.executeStepStreaming(allocator, config, &.{}, null, CallbackState.callback, null));
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.BadResponse, p.executeStepStreaming(arena.allocator(), config, &.{}, null, CallbackState.callback, null));
 }
 
 test "Gemini.executeStepStreaming duplicate step start" {
@@ -1192,7 +1261,9 @@ test "Gemini.executeStepStreaming duplicate step start" {
     const config = llm.types.SessionConfig{
         .model = .{ .id = "gemini-model", .display_name = "Gemini Model" },
     };
-    try std.testing.expectError(error.BadResponse, p.executeStepStreaming(allocator, config, &.{}, null, CallbackState.callback, null));
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.BadResponse, p.executeStepStreaming(arena.allocator(), config, &.{}, null, CallbackState.callback, null));
 }
 
 test "Gemini.executeStepStreaming delta for non-existent step index" {
@@ -1230,7 +1301,9 @@ test "Gemini.executeStepStreaming delta for non-existent step index" {
     const config = llm.types.SessionConfig{
         .model = .{ .id = "gemini-model", .display_name = "Gemini Model" },
     };
-    try std.testing.expectError(error.BadResponse, p.executeStepStreaming(allocator, config, &.{}, null, CallbackState.callback, null));
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.BadResponse, p.executeStepStreaming(arena.allocator(), config, &.{}, null, CallbackState.callback, null));
 }
 
 test "Gemini.executeStepStreaming mismatched interaction completed ID" {
@@ -1269,7 +1342,9 @@ test "Gemini.executeStepStreaming mismatched interaction completed ID" {
     const config = llm.types.SessionConfig{
         .model = .{ .id = "gemini-model", .display_name = "Gemini Model" },
     };
-    try std.testing.expectError(error.BadResponse, p.executeStepStreaming(allocator, config, &.{}, null, CallbackState.callback, null));
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.BadResponse, p.executeStepStreaming(arena.allocator(), config, &.{}, null, CallbackState.callback, null));
 }
 
 test "Gemini.executeStepStreaming fallback interaction ID to unknown" {
@@ -1307,33 +1382,12 @@ test "Gemini.executeStepStreaming fallback interaction ID to unknown" {
     const config = llm.types.SessionConfig{
         .model = .{ .id = "gemini-model", .display_name = "Gemini Model" },
     };
-    const outcome = try p.executeStepStreaming(allocator, config, &.{}, null, CallbackState.callback, null);
-    defer outcome.result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const outcome = try p.executeStepStreaming(arena.allocator(), config, &.{}, null, CallbackState.callback, null);
     defer outcome.continuation.deinit();
     const gemini_continuation: *const gemini_types.StepContinuation = @fieldParentPtr("interface", outcome.continuation);
     try std.testing.expectEqualStrings("unknown", gemini_continuation.interaction_id);
-}
-
-test "ListModelsResult.init OOM" {
-    const response_json = "{\"models\":[]}";
-    var parsed = try std.json.parseFromSlice(api.ListModelsResponse, std.testing.allocator, response_json, .{});
-    defer parsed.deinit();
-
-    try std.testing.expectError(error.OutOfMemory, gemini_types.ListModelsResult.init(std.testing.failing_allocator, parsed));
-}
-
-test "StepResult.init OOM" {
-    const response_json = "{\"id\":\"int_id\",\"steps\":[]}";
-    var parsed = try std.json.parseFromSlice(api.Interaction, std.testing.allocator, response_json, .{});
-    defer parsed.deinit();
-
-    try std.testing.expectError(error.OutOfMemory, gemini_types.StepResult.init(std.testing.failing_allocator, parsed));
-}
-
-test "StreamingStepResult.init OOM" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    try std.testing.expectError(error.OutOfMemory, gemini_types.StreamingStepResult.init(std.testing.failing_allocator, arena, &.{}, &.{}, &.{}));
 }
 
 test "StepContinuation.init OOM" {
@@ -1387,7 +1441,9 @@ test "Gemini.executeStepStreaming malformed stream payload" {
         }
     };
 
-    try std.testing.expectError(error.BadResponse, p.executeStepStreaming(allocator, config, input, null, CallbackState.callback, null));
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.BadResponse, p.executeStepStreaming(arena.allocator(), config, input, null, CallbackState.callback, null));
 }
 
 test "Gemini.executeStep with system prompt" {
@@ -1442,8 +1498,10 @@ test "Gemini.executeStep with system prompt" {
         .{ .prompt = "Hello" },
     };
 
-    const outcome = try p.executeStep(allocator, config, input, null);
-    defer outcome.result.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const outcome = try p.executeStep(arena.allocator(), config, input, null);
     defer outcome.continuation.deinit();
 
     try std.testing.expectEqual(1, call_counts[0]);
@@ -1483,12 +1541,13 @@ test "Gemini OOM cleanup across listModels, executeStep, and executeStepStreamin
                 continue;
             };
             defer prov.deinit();
-            const res = prov.provider().listModels(alloc) catch |err| {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            _ = prov.provider().listModels(arena.allocator()) catch |err| {
                 try std.testing.expect(failing.has_induced_failure);
                 try std.testing.expect(err == error.OutOfMemory or err == error.HttpRequestFailed);
                 continue;
             };
-            res.deinit();
             break;
         }
     }
@@ -1517,8 +1576,10 @@ test "Gemini OOM cleanup across listModels, executeStep, and executeStepStreamin
                 continue;
             };
             defer prov.deinit();
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
             const outcome = prov.provider().executeStep(
-                alloc,
+                arena.allocator(),
                 .{ .model = .{ .id = "m", .display_name = "M" } },
                 &.{},
                 null,
@@ -1527,7 +1588,6 @@ test "Gemini OOM cleanup across listModels, executeStep, and executeStepStreamin
                 try std.testing.expect(err == error.OutOfMemory or err == error.HttpRequestFailed);
                 continue;
             };
-            outcome.result.deinit();
             outcome.continuation.deinit();
             break;
         }
@@ -1560,8 +1620,10 @@ test "Gemini OOM cleanup across listModels, executeStep, and executeStepStreamin
                 continue;
             };
             defer prov.deinit();
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
             const outcome = prov.provider().executeStepStreaming(
-                alloc,
+                arena.allocator(),
                 .{ .model = .{ .id = "m", .display_name = "M" } },
                 &.{},
                 null,
@@ -1572,7 +1634,6 @@ test "Gemini OOM cleanup across listModels, executeStep, and executeStepStreamin
                 try std.testing.expect(err == error.OutOfMemory or err == error.HttpRequestFailed or err == error.BadResponse);
                 continue;
             };
-            outcome.result.deinit();
             outcome.continuation.deinit();
             break;
         }

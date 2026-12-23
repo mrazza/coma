@@ -399,7 +399,7 @@ fn handleSessionPromptFireAndForget(
 ) Io.Cancelable!void {
     var owned_arena = msg_arena;
     defer owned_arena.deinit();
-    self.handleSessionPrompt(writer, id, params) catch |err| {
+    self.handleSessionPrompt(owned_arena.allocator(), writer, id, params) catch |err| {
         if (err == Io.Cancelable.Canceled) return Io.Cancelable.Canceled;
     };
 }
@@ -409,7 +409,7 @@ fn handleSessionPromptFireAndForget(
 /// TODO(razza): This method currently assume that only one prompt will ever be active for a given session at a time.
 /// This gurantee does not exist. We should either buffer the prompts or block/lock waiting to acquire exclusive access
 /// to the session.
-fn handleSessionPrompt(self: *const Server, writer: *JsonRpcWriter, id: shared_api.RequestId, params: client_api.PromptRequest) !void {
+fn handleSessionPrompt(self: *const Server, turn_arena: Allocator, writer: *JsonRpcWriter, id: shared_api.RequestId, params: client_api.PromptRequest) !void {
     const prompt_blocks = params.prompt;
     if (prompt_blocks.len == 0) {
         try self.sendError(writer, id, .invalid_params, "Prompt array cannot be empty");
@@ -438,7 +438,7 @@ fn handleSessionPrompt(self: *const Server, writer: *JsonRpcWriter, id: shared_a
         .io = self.io,
     };
 
-    var turn_result = session.session.executeTurnStreaming(.{ .prompt = combined_prompt.items }, handleTurnUpdate, &ctx) catch |err| {
+    _ = session.session.executeTurnStreaming(turn_arena, .{ .prompt = combined_prompt.items }, handleTurnUpdate, &ctx) catch |err| {
         switch (err) {
             SessionError.TurnAlreadyRunning => {
                 try self.sendError(writer, id, .invalid_state, "Can't execute prompt, session already has an active turn");
@@ -451,7 +451,6 @@ fn handleSessionPrompt(self: *const Server, writer: *JsonRpcWriter, id: shared_a
         }
         return;
     };
-    defer turn_result.deinit();
 
     try writer.writeResult(self.io, id, agent_api.AgentResponseResult{
         .session_prompt = .{
@@ -530,13 +529,12 @@ test "Server prompt handling - multiple items in prompt array" {
     const tmp_path = try tmp.parent_dir.realPathFileAlloc(std.testing.io, &tmp.sub_path, allocator);
     defer allocator.free(tmp_path);
 
-    var mock_provider = testing.MockProvider{};
+    var mock_provider = testing.MockProvider{ .allocator = allocator };
     defer mock_provider.deinit();
     const prov = mock_provider.provider();
 
-    var step_result = testing.MockProvider.stepResult(&.{.{ .text = "Response text" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &step_result, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Response text" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
@@ -979,11 +977,9 @@ test "Server session/new cwd is used by shell tool during session/prompt" {
             .arguments = &shell_args,
         },
     };
-    var step1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
-    var step2 = testing.MockProvider.stepResult(&.{.{ .text = "Done" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &step1, .continuation = testing.MockProvider.stepContinuation() },
-        .{ .result = &step2, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Done" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
@@ -1288,9 +1284,8 @@ test "Server streaming tool_call delta does not leak rawInput" {
     const chunks_list = [_][]const llm.types.StreamingChunk{&stream_chunks};
     mock_provider.execute_step_streaming_chunks = &chunks_list;
 
-    var step_result = testing.MockProvider.stepResult(&.{.{ .text = "Sunny" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &step_result, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "Sunny" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
@@ -1621,11 +1616,9 @@ test "Server end-to-end session/new with MCP server and session/prompt invokes M
             .arguments = &greet_args,
         },
     };
-    var step1 = testing.MockProvider.stepResult(&.{}, &.{}, &tool_calls);
-    var step2 = testing.MockProvider.stepResult(&.{.{ .text = "MCP tool completed" }}, &.{}, &.{});
     const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
-        .{ .result = &step1, .continuation = testing.MockProvider.stepContinuation() },
-        .{ .result = &step2, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "MCP tool completed" }} }, .continuation = testing.MockProvider.stepContinuation() },
     };
     mock_provider.execute_step_results = &outcomes;
 
