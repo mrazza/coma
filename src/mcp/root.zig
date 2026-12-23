@@ -7,7 +7,6 @@ pub const schema = @import("schema.zig");
 pub const Transport = @import("Transport.zig");
 pub const StdioTransport = @import("StdioTransport.zig");
 pub const Client = @import("Client.zig");
-pub const ToolSet = @import("ToolSet.zig");
 pub const testing = @import("testing/root.zig");
 
 test {

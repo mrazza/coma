@@ -52,6 +52,16 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const mcp = b.addModule("mcp", .{
+        .root_source_file = b.path("src/mcp/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "common", .module = common },
+            .{ .name = "llm", .module = llm },
+        },
+    });
+
     const agent = b.addModule("agent", .{
         .root_source_file = b.path("src/agent/root.zig"),
         .target = target,
@@ -60,18 +70,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "common", .module = common },
             .{ .name = "llm", .module = llm },
             .{ .name = "provider", .module = provider },
-            .{ .name = "testing", .module = testing },
-        },
-    });
-
-    const mcp = b.addModule("mcp", .{
-        .root_source_file = b.path("src/mcp/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "common", .module = common },
-            .{ .name = "llm", .module = llm },
-            .{ .name = "agent", .module = agent },
+            .{ .name = "mcp", .module = mcp },
             .{ .name = "testing", .module = testing },
         },
     });
@@ -289,6 +288,16 @@ fn createTestSuites(
         },
     });
 
+    const mcp = b.createModule(.{
+        .root_source_file = b.path("src/mcp/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "common", .module = common },
+            .{ .name = "llm", .module = llm },
+        },
+    });
+
     const agent = b.createModule(.{
         .root_source_file = b.path("src/agent/root.zig"),
         .target = target,
@@ -297,18 +306,7 @@ fn createTestSuites(
             .{ .name = "common", .module = common },
             .{ .name = "llm", .module = llm },
             .{ .name = "provider", .module = provider },
-            .{ .name = "testing", .module = testing },
-        },
-    });
-
-    const mcp = b.createModule(.{
-        .root_source_file = b.path("src/mcp/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "common", .module = common },
-            .{ .name = "llm", .module = llm },
-            .{ .name = "agent", .module = agent },
+            .{ .name = "mcp", .module = mcp },
             .{ .name = "testing", .module = testing },
         },
     });
