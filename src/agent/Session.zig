@@ -29,7 +29,7 @@ session_state: SessionState,
 mcp_tool_set: ?McpToolSet,
 turn_mutex: Io.Mutex,
 
-pub const InitError = Allocator.Error || mcp.StdioTransport.InitError || McpToolSet.InitError;
+pub const InitError = Allocator.Error || mcp.StdioTransport.InitError || mcp.HttpTransport.InitError || McpToolSet.InitError;
 const ToolError = error{ToolNotFound} || Tool.CallError;
 pub const SessionError = error{TurnAlreadyRunning} || ToolError || Provider.ProviderError;
 
@@ -153,7 +153,18 @@ pub fn init(allocator: Allocator, io: Io, provider: *Provider, config: types.Ses
 }
 
 fn initMcpToolSet(allocator: Allocator, io: Io, config: types.SessionConfig) InitError!McpToolSet {
-    var filtered_env = try filterBaseEnvironMap(allocator, config.system_environment.environ_map);
+    var has_stdio = false;
+    for (config.mcp_servers) |srv| {
+        if (srv == .stdio) {
+            has_stdio = true;
+            break;
+        }
+    }
+
+    var filtered_env: ?std.process.Environ.Map = if (has_stdio)
+        try filterBaseEnvironMap(allocator, config.system_environment.environ_map)
+    else
+        null;
     defer if (filtered_env) |*m| m.deinit();
     const mcp_base_env: ?*const std.process.Environ.Map = if (filtered_env) |*m| m else null;
 
@@ -188,6 +199,27 @@ fn initMcpToolSet(allocator: Allocator, io: Io, config: types.SessionConfig) Ini
                 servers[created] = .{
                     .name = stdio_cfg.name,
                     .transport = stdio.asTransport(),
+                };
+                created += 1;
+            },
+            .http => |http_cfg| {
+                const headers = try scratch.alloc(mcp.HttpTransport.Header, http_cfg.headers.len);
+                for (http_cfg.headers, 0..) |h, j| {
+                    headers[j] = .{ .name = h.name, .value = h.value };
+                }
+                const http_transport = mcp.HttpTransport.init(allocator, io, .{
+                    .url = http_cfg.url,
+                    .headers = headers,
+                    .http_client = config.mcp_options.http_client,
+                }) catch |err| {
+                    if (err != error.OutOfMemory and err != error.Canceled) {
+                        std.log.warn("Failed to initialize MCP server '{s}': {s}", .{ http_cfg.name, @errorName(err) });
+                    }
+                    return err;
+                };
+                servers[created] = .{
+                    .name = http_cfg.name,
+                    .transport = http_transport.asTransport(),
                 };
                 created += 1;
             },
@@ -1862,4 +1894,166 @@ test "filterBaseEnvironMap preserves allowlisted vars and strips host secrets" {
     try std.testing.expectEqual(@as(?[]const u8, null), filtered.get("GEMINI_API_KEY"));
     try std.testing.expectEqual(@as(?[]const u8, null), filtered.get("GOOGLE_API_KEY"));
     try std.testing.expectEqual(@as(?[]const u8, null), filtered.get("CUSTOM_SECRET"));
+}
+
+test "Session.init supports HTTP MCP servers with shared http_client, mixed stdio+http, and partial failure cleanup" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const LoopbackMcp = struct {
+        allocator: Allocator,
+        io: Io,
+        net_server: Io.net.Server,
+        group: Io.Group = .init,
+
+        fn start(alloc: Allocator, task_io: Io) !*@This() {
+            const addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+            const net_server = try addr.listen(task_io, .{ .reuse_address = true });
+            const self = try alloc.create(@This());
+            self.* = .{ .allocator = alloc, .io = task_io, .net_server = net_server };
+            try self.group.concurrent(task_io, acceptLoop, .{self});
+            return self;
+        }
+
+        fn stop(self: *@This()) void {
+            self.net_server.deinit(self.io);
+            self.group.cancel(self.io);
+            self.allocator.destroy(self);
+        }
+
+        fn acceptLoop(self: *@This()) Io.Cancelable!void {
+            while (true) {
+                const stream = self.net_server.accept(self.io) catch |err| {
+                    if (err == error.Canceled) return error.Canceled;
+                    return;
+                };
+                self.group.concurrent(self.io, handleConn, .{ self, stream }) catch {
+                    stream.close(self.io);
+                };
+            }
+        }
+
+        fn handleConn(self: *@This(), stream: Io.net.Stream) Io.Cancelable!void {
+            defer stream.close(self.io);
+            var rb: [4096]u8 = undefined;
+            var wb: [4096]u8 = undefined;
+            var sr = stream.reader(self.io, &rb);
+            var sw = stream.writer(self.io, &wb);
+            var srv = std.http.Server.init(&sr.interface, &sw.interface);
+
+            while (true) {
+                var req = srv.receiveHead() catch return;
+                if (req.head.method == .DELETE) {
+                    req.respond("", .{ .status = .ok }) catch return;
+                    continue;
+                }
+                var tb: [1024]u8 = undefined;
+                const br = req.readerExpectNone(&tb);
+                var body_out: Io.Writer.Allocating = .init(self.allocator);
+                defer body_out.deinit();
+                _ = br.streamRemaining(&body_out.writer) catch return;
+
+                const body = body_out.written();
+                if (std.mem.indexOf(u8, body, "\"notifications/initialized\"") != null) {
+                    req.respond("", .{ .status = .accepted }) catch return;
+                } else if (std.mem.indexOf(u8, body, "\"initialize\"") != null) {
+                    req.respond(
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}}}}\n\n",
+                        .{
+                            .status = .ok,
+                            .extra_headers = &.{
+                                .{ .name = "content-type", .value = "text/event-stream" },
+                                .{ .name = "mcp-session-id", .value = "sess-http-1" },
+                            },
+                        },
+                    ) catch return;
+                } else if (std.mem.indexOf(u8, body, "\"tools/list\"") != null) {
+                    req.respond(
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"HTTP ping\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n",
+                        .{
+                            .status = .ok,
+                            .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
+                        },
+                    ) catch return;
+                } else if (std.mem.indexOf(u8, body, "\"tools/call\"") != null) {
+                    req.respond(
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pong-from-http\"}]}}\n\n",
+                        .{
+                            .status = .ok,
+                            .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
+                        },
+                    ) catch return;
+                }
+            }
+        }
+    };
+
+    const http_srv = try LoopbackMcp.start(allocator, io);
+    defer http_srv.stop();
+
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/mcp", .{http_srv.net_server.socket.address.getPort()});
+    defer allocator.free(url);
+
+    var shared_http: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer shared_http.deinit();
+
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+
+    // 1. Mixed stdio (via testing.helper_exe) + http with shared std.http.Client.
+    {
+        var session = try Session.init(allocator, io, mock_provider.provider(), .{
+            .model = .{ .id = "m", .display_name = "M" },
+            .mcp_servers = &.{
+                .{ .stdio = .{
+                    .name = "stdio_srv",
+                    .command = testing.helper_exe.path(),
+                    .args = &.{ "mcp-mock", "colliding-shell" },
+                    .stderr = .ignore,
+                } },
+                .{ .http = .{
+                    .name = "http_srv",
+                    .url = url,
+                    .headers = &.{.{ .name = "X-Client", .value = "coma-test" }},
+                } },
+            },
+            .mcp_options = .{ .http_client = &shared_http },
+        });
+        defer session.deinit();
+
+        try std.testing.expectEqual(@as(usize, 2), session.tools.len);
+        try std.testing.expectEqualStrings("stdio_srv_shell", session.tools[0].descriptor.name);
+        try std.testing.expectEqualStrings("http_srv_ping", session.tools[1].descriptor.name);
+
+        const calls = [_]llm.types.ToolCall{
+            .{ .id = "call_http", .name = "http_srv_ping", .arguments = &.{} },
+        };
+        const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
+            .{ .result = .{ .tool_calls = &calls }, .continuation = testing.MockProvider.stepContinuation() },
+            .{ .result = .{ .model_output = &.{.{ .text = "done" }} }, .continuation = testing.MockProvider.stepContinuation() },
+        };
+        mock_provider.execute_step_results = &outcomes;
+
+        var turn_arena = std.heap.ArenaAllocator.init(allocator);
+        defer turn_arena.deinit();
+        const turn_res = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "ping http" });
+        try std.testing.expectEqualStrings("pong-from-http", turn_res.intermediate_steps[1].tool_result.result);
+    }
+
+    // 2. Partial init failure (valid stdio followed by invalid HTTP URL) cleans up stdio with zero leaks.
+    try std.testing.expectError(error.UnsupportedUrlScheme, Session.init(allocator, io, mock_provider.provider(), .{
+        .model = .{ .id = "m", .display_name = "M" },
+        .mcp_servers = &.{
+            .{ .stdio = .{
+                .name = "stdio_ok",
+                .command = testing.helper_exe.path(),
+                .args = &.{ "mcp-mock", "colliding-shell" },
+                .stderr = .ignore,
+            } },
+            .{ .http = .{
+                .name = "bad_http",
+                .url = "ftp://invalid.example/mcp",
+            } },
+        },
+    }));
 }

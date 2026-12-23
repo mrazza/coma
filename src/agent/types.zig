@@ -30,9 +30,16 @@ pub const McpEnvVar = struct {
     value: []const u8,
 };
 
+/// A custom HTTP header sent when connecting to an HTTP MCP server.
+pub const McpHttpHeader = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
 /// Transport-tagged configuration for an MCP server attached to a `Session`.
 pub const McpServerConfig = union(enum) {
     stdio: Stdio,
+    http: Http,
 
     pub const Stdio = struct {
         /// Human-readable server name (used for tool name prefixing and logging).
@@ -48,6 +55,15 @@ pub const McpServerConfig = union(enum) {
         /// Stderr handling for the subprocess.
         stderr: std.process.SpawnOptions.StdIo = .inherit,
     };
+
+    pub const Http = struct {
+        /// Human-readable server name (used for tool name prefixing and logging).
+        name: []const u8,
+        /// Target MCP Streamable HTTP endpoint URL (`http://` or `https://`).
+        url: []const u8,
+        /// Optional custom HTTP headers (e.g. `Authorization`) sent with requests.
+        headers: []const McpHttpHeader = &.{},
+    };
 };
 
 /// Session-level options controlling MCP tool naming and client behavior.
@@ -57,6 +73,9 @@ pub const McpOptions = struct {
     list_timeout_ms: ?u64 = 30_000,
     call_timeout_ms: ?u64 = 60_000,
     max_list_tools_pages: usize = 100,
+    /// Optional shared HTTP client borrowed by HTTP MCP transports (must outlive the `Session`).
+    /// When `null`, each `HttpTransport` creates and owns its own `std.http.Client`.
+    http_client: ?*std.http.Client = null,
 };
 
 /// Configuration for initializing a Session.
