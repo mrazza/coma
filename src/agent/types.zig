@@ -1,5 +1,6 @@
 const std = @import("std");
 const llm = @import("llm");
+const McpToolSet = @import("McpToolSet.zig");
 const Tool = @import("Tool.zig");
 
 const Allocator = std.mem.Allocator;
@@ -23,18 +24,59 @@ pub const SystemEnvironment = struct {
     environ_map: ?*const std.process.Environ.Map = null,
 };
 
+/// An environment variable override for an MCP server subprocess.
+pub const McpEnvVar = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+/// Transport-tagged configuration for an MCP server attached to a `Session`.
+pub const McpServerConfig = union(enum) {
+    stdio: Stdio,
+
+    pub const Stdio = struct {
+        /// Human-readable server name (used for tool name prefixing and logging).
+        name: []const u8,
+        /// Executable name or path to spawn.
+        command: []const u8,
+        /// Command-line arguments passed to the executable.
+        args: []const []const u8 = &.{},
+        /// Per-server environment variable overrides applied on top of the filtered base environment.
+        env: []const McpEnvVar = &.{},
+        /// Optional working directory override. When `null`, inherits `SessionConfig.system_environment.cwd`.
+        cwd: ?[]const u8 = null,
+        /// Stderr handling for the subprocess.
+        stderr: std.process.SpawnOptions.StdIo = .inherit,
+    };
+};
+
+/// Session-level options controlling MCP tool naming and client behavior.
+pub const McpOptions = struct {
+    naming_policy: McpToolSet.NamingPolicy = .prefix_server,
+    init_timeout_ms: ?u64 = 30_000,
+    list_timeout_ms: ?u64 = 30_000,
+    call_timeout_ms: ?u64 = 60_000,
+    max_list_tools_pages: usize = 100,
+};
+
 /// Configuration for initializing a Session.
 ///
-/// All value and string data (`model`, `system_prompt`, `system_environment`, and the
-/// `tools` pointer slice container itself) is deep-copied by `Session.init` and need
-/// not outlive the `init` call. Only the `*const Tool` instances referenced by `tools`
-/// (and their descriptor metadata) are borrowed and must outlive the `Session`.
+/// All value and string data (`model`, `system_prompt`, `system_environment`,
+/// `mcp_servers`, and the `tools` pointer slice container itself) is consumed or
+/// deep-copied by `Session.init` and need not outlive the `init` call. Only the
+/// `*const Tool` instances referenced by `tools` (and their descriptor metadata)
+/// are borrowed and must outlive the `Session`.
 pub const SessionConfig = struct {
     /// The LLM model to be used by the Session (strings are deep-copied by `Session.init`).
     model: llm.types.Model,
     /// Executable tools available to the Session. The slice itself is copied by `Session.init`;
     /// each pointed-to `Tool` instance (and its descriptor) must outlive the `Session`.
     tools: []const *const Tool = &.{},
+    /// MCP servers to spawn and attach to the Session for its lifetime.
+    /// Their exposed tools are merged after `tools` and owned by the `Session`.
+    mcp_servers: []const McpServerConfig = &.{},
+    /// Options controlling MCP tool naming and client request behavior.
+    mcp_options: McpOptions = .{},
     /// Optional system prompt for the Session (deep-copied by `Session.init`).
     system_prompt: ?[]const u8 = null,
     /// Host system environment configuration (deep-copied by `Session.init`).
