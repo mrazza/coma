@@ -1338,3 +1338,223 @@ test "Session.executeTurn cleans up cleanly on OOM across scratch and turn_arena
         break;
     }
 }
+
+test "Session.executeTurn arena-only OOM cleanup leaks nothing on Session.allocator" {
+    const base_alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tool = Tool.fromFn(.{
+        .name = "echo",
+        .description = "Echo tool",
+        .parameters = &.{},
+    }, struct {
+        fn run(alloc: Allocator) ![]const u8 {
+            return alloc.dupe(u8, "tool-output");
+        }
+    }.run);
+
+    var fail_idx: usize = 0;
+    while (true) : (fail_idx += 1) {
+        const tool_calls = [_]llm.types.ToolCall{
+            .{ .id = "tc-1", .name = "echo", .arguments = &.{} },
+        };
+
+        var mock_provider = testing.MockProvider{};
+        defer mock_provider.deinit();
+        const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
+            .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+            .{ .result = .{ .model_output = &.{.{ .text = "done" }} }, .continuation = testing.MockProvider.stepContinuation() },
+        };
+        mock_provider.execute_step_results = &outcomes;
+
+        var session = try Session.init(base_alloc, io, mock_provider.provider(), .{
+            .model = .{ .id = "m", .display_name = "M" },
+            .tools = &.{&tool},
+        });
+        defer session.deinit();
+
+        var backing_arena = std.heap.ArenaAllocator.init(base_alloc);
+        defer backing_arena.deinit();
+        var failing_arena = std.testing.FailingAllocator.init(backing_arena.allocator(), .{ .fail_index = fail_idx });
+
+        const res = session.executeTurn(failing_arena.allocator(), .{ .prompt = "hi" }) catch |err| {
+            try std.testing.expect(failing_arena.has_induced_failure);
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try std.testing.expectEqual(@as(usize, 2), res.intermediate_steps.len);
+        try std.testing.expectEqualStrings("tool-output", res.intermediate_steps[1].tool_result.result);
+        try std.testing.expectEqualStrings("done", res.final_step.model_output[0].text);
+        break;
+    }
+}
+
+test "Session.executeTurn scratch-isolation bounds turn_arena capacity for large shell output" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+
+    // Generate 512 KiB of raw stdout (524,288 newlines); shell tool truncates at 2000 lines (~4 KiB JSON).
+    const shell_args = [_]llm.types.Argument{
+        .{ .name = "command", .value = .{ .string = "dd if=/dev/zero bs=4096 count=128 2>/dev/null | tr '\\0' '\\n'" } },
+    };
+    const tool_calls = [_]llm.types.ToolCall{
+        .{ .id = "tc-large", .name = "shell", .arguments = &shell_args },
+    };
+    const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
+        .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+        .{ .result = .{ .model_output = &.{.{ .text = "ok" }} }, .continuation = testing.MockProvider.stepContinuation() },
+    };
+    mock_provider.execute_step_results = &outcomes;
+
+    var session = try Session.init(allocator, io, mock_provider.provider(), .{
+        .model = .{ .id = "m", .display_name = "M" },
+        .tools = &.{&Tool.BuiltIn.Shell.sh},
+    });
+    defer session.deinit();
+
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
+    const turn_result = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "run big cmd" });
+    try std.testing.expectEqual(@as(usize, 2), turn_result.intermediate_steps.len);
+    const tool_output = turn_result.intermediate_steps[1].tool_result.result;
+    try std.testing.expect(std.mem.indexOf(u8, tool_output, "[Output truncated to 2000 lines.") != null);
+
+    // Raw 512 KiB stdout buffer must have been allocated and freed on Session.allocator (scratch),
+    // leaving turn_arena holding only the compact truncated ToolResult.
+    try std.testing.expect(turn_arena.queryCapacity() < 64 * 1024);
+}
+
+test "Session.executeTurn arena reset between turns preserves prev_continuation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const HeapContinuation = struct {
+        interface: llm.types.StepContinuation,
+        allocator: Allocator,
+        token: []u8,
+
+        const vtable: llm.types.StepContinuation.VTable = .{
+            .deinit = deinitFn,
+        };
+
+        fn create(alloc: Allocator, token_text: []const u8) !*llm.types.StepContinuation {
+            const self = try alloc.create(@This());
+            errdefer alloc.destroy(self);
+            const dup = try alloc.dupe(u8, token_text);
+            self.* = .{
+                .interface = .{ .vtable = &vtable },
+                .allocator = alloc,
+                .token = dup,
+            };
+            return &self.interface;
+        }
+
+        fn deinitFn(iface: *llm.types.StepContinuation) void {
+            const self: *@This() = @fieldParentPtr("interface", iface);
+            const alloc = self.allocator;
+            alloc.free(self.token);
+            alloc.destroy(self);
+        }
+    };
+
+    const ContinuationProvider = struct {
+        interface: Provider = .{ .vtable = &vtable },
+        allocator: Allocator,
+        turn_idx: usize = 0,
+
+        const vtable: Provider.VTable = .{
+            .list_models = listModelsFn,
+            .execute_step = executeStepFn,
+            .execute_step_streaming = executeStepStreamingFn,
+            .deinit = deinitFn,
+        };
+
+        fn provider(self: *@This()) *Provider {
+            return &self.interface;
+        }
+
+        fn listModelsFn(_: *Provider, _: Allocator) Provider.ProviderError!llm.types.ListModelsResult {
+            return .{ .models = &.{} };
+        }
+
+        fn executeStepFn(
+            iface: *Provider,
+            arena: Allocator,
+            _: llm.types.SessionConfig,
+            _: []const llm.types.Step,
+            prev_continuation: ?*const llm.types.StepContinuation,
+        ) Provider.ProviderError!llm.types.StepOutcome {
+            const self: *@This() = @fieldParentPtr("interface", iface);
+            self.turn_idx += 1;
+
+            const prev_token: []const u8 = if (prev_continuation) |pc| blk: {
+                const hc: *const HeapContinuation = @fieldParentPtr("interface", pc);
+                break :blk hc.token;
+            } else "none";
+
+            const reply = try std.fmt.allocPrint(arena, "turn={d};prev={s}", .{ self.turn_idx, prev_token });
+            const outputs = try arena.dupe(llm.types.ModelOutput, &.{.{ .text = reply }});
+
+            var next_buf: [32]u8 = undefined;
+            const next_token = std.fmt.bufPrint(&next_buf, "cont-{d}", .{self.turn_idx}) catch unreachable;
+            const cont = try HeapContinuation.create(self.allocator, next_token);
+
+            return .{
+                .result = .{ .model_output = outputs },
+                .continuation = cont,
+            };
+        }
+
+        fn executeStepStreamingFn(
+            iface: *Provider,
+            arena: Allocator,
+            config: llm.types.SessionConfig,
+            input: []const llm.types.Step,
+            prev_continuation: ?*const llm.types.StepContinuation,
+            _: llm.types.StreamingCallback,
+            _: ?*anyopaque,
+        ) Provider.ProviderError!llm.types.StepOutcome {
+            return executeStepFn(iface, arena, config, input, prev_continuation);
+        }
+
+        fn deinitFn(_: *Provider) void {}
+    };
+
+    var cont_provider = ContinuationProvider{ .allocator = allocator };
+
+    var session = try Session.init(allocator, io, cont_provider.provider(), .{
+        .model = .{ .id = "m", .display_name = "M" },
+    });
+    defer session.deinit();
+
+    var turn_arena = std.heap.ArenaAllocator.init(allocator);
+    defer turn_arena.deinit();
+
+    // Turn 1
+    {
+        defer _ = turn_arena.reset(.retain_capacity);
+        const r1 = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "first" });
+        try std.testing.expectEqualStrings("turn=1;prev=none", r1.final_step.model_output[0].text);
+    }
+
+    // Turn 2 after reset(.retain_capacity)
+    {
+        defer _ = turn_arena.reset(.free_all);
+        const r2 = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "second" });
+        try std.testing.expectEqualStrings("turn=2;prev=cont-1", r2.final_step.model_output[0].text);
+    }
+
+    // Turn 3 after reset(.free_all)
+    {
+        defer _ = turn_arena.reset(.retain_capacity);
+        const r3 = try session.executeTurn(turn_arena.allocator(), .{ .prompt = "third" });
+        try std.testing.expectEqualStrings("turn=3;prev=cont-2", r3.final_step.model_output[0].text);
+    }
+}
