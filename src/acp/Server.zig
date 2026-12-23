@@ -7,7 +7,6 @@ const std = @import("std");
 const common = @import("common");
 const agent = @import("agent");
 const llm = @import("llm");
-const mcp = @import("mcp");
 const agent_api = @import("agent_api.zig");
 const client_api = @import("client_api.zig");
 const shared_api = @import("shared_api.zig");
@@ -138,7 +137,7 @@ pub fn run(self: *Server, acp_config: Config) !void {
                     try self.sendError(&json_rpc_writer, req.id, .invalid_params, "Invalid session/new parameters");
                     continue;
                 };
-                try self.handleSessionNew(&json_rpc_writer, req.id, params, acp_config);
+                try self.handleSessionNew(arena, &json_rpc_writer, req.id, params, acp_config);
             },
             .session_prompt => {
                 const params = (try parseRequestParams(client_api.PromptRequest, arena, req.params)) orelse {
@@ -205,29 +204,19 @@ fn handleInitialize(self: *const Server, writer: *JsonRpcWriter, id: shared_api.
 }
 
 /// Creates a new session storage entry using `acp_config` and responds with the new `sessionId`.
-fn handleSessionNew(self: *Server, writer: *JsonRpcWriter, id: shared_api.RequestId, params: client_api.NewSessionRequest, acp_config: Config) !void {
-    const canonical_cwd = (try common.fs.resolveDirectoryPath(self.allocator, self.io, params.cwd)) orelse {
-        const msg = std.fmt.allocPrint(self.allocator, "Invalid or non-existent cwd: {s}", .{params.cwd}) catch null;
-        defer if (msg) |m| self.allocator.free(m);
+fn handleSessionNew(self: *Server, arena: Allocator, writer: *JsonRpcWriter, id: shared_api.RequestId, params: client_api.NewSessionRequest, acp_config: Config) !void {
+    const canonical_cwd = (try common.fs.resolveDirectoryPath(arena, self.io, params.cwd)) orelse {
+        const msg = std.fmt.allocPrint(arena, "Invalid or non-existent cwd: {s}", .{params.cwd}) catch null;
         try self.sendError(writer, id, .invalid_params, msg orelse "Invalid or non-existent cwd");
         return;
     };
-    defer self.allocator.free(canonical_cwd);
 
     var canonical_additional: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (canonical_additional.items) |d| {
-            self.allocator.free(d);
-        }
-        canonical_additional.deinit(self.allocator);
-    }
-
     if (params.additionalDirectories) |dirs| {
-        try canonical_additional.ensureTotalCapacity(self.allocator, dirs.len);
+        try canonical_additional.ensureTotalCapacity(arena, dirs.len);
         for (dirs) |dir| {
-            const canonical_dir = (try common.fs.resolveDirectoryPath(self.allocator, self.io, dir)) orelse {
-                const msg = std.fmt.allocPrint(self.allocator, "Invalid or non-existent additionalDirectories path: {s}", .{dir}) catch null;
-                defer if (msg) |m| self.allocator.free(m);
+            const canonical_dir = (try common.fs.resolveDirectoryPath(arena, self.io, dir)) orelse {
+                const msg = std.fmt.allocPrint(arena, "Invalid or non-existent additionalDirectories path: {s}", .{dir}) catch null;
                 try self.sendError(writer, id, .invalid_params, msg orelse "Invalid or non-existent additionalDirectories path");
                 return;
             };
@@ -235,108 +224,48 @@ fn handleSessionNew(self: *Server, writer: *JsonRpcWriter, id: shared_api.Reques
         }
     }
 
-    // Validate all MCP server entries before spawning any subprocess.
-    for (params.mcpServers) |srv| {
-        switch (srv) {
-            .stdio => {},
-            .http, .sse, .acp => {
-                const msg = std.fmt.allocPrint(
-                    self.allocator,
-                    "Unsupported MCP server transport '{s}': only stdio is supported",
-                    .{@tagName(srv)},
-                ) catch null;
-                defer if (msg) |m| self.allocator.free(m);
-                try self.sendError(writer, id, .invalid_params, msg orelse "Unsupported MCP server transport: only stdio is supported");
-                return;
-            },
-        }
-    }
+    const acp_mcp_servers = switch (try converter.mcpServersFromAcp(arena, params.mcpServers)) {
+        .ok => |cfgs| cfgs,
+        .unsupported_transport => |transport_tag| {
+            const msg = std.fmt.allocPrint(
+                arena,
+                "Unsupported MCP server transport '{s}': only stdio is supported",
+                .{@tagName(transport_tag)},
+            ) catch null;
+            try self.sendError(writer, id, .invalid_params, msg orelse "Unsupported MCP server transport: only stdio is supported");
+            return;
+        },
+    };
 
     var session_config = acp_config.default_session_config;
     session_config.system_environment.cwd = canonical_cwd;
     session_config.system_environment.additional_directories = canonical_additional.items;
 
-    var maybe_mcp_tool_set: ?agent.McpToolSet = null;
-    errdefer if (maybe_mcp_tool_set) |*ts| ts.deinit();
-
-    var merged_tools: ?[]const *const agent.Tool = null;
-    defer if (merged_tools) |mt| self.allocator.free(mt);
-
-    if (params.mcpServers.len > 0) {
-        const specs = try self.allocator.alloc(agent.McpToolSet.ServerSpec, params.mcpServers.len);
-        defer self.allocator.free(specs);
-
-        var filtered_mcp_env = try agent.McpToolSet.filterBaseEnvironMap(self.allocator, session_config.system_environment.environ_map);
-        defer if (filtered_mcp_env) |*m| m.deinit();
-        const mcp_base_env: ?*const std.process.Environ.Map = if (filtered_mcp_env) |*m| m else null;
-
-        var converted_envs: std.ArrayList([]mcp.StdioTransport.EnvVar) = .empty;
-        defer {
-            for (converted_envs.items) |env_slice| {
-                self.allocator.free(env_slice);
-            }
-            converted_envs.deinit(self.allocator);
+    if (acp_mcp_servers.len > 0) {
+        const default_mcp = acp_config.default_session_config.mcp_servers;
+        if (default_mcp.len == 0) {
+            session_config.mcp_servers = acp_mcp_servers;
+        } else {
+            const combined = try arena.alloc(agent.types.McpServerConfig, default_mcp.len + acp_mcp_servers.len);
+            @memcpy(combined[0..default_mcp.len], default_mcp);
+            @memcpy(combined[default_mcp.len..], acp_mcp_servers);
+            session_config.mcp_servers = combined;
         }
-        try converted_envs.ensureTotalCapacity(self.allocator, params.mcpServers.len);
-
-        for (params.mcpServers, 0..) |srv, i| {
-            const stdio_cfg = srv.stdio;
-            const env_vars = try self.allocator.alloc(mcp.StdioTransport.EnvVar, stdio_cfg.env.len);
-            converted_envs.appendAssumeCapacity(env_vars);
-            for (stdio_cfg.env, 0..) |e, j| {
-                env_vars[j] = .{ .name = e.name, .value = e.value };
-            }
-            specs[i] = .{
-                .name = stdio_cfg.name,
-                .command = stdio_cfg.command,
-                .args = stdio_cfg.args,
-                .env = env_vars,
-                .cwd = canonical_cwd,
-                .base_environ_map = mcp_base_env,
-            };
-        }
-
-        const default_tools = acp_config.default_session_config.tools;
-        const reserved_names = try self.allocator.alloc([]const u8, default_tools.len);
-        defer self.allocator.free(reserved_names);
-        for (default_tools, 0..) |t, i| {
-            reserved_names[i] = t.descriptor.name;
-        }
-
-        maybe_mcp_tool_set = agent.McpToolSet.init(self.allocator, self.io, specs, .{
-            .reserved_names = reserved_names,
-        }) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| return e,
-            else => {
-                const msg = std.fmt.allocPrint(self.allocator, "Failed to initialize MCP servers: {s}", .{@errorName(err)}) catch null;
-                defer if (msg) |m| self.allocator.free(m);
-                try self.sendError(writer, id, .internal_error, msg orelse "Failed to initialize MCP servers");
-                return;
-            },
-        };
-
-        const mcp_tools = maybe_mcp_tool_set.?.tools();
-        const combined = try self.allocator.alloc(*const agent.Tool, default_tools.len + mcp_tools.len);
-        @memcpy(combined[0..default_tools.len], default_tools);
-        @memcpy(combined[default_tools.len..], mcp_tools);
-        merged_tools = combined;
-        session_config.tools = combined;
     }
 
-    const session_state = self.sessions.createSessionWithMcp(.{
+    const session_state = self.sessions.createSession(.{
         self.allocator,
         self.io,
         acp_config.provider,
         session_config,
-    }, maybe_mcp_tool_set) catch {
-        if (maybe_mcp_tool_set) |*ts| {
-            ts.deinit();
-            maybe_mcp_tool_set = null;
-        }
-        try self.sendError(writer, id, .internal_error, "Failed to create session");
-        return;
+    }) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => {
+            const msg = std.fmt.allocPrint(arena, "Failed to create session: {s}", .{@errorName(err)}) catch null;
+            try self.sendError(writer, id, .internal_error, msg orelse "Failed to create session");
+            return;
+        },
     };
-    maybe_mcp_tool_set = null;
 
     try writer.writeResult(self.io, id, agent_api.AgentResponseResult{
         .session_new = .{
@@ -1892,4 +1821,72 @@ test "Server OOM cleanup for msg_arena and handleSessionPrompt" {
             try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "Turn execution failed: OutOfMemory") != null);
         }
     }
+}
+
+test "Server concatenates default_session_config.mcp_servers with session/new mcpServers" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const testing = @import("testing");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, allocator);
+    defer allocator.free(tmp_path);
+
+    const tool_script =
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}\n' "$id"
+        \\      ;;
+        \\    *'"method":"tools/list"'*)
+        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"ping","inputSchema":{"type":"object"}}]}}\n' "$id"
+        \\      ;;
+        \\  esac
+        \\done
+    ;
+
+    var mock_provider = testing.MockProvider{};
+    defer mock_provider.deinit();
+
+    const default_servers = [_]agent.types.McpServerConfig{.{
+        .stdio = .{
+            .name = "default_srv",
+            .command = "sh",
+            .args = &.{ "-c", tool_script },
+            .stderr = .ignore,
+        },
+    }};
+
+    const input = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"req_srv\",\"command\":\"sh\",\"args\":[\"-c\",{f}]}}]}}}}\n",
+        .{ std.json.fmt(tmp_path, .{}), std.json.fmt(tool_script, .{}) },
+    );
+    defer allocator.free(input);
+
+    var reader_buf = std.Io.Reader.fixed(input);
+    var buffer = std.Io.Writer.Allocating.init(allocator);
+    defer buffer.deinit();
+
+    var server = Server.init(allocator, io, &reader_buf, &buffer.writer);
+    defer server.deinit();
+
+    try server.run(.{
+        .provider = mock_provider.provider(),
+        .default_session_config = .{
+            .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+            .mcp_servers = &default_servers,
+        },
+    });
+
+    const session_entry = try server.sessions.getSession("session_0");
+    try std.testing.expectEqual(@as(usize, 2), session_entry.session.tools.len);
+    try std.testing.expectEqualStrings("default_srv_ping", session_entry.session.tools[0].descriptor.name);
+    try std.testing.expectEqualStrings("req_srv_ping", session_entry.session.tools[1].descriptor.name);
 }

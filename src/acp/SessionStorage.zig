@@ -16,12 +16,10 @@ allocator: Allocator,
 sessions: std.StringHashMapUnmanaged(*SessionState),
 session_counter: u64,
 
-/// Holds state for an active ACP session, including its unique ID, underlying `agent.Session`,
-/// and any owned MCP `ToolSet` backing the session's MCP tools.
+/// Holds state for an active ACP session, including its unique ID and underlying `agent.Session`.
 pub const SessionState = struct {
     id: []const u8,
     session: agent.Session,
-    mcp_tool_set: ?agent.McpToolSet = null,
 };
 
 /// Initializes an empty `SessionStorage` instance.
@@ -34,10 +32,7 @@ pub fn deinit(self: *SessionStorage) void {
     var it = self.sessions.valueIterator();
     while (it.next()) |state_ptr| {
         const state = state_ptr.*;
-        // Deinit `session` before `mcp_tool_set` because `session` borrows
-        // `*const agent.Tool` pointers and descriptor slices owned by `mcp_tool_set`.
         state.session.deinit();
-        if (state.mcp_tool_set) |*ts| ts.deinit();
         self.allocator.free(state.id);
         self.allocator.destroy(state);
     }
@@ -49,24 +44,10 @@ pub const SessionInitArgs = std.meta.ArgsTuple(@TypeOf(agent.Session.init));
 
 /// Creates and stores a new `SessionState` with an auto-generated session ID.
 ///
-/// `agent.Session.init` deep-copies all `SessionConfig` value and string data;
-/// borrowed interface references (`provider` and each `*const Tool` target) must
-/// outlive the stored session.
+/// `agent.Session.init` deep-copies all `SessionConfig` value and string data (and takes
+/// ownership of any MCP servers configured on `config.mcp_servers`); borrowed interface
+/// references (`provider` and each `*const Tool` target) must outlive the stored session.
 pub fn createSession(self: *SessionStorage, args: SessionInitArgs) !*SessionState {
-    return self.createSessionWithMcp(args, null);
-}
-
-/// Creates and stores a new `SessionState` with an auto-generated session ID and
-/// optional MCP `ToolSet` ownership.
-///
-/// On error, this function cleans up its own `session` via `errdefer` and does NOT
-/// deinit `mcp_tool_set`, leaving `mcp_tool_set` owned by the caller until this
-/// call succeeds.
-pub fn createSessionWithMcp(
-    self: *SessionStorage,
-    args: SessionInitArgs,
-    mcp_tool_set: ?agent.McpToolSet,
-) !*SessionState {
     const session_id = try std.fmt.allocPrint(self.allocator, "session_{}", .{self.session_counter});
     errdefer self.allocator.free(session_id);
 
@@ -78,7 +59,6 @@ pub fn createSessionWithMcp(
     session_state.* = .{
         .id = session_id,
         .session = session,
-        .mcp_tool_set = mcp_tool_set,
     };
 
     try self.sessions.put(self.allocator, session_id, session_state);
@@ -148,7 +128,7 @@ test getSession {
     try std.testing.expectError(error.SessionNotFound, session_not_found);
 }
 
-test "createSessionWithMcp stores ToolSet, deinits session first, and preserves caller ownership on error" {
+test "createSession cleans up Session-owned MCP servers on deinit and on sessions.put OOM" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
@@ -169,57 +149,50 @@ test "createSessionWithMcp stores ToolSet, deinits session first, and preserves 
         \\done
     ;
 
-    // 1. Success path: ownership transfers and SessionStorage.deinit cleans up cleanly.
-    {
-        var mock_provider: testing.MockProvider = .{};
-        defer mock_provider.deinit();
-
-        var tool_set = try agent.McpToolSet.init(allocator, io, &.{.{
+    const mcp_servers = [_]agent.types.McpServerConfig{.{
+        .stdio = .{
             .name = "srv",
             .command = "sh",
             .args = &.{ "-c", script },
             .stderr = .ignore,
-        }}, .{});
+        },
+    }};
+
+    // 1. Success path: SessionStorage.deinit tears down the Session and its owned MCP server cleanly.
+    {
+        var mock_provider: testing.MockProvider = .{};
+        defer mock_provider.deinit();
 
         var session_storage = init(allocator);
         defer session_storage.deinit();
 
-        const state = try session_storage.createSessionWithMcp(.{
+        const state = try session_storage.createSession(.{
             allocator, io, mock_provider.provider(),
             .{
                 .model = .{ .id = "mock-model", .display_name = "Mock Model" },
-                .tools = tool_set.tools(),
+                .mcp_servers = &mcp_servers,
             },
-        }, tool_set);
-        try std.testing.expect(state.mcp_tool_set != null);
+        });
         try std.testing.expectEqual(@as(usize, 1), state.session.tools.len);
         try std.testing.expectEqualStrings("srv_ping_tool", state.session.tools[0].descriptor.name);
     }
 
-    // 2. Error path: `sessions.put` OOM leaves `tool_set` owned by caller (no double-deinit or leak).
+    // 2. Error path: `sessions.put` OOM triggers `errdefer session.deinit()`, cleaning up MCP server with zero leaks.
     {
         var mock_provider: testing.MockProvider = .{};
         defer mock_provider.deinit();
-
-        var tool_set = try agent.McpToolSet.init(allocator, io, &.{.{
-            .name = "srv",
-            .command = "sh",
-            .args = &.{ "-c", script },
-            .stderr = .ignore,
-        }}, .{});
-        defer tool_set.deinit();
 
         // Fail on the 3rd allocation in SessionStorage (0: session_id, 1: SessionState, 2: sessions.put)
         var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 2 });
         var session_storage = init(failing.allocator());
         defer session_storage.deinit();
 
-        try std.testing.expectError(error.OutOfMemory, session_storage.createSessionWithMcp(.{
+        try std.testing.expectError(error.OutOfMemory, session_storage.createSession(.{
             allocator, io, mock_provider.provider(),
             .{
                 .model = .{ .id = "mock-model", .display_name = "Mock Model" },
-                .tools = tool_set.tools(),
+                .mcp_servers = &mcp_servers,
             },
-        }, tool_set));
+        }));
     }
 }
