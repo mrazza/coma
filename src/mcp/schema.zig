@@ -163,6 +163,23 @@ fn isNullTypeSchema(scratch: Allocator, root: std.json.Value, schema: std.json.V
         return false;
     }
 
+    if (obj.get("const")) |const_val| {
+        return const_val == .null;
+    }
+
+    if (obj.get("enum")) |enum_val| {
+        if (enum_val == .array and enum_val.array.items.len > 0) {
+            var all_null = true;
+            for (enum_val.array.items) |item| {
+                if (item != .null) {
+                    all_null = false;
+                    break;
+                }
+            }
+            if (all_null) return true;
+        }
+    }
+
     if (obj.get("type")) |type_val| {
         switch (type_val) {
             .string => |s| return std.mem.eql(u8, s, "null"),
@@ -200,6 +217,100 @@ fn containsString(list: []const []const u8, needle: []const u8) bool {
         if (std.mem.eql(u8, item, needle)) return true;
     }
     return false;
+}
+
+fn isSamePrimitiveType(a: llm.types.Tool.Param.Type, b: llm.types.Tool.Param.Type) bool {
+    return switch (a) {
+        .string => b == .string,
+        .integer => b == .integer,
+        .float => b == .float,
+        .boolean => b == .boolean,
+        .enumeration, .array, .object, .any_of => false,
+    };
+}
+
+fn appendVariantFlattened(
+    scratch: Allocator,
+    variants: *std.ArrayList(llm.types.Tool.Param.Type),
+    param_type: llm.types.Tool.Param.Type,
+) Allocator.Error!void {
+    switch (param_type) {
+        .any_of => |nested| {
+            for (nested) |sub| {
+                try appendVariantFlattened(scratch, variants, sub);
+            }
+        },
+        else => {
+            for (variants.items) |existing| {
+                if (isSamePrimitiveType(existing, param_type)) return;
+            }
+            try variants.append(scratch, param_type);
+        },
+    }
+}
+
+fn resolveEffectiveType(
+    scratch: Allocator,
+    arena: Allocator,
+    root: std.json.Value,
+    obj: std.json.ObjectMap,
+    effective_type: []const u8,
+    active_refs: *std.ArrayList([]const u8),
+    depth: usize,
+    remaining_nodes: *usize,
+) Allocator.Error!llm.types.Tool.Param.Type {
+    if (std.mem.eql(u8, effective_type, "string")) {
+        return .string;
+    } else if (std.mem.eql(u8, effective_type, "integer")) {
+        return .integer;
+    } else if (std.mem.eql(u8, effective_type, "number")) {
+        return .float;
+    } else if (std.mem.eql(u8, effective_type, "boolean")) {
+        return .boolean;
+    } else if (std.mem.eql(u8, effective_type, "array")) {
+        const item_ptr = try arena.create(llm.types.Tool.Param.Type);
+        if (obj.get("items")) |items_val| {
+            if (items_val == .object) {
+                const resolved_item = try resolveSchema(scratch, arena, root, items_val, active_refs, depth + 1, remaining_nodes);
+                item_ptr.* = resolved_item.param_type;
+            } else {
+                item_ptr.* = .string;
+            }
+        } else {
+            item_ptr.* = .string;
+        }
+        return .{ .array = item_ptr };
+    } else if (std.mem.eql(u8, effective_type, "object")) {
+        const props_val = obj.get("properties");
+        if (props_val != null and props_val.? == .object) {
+            const props_map = props_val.?.object;
+            const req_val = obj.get("required");
+
+            const params = try arena.alloc(llm.types.Tool.Param, props_map.count());
+            var it = props_map.iterator();
+            var idx: usize = 0;
+            while (it.next()) |entry| : (idx += 1) {
+                const prop_name = try arena.dupe(u8, entry.key_ptr.*);
+                const resolved_prop = try resolveSchema(scratch, arena, root, entry.value_ptr.*, active_refs, depth + 1, remaining_nodes);
+                const prop_desc = if (resolved_prop.description) |d| try arena.dupe(u8, d) else "";
+                const in_required = isNameInRequired(req_val, entry.key_ptr.*);
+
+                params[idx] = .{
+                    .name = prop_name,
+                    .description = prop_desc,
+                    .type = resolved_prop.param_type,
+                    .required = in_required and !resolved_prop.nullable,
+                };
+            }
+
+            return .{ .object = params };
+        }
+
+        // Freeform object (missing or non-object `properties`).
+        return .{ .object = &.{} };
+    }
+
+    return .string;
 }
 
 fn resolveSchema(
@@ -261,7 +372,7 @@ fn resolveSchema(
         }
     }
 
-    // 2. Handle anyOf / oneOf unions (e.g. FastMCP/Pydantic Optional[T]).
+    // 2. Handle anyOf / oneOf unions (single-branch Optional[T] unwrap and multi-branch unions).
     const union_val = obj.get("anyOf") orelse obj.get("oneOf");
     if (union_val) |uv| {
         if (uv == .array) {
@@ -286,6 +397,32 @@ fn resolveSchema(
                 return resolved;
             }
 
+            if (non_null_branches.items.len > 1) {
+                var variants: std.ArrayList(llm.types.Tool.Param.Type) = .empty;
+                defer variants.deinit(scratch);
+
+                for (non_null_branches.items) |branch| {
+                    const resolved_branch = try resolveSchema(scratch, arena, root, branch, active_refs, depth + 1, remaining_nodes);
+                    nullable = nullable or resolved_branch.nullable;
+                    try appendVariantFlattened(scratch, &variants, resolved_branch.param_type);
+                }
+
+                if (variants.items.len == 1) {
+                    return .{
+                        .param_type = variants.items[0],
+                        .nullable = nullable,
+                        .description = outer_desc,
+                    };
+                }
+                if (variants.items.len > 1) {
+                    return .{
+                        .param_type = .{ .any_of = try arena.dupe(llm.types.Tool.Param.Type, variants.items) },
+                        .nullable = nullable,
+                        .description = outer_desc,
+                    };
+                }
+            }
+
             return .{
                 .param_type = .string,
                 .nullable = nullable,
@@ -294,7 +431,7 @@ fn resolveSchema(
         }
     }
 
-    // 3. Determine effective JSON Schema type string (supporting array `type` like `["string", "null"]`).
+    // 3. Determine effective JSON Schema type string (supporting array `type` like `["string", "null"]` or `["string", "integer"]`).
     var nullable = false;
     var type_name: ?[]const u8 = null;
 
@@ -308,19 +445,47 @@ fn resolveSchema(
                 }
             },
             .array => |arr| {
-                var non_null_count: usize = 0;
-                var candidate: ?[]const u8 = null;
+                var non_null_types: std.ArrayList([]const u8) = .empty;
+                defer non_null_types.deinit(scratch);
+
                 for (arr.items) |item| {
                     if (item != .string) continue;
                     if (std.mem.eql(u8, item.string, "null")) {
                         nullable = true;
-                    } else {
-                        non_null_count += 1;
-                        if (candidate == null) candidate = item.string;
+                    } else if (!containsString(non_null_types.items, item.string)) {
+                        try non_null_types.append(scratch, item.string);
                     }
                 }
-                if (non_null_count == 1) {
-                    type_name = candidate;
+                if (non_null_types.items.len == 1) {
+                    type_name = non_null_types.items[0];
+                } else if (non_null_types.items.len > 1) {
+                    var variants: std.ArrayList(llm.types.Tool.Param.Type) = .empty;
+                    defer variants.deinit(scratch);
+
+                    for (non_null_types.items) |t_str| {
+                        const resolved_t = try resolveEffectiveType(scratch, arena, root, obj, t_str, active_refs, depth, remaining_nodes);
+                        try appendVariantFlattened(scratch, &variants, resolved_t);
+                    }
+
+                    if (variants.items.len == 1) {
+                        return .{
+                            .param_type = variants.items[0],
+                            .nullable = nullable,
+                            .description = outer_desc,
+                        };
+                    }
+                    if (variants.items.len > 1) {
+                        return .{
+                            .param_type = .{ .any_of = try arena.dupe(llm.types.Tool.Param.Type, variants.items) },
+                            .nullable = nullable,
+                            .description = outer_desc,
+                        };
+                    }
+                    return .{
+                        .param_type = .string,
+                        .nullable = nullable,
+                        .description = outer_desc,
+                    };
                 } else {
                     return .{
                         .param_type = .string,
@@ -333,7 +498,39 @@ fn resolveSchema(
         }
     }
 
-    // 4. Handle string `enum` values (when effective type is "string" or omitted, including `["string", "null"]`).
+    // 4. Handle `const` literal values (emitting a single-value string enum for discriminated union tags).
+    if (obj.get("const")) |const_val| {
+        switch (const_val) {
+            .string => |s| {
+                const type_is_string_or_omitted = if (type_name) |t|
+                    std.mem.eql(u8, t, "string")
+                else
+                    true;
+                if (type_is_string_or_omitted) {
+                    const enum_slice = try arena.alloc([]const u8, 1);
+                    enum_slice[0] = try arena.dupe(u8, s);
+                    return .{
+                        .param_type = .{ .enumeration = enum_slice },
+                        .nullable = nullable,
+                        .description = outer_desc,
+                    };
+                }
+            },
+            .null => nullable = true,
+            .integer => if (type_name == null) {
+                type_name = "integer";
+            },
+            .float => if (type_name == null) {
+                type_name = "number";
+            },
+            .bool => if (type_name == null) {
+                type_name = "boolean";
+            },
+            else => {},
+        }
+    }
+
+    // 5. Handle string `enum` values (when effective type is "string" or omitted, including `["string", "null"]`).
     if (obj.get("enum")) |enum_val| {
         if (enum_val == .array) {
             const type_is_string_or_omitted = if (type_name) |t|
@@ -366,7 +563,7 @@ fn resolveSchema(
         }
     }
 
-    // 5. Infer object when "properties" is present even if "type" is omitted.
+    // 6. Infer object when "properties" is present even if "type" is omitted.
     if (type_name == null and obj.get("properties") != null) {
         type_name = "object";
     }
@@ -386,71 +583,8 @@ fn resolveSchema(
         };
     };
 
-    if (std.mem.eql(u8, effective_type, "string")) {
-        return .{ .param_type = .string, .nullable = nullable, .description = outer_desc };
-    } else if (std.mem.eql(u8, effective_type, "integer")) {
-        return .{ .param_type = .integer, .nullable = nullable, .description = outer_desc };
-    } else if (std.mem.eql(u8, effective_type, "number")) {
-        return .{ .param_type = .float, .nullable = nullable, .description = outer_desc };
-    } else if (std.mem.eql(u8, effective_type, "boolean")) {
-        return .{ .param_type = .boolean, .nullable = nullable, .description = outer_desc };
-    } else if (std.mem.eql(u8, effective_type, "array")) {
-        const item_ptr = try arena.create(llm.types.Tool.Param.Type);
-        if (obj.get("items")) |items_val| {
-            if (items_val == .object) {
-                const resolved_item = try resolveSchema(scratch, arena, root, items_val, active_refs, depth + 1, remaining_nodes);
-                item_ptr.* = resolved_item.param_type;
-            } else {
-                item_ptr.* = .string;
-            }
-        } else {
-            item_ptr.* = .string;
-        }
-        return .{
-            .param_type = .{ .array = item_ptr },
-            .nullable = nullable,
-            .description = outer_desc,
-        };
-    } else if (std.mem.eql(u8, effective_type, "object")) {
-        const props_val = obj.get("properties");
-        if (props_val != null and props_val.? == .object) {
-            const props_map = props_val.?.object;
-            const req_val = obj.get("required");
-
-            const params = try arena.alloc(llm.types.Tool.Param, props_map.count());
-            var it = props_map.iterator();
-            var idx: usize = 0;
-            while (it.next()) |entry| : (idx += 1) {
-                const prop_name = try arena.dupe(u8, entry.key_ptr.*);
-                const resolved_prop = try resolveSchema(scratch, arena, root, entry.value_ptr.*, active_refs, depth + 1, remaining_nodes);
-                const prop_desc = if (resolved_prop.description) |d| try arena.dupe(u8, d) else "";
-                const in_required = isNameInRequired(req_val, entry.key_ptr.*);
-
-                params[idx] = .{
-                    .name = prop_name,
-                    .description = prop_desc,
-                    .type = resolved_prop.param_type,
-                    .required = in_required and !resolved_prop.nullable,
-                };
-            }
-
-            return .{
-                .param_type = .{ .object = params },
-                .nullable = nullable,
-                .description = outer_desc,
-            };
-        }
-
-        // Freeform object (missing or non-object `properties`).
-        return .{
-            .param_type = .{ .object = &.{} },
-            .nullable = nullable,
-            .description = outer_desc,
-        };
-    }
-
     return .{
-        .param_type = .string,
+        .param_type = try resolveEffectiveType(scratch, arena, root, obj, effective_type, active_refs, depth, remaining_nodes),
         .nullable = nullable,
         .description = outer_desc,
     };
@@ -637,7 +771,7 @@ test "convertInputSchema handles $ref cycles and JSON pointer escaping without i
     try std.testing.expect(found_next);
 }
 
-test "convertInputSchema handles empty root inputSchema and oneOf multi-branch fallback" {
+test "convertInputSchema handles empty root inputSchema and nullable multi-branch oneOf" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -649,14 +783,17 @@ test "convertInputSchema handles empty root inputSchema and oneOf multi-branch f
         try std.testing.expectEqual(@as(usize, 0), tool.parameters.len);
     }
 
-    // oneOf with multiple non-null branches falls back to .string
+    // oneOf with multiple non-null branches + null preserves .any_of and marks required = false
     {
         const parsed = try std.json.parseFromSlice(std.json.Value, alloc,
-            \\{"type":"object","properties":{"val":{"oneOf":[{"type":"string"},{"type":"integer"},{"type":"null"}]}}}
+            \\{"type":"object","properties":{"val":{"oneOf":[{"type":"string"},{"type":"integer"},{"type":"null"}]}},"required":["val"]}
         , .{});
         const tool = try convertInputSchema(std.testing.allocator, alloc, "multi", "", parsed.value);
         try std.testing.expectEqual(@as(usize, 1), tool.parameters.len);
-        try std.testing.expect(tool.parameters[0].type == .string);
+        try std.testing.expect(tool.parameters[0].type == .any_of);
+        try std.testing.expectEqual(@as(usize, 2), tool.parameters[0].type.any_of.len);
+        try std.testing.expect(tool.parameters[0].type.any_of[0] == .string);
+        try std.testing.expect(tool.parameters[0].type.any_of[1] == .integer);
         try std.testing.expect(!tool.parameters[0].required);
     }
 }
@@ -750,5 +887,176 @@ test "convertInputSchema bounds recursion depth, $ref DAG expansion, and preserv
         const parsed = try std.json.parseFromSlice(std.json.Value, alloc, buf.items, .{});
         const tool = try convertInputSchema(std.testing.allocator, alloc, "dag", "", parsed.value);
         try std.testing.expectEqual(@as(usize, 1), tool.parameters.len);
+    }
+}
+
+test "convertInputSchema preserves discriminated unions, const literals, multi-type arrays, and nested flattening" {
+    const findParam = struct {
+        fn get(params: []const llm.types.Tool.Param, name: []const u8) ?llm.types.Tool.Param {
+            for (params) |p| {
+                if (std.mem.eql(u8, p.name, name)) return p;
+            }
+            return null;
+        }
+    }.get;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // 1. Full discriminated union + primitive anyOf + freeform extra (trivial-mcp test_unions shape)
+    {
+        const schema_json =
+            \\{
+            \\  "type": "object",
+            \\  "properties": {
+            \\    "identifier": {
+            \\      "anyOf": [
+            \\        { "type": "string" },
+            \\        { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991 }
+            \\      ],
+            \\      "description": "Identifier accepted as either a string or an integer."
+            \\    },
+            \\    "action": {
+            \\      "oneOf": [
+            \\        {
+            \\          "type": "object",
+            \\          "properties": {
+            \\            "kind": { "type": "string", "const": "ping" },
+            \\            "message": { "type": "string", "description": "Optional ping message." }
+            \\          },
+            \\          "required": ["kind"]
+            \\        },
+            \\        {
+            \\          "type": "object",
+            \\          "properties": {
+            \\            "kind": { "type": "string", "const": "math" },
+            \\            "op": { "type": "string", "enum": ["add", "multiply"], "description": "Arithmetic operation." },
+            \\            "operands": { "type": "array", "items": { "type": "number" }, "minItems": 1 }
+            \\          },
+            \\          "required": ["kind", "op", "operands"]
+            \\        },
+            \\        {
+            \\          "type": "object",
+            \\          "properties": {
+            \\            "kind": { "type": "string", "const": "range" },
+            \\            "start": { "type": "integer" },
+            \\            "end": { "type": "integer" },
+            \\            "inclusive": { "type": "boolean", "default": true }
+            \\          },
+            \\          "required": ["kind", "start", "end"]
+            \\        }
+            \\      ],
+            \\      "description": "Discriminated union selecting an operation."
+            \\    },
+            \\    "extra": {
+            \\      "type": "object",
+            \\      "propertyNames": { "type": "string" },
+            \\      "additionalProperties": {},
+            \\      "description": "Optional freeform JSON object."
+            \\    }
+            \\  },
+            \\  "required": ["identifier", "action"]
+            \\}
+        ;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, schema_json, .{});
+        const tool = try convertInputSchema(std.testing.allocator, alloc, "test_unions", "Union test", parsed.value);
+
+        const p_id = findParam(tool.parameters, "identifier").?;
+        try std.testing.expect(p_id.required);
+        try std.testing.expectEqualStrings("Identifier accepted as either a string or an integer.", p_id.description);
+        try std.testing.expect(p_id.type == .any_of);
+        try std.testing.expectEqual(@as(usize, 2), p_id.type.any_of.len);
+        try std.testing.expect(p_id.type.any_of[0] == .string);
+        try std.testing.expect(p_id.type.any_of[1] == .integer);
+
+        const p_action = findParam(tool.parameters, "action").?;
+        try std.testing.expect(p_action.required);
+        try std.testing.expect(p_action.type == .any_of);
+        try std.testing.expectEqual(@as(usize, 3), p_action.type.any_of.len);
+
+        const ping_obj = p_action.type.any_of[0].object;
+        const ping_kind = findParam(ping_obj, "kind").?;
+        try std.testing.expect(ping_kind.required);
+        try std.testing.expect(ping_kind.type == .enumeration);
+        try std.testing.expectEqual(@as(usize, 1), ping_kind.type.enumeration.len);
+        try std.testing.expectEqualStrings("ping", ping_kind.type.enumeration[0]);
+        const ping_msg = findParam(ping_obj, "message").?;
+        try std.testing.expect(!ping_msg.required);
+        try std.testing.expect(ping_msg.type == .string);
+
+        const math_obj = p_action.type.any_of[1].object;
+        const math_kind = findParam(math_obj, "kind").?;
+        try std.testing.expectEqualStrings("math", math_kind.type.enumeration[0]);
+        const math_operands = findParam(math_obj, "operands").?;
+        try std.testing.expect(math_operands.type == .array);
+        try std.testing.expect(math_operands.type.array.* == .float);
+
+        const range_obj = p_action.type.any_of[2].object;
+        const range_kind = findParam(range_obj, "kind").?;
+        try std.testing.expectEqualStrings("range", range_kind.type.enumeration[0]);
+        try std.testing.expect(!findParam(range_obj, "inclusive").?.required);
+
+        const p_extra = findParam(tool.parameters, "extra").?;
+        try std.testing.expect(!p_extra.required);
+        try std.testing.expect(p_extra.type == .object);
+        try std.testing.expectEqual(@as(usize, 0), p_extra.type.object.len);
+    }
+
+    // 2. Multi-type `type` array, nested `anyOf` flattening, sub-branch `nullable` propagation, and `const` edge cases
+    {
+        const schema_json =
+            \\{
+            \\  "$defs": {
+            \\    "OptStr": { "anyOf": [{ "type": "string" }, { "const": null }] },
+            \\    "IntOrBool": { "anyOf": [{ "type": "integer" }, { "type": "boolean" }] }
+            \\  },
+            \\  "type": "object",
+            \\  "properties": {
+            \\    "multi_type": { "type": ["string", "integer", "null"], "description": "Multi" },
+            \\    "nested_union": { "anyOf": [{ "$ref": "#/$defs/OptStr" }, { "$ref": "#/$defs/IntOrBool" }] },
+            \\    "const_null_opt": { "anyOf": [{ "type": "integer" }, { "const": null }] },
+            \\    "const_int": { "const": 42 },
+            \\    "const_str_no_type": { "const": "fixed" }
+            \\  },
+            \\  "required": ["multi_type", "nested_union", "const_null_opt", "const_int", "const_str_no_type"]
+            \\}
+        ;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, schema_json, .{});
+        const tool = try convertInputSchema(std.testing.allocator, alloc, "edge_unions", "", parsed.value);
+
+        const p_mt = findParam(tool.parameters, "multi_type").?;
+        try std.testing.expect(!p_mt.required);
+        try std.testing.expectEqualStrings("Multi", p_mt.description);
+        try std.testing.expect(p_mt.type == .any_of);
+        try std.testing.expectEqual(@as(usize, 2), p_mt.type.any_of.len);
+        try std.testing.expect(p_mt.type.any_of[0] == .string);
+        try std.testing.expect(p_mt.type.any_of[1] == .integer);
+
+        // Nested anyOf flattened to 3 variants [string, integer, boolean] and nullable propagated from OptStr
+        const p_nested = findParam(tool.parameters, "nested_union").?;
+        try std.testing.expect(!p_nested.required);
+        try std.testing.expect(p_nested.type == .any_of);
+        try std.testing.expectEqual(@as(usize, 3), p_nested.type.any_of.len);
+        try std.testing.expect(p_nested.type.any_of[0] == .string);
+        try std.testing.expect(p_nested.type.any_of[1] == .integer);
+        try std.testing.expect(p_nested.type.any_of[2] == .boolean);
+
+        // Single-branch Optional with `{ "const": null }` unwraps cleanly to .integer with required = false
+        const p_opt = findParam(tool.parameters, "const_null_opt").?;
+        try std.testing.expect(!p_opt.required);
+        try std.testing.expect(p_opt.type == .integer);
+
+        // Non-string `const` infers integer when `type` is omitted
+        const p_ci = findParam(tool.parameters, "const_int").?;
+        try std.testing.expect(p_ci.required);
+        try std.testing.expect(p_ci.type == .integer);
+
+        // String `const` without explicit `type` resolves to 1-element enumeration
+        const p_cs = findParam(tool.parameters, "const_str_no_type").?;
+        try std.testing.expect(p_cs.required);
+        try std.testing.expect(p_cs.type == .enumeration);
+        try std.testing.expectEqual(@as(usize, 1), p_cs.type.enumeration.len);
+        try std.testing.expectEqualStrings("fixed", p_cs.type.enumeration[0]);
     }
 }
