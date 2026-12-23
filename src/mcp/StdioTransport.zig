@@ -103,7 +103,10 @@ pub fn init(allocator: Allocator, io: Io, options: Options) InitError!*StdioTran
     self.stdin_writer = self.child.stdin.?.writerStreaming(io, &self.stdin_buf);
     self.stdout_reader = self.stdout_file.?.readerStreaming(io, &self.stdout_buf);
     self.json_writer = JsonRpcWriter.init(allocator, &self.stdin_writer.interface);
-    self.json_reader = JsonRpcReader.init(allocator, &self.stdout_reader.interface);
+    // MCP stdio transport is strictly newline-delimited JSON-RPC (no LSP Content-Length headers).
+    self.json_reader = JsonRpcReader.initWithOptions(allocator, &self.stdout_reader.interface, .{
+        .allow_headers = false,
+    });
 
     return self;
 }
@@ -141,6 +144,7 @@ pub fn receive(self: *StdioTransport, allocator: Allocator) Transport.Error!json
             return error.ReceiveFailed;
         },
         error.OutOfMemory => return error.OutOfMemory,
+        error.MessageTooLarge => return error.ReceiveFailed,
         else => return error.InvalidMessage,
     };
 }
@@ -470,4 +474,34 @@ test "StdioTransport close unblocks concurrent send on full pipe to SIGTERM-igno
     var status: if (builtin.link_libc) c_int else i32 = undefined;
     const rc = std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
     try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(rc));
+}
+
+test "StdioTransport rejects Content-Length headers and oversized lines" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Content-Length header framing is rejected as InvalidMessage (newline-only MCP stdio)
+    {
+        const transport = try StdioTransport.init(allocator, io, .{
+            .command = "sh",
+            .args = &.{ "-c", "printf 'Content-Length: 2\\r\\n\\r\\n{}'" },
+            .stderr = .ignore,
+        });
+        defer transport.deinit(io);
+        try std.testing.expectError(error.InvalidMessage, transport.receive(allocator));
+    }
+
+    // 2. Oversized line returns ReceiveFailed
+    {
+        const transport = try StdioTransport.init(allocator, io, .{
+            .command = "sh",
+            .args = &.{ "-c", "printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0123456789abcdef0123456789abcdef\"}\\n'" },
+            .stderr = .ignore,
+        });
+        defer transport.deinit(io);
+        transport.json_reader.options.max_message_bytes = 32;
+        try std.testing.expectError(error.ReceiveFailed, transport.receive(allocator));
+    }
 }

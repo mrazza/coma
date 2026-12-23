@@ -38,6 +38,9 @@ pub const Options = struct {
     naming_policy: NamingPolicy = .prefix_server,
     client_options: Client.Options = .{},
     reserved_names: []const []const u8 = &.{},
+    /// Optional out-pointer populated with the failing server's `spec.name` (borrowing from `servers`)
+    /// if initialization fails while connecting/initializing/listing that server.
+    failed_server_name: ?*?[]const u8 = null,
 };
 
 pub const InitError = error{
@@ -119,12 +122,18 @@ tool_ptrs: []const *const agent.Tool,
 const ConnectedServer = struct {
     name: []const u8,
     client: *Client,
-    listed: Client.ListedTools,
+    listed: ?Client.ListedTools,
+
+    fn toolDefs(self: *const ConnectedServer) []const protocol.McpToolDef {
+        return if (self.listed) |l| l.tools else &.{};
+    }
 };
 
 /// Spawns MCP servers, initializes connections, lists tools, converts schemas,
 /// and exposes all tools as `*const agent.Tool` entries.
 pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: Options) InitError!ToolSet {
+    if (options.failed_server_name) |out| out.* = null;
+
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
 
@@ -134,7 +143,7 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
 
     defer {
         for (connected.items) |*srv| {
-            srv.listed.deinit();
+            if (srv.listed) |*l| l.deinit();
         }
         connected.deinit(allocator);
     }
@@ -152,6 +161,8 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
     }
 
     for (servers) |spec| {
+        if (options.failed_server_name) |out| out.* = spec.name;
+
         const stdio = try StdioTransport.init(allocator, io, .{
             .command = spec.command,
             .args = spec.args,
@@ -173,17 +184,25 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
         };
 
         var init_res = try client.initialize();
+        const advertises_tools = switch (init_res.value.capabilities) {
+            .object => |obj| if (obj.get("tools")) |t| t == .object else false,
+            else => false,
+        };
         init_res.deinit();
 
-        var listed = try client.listTools(allocator);
-        errdefer listed.deinit();
+        var maybe_listed: ?Client.ListedTools = if (advertises_tools)
+            try client.listTools(allocator)
+        else
+            null;
+        errdefer if (maybe_listed) |*l| l.deinit();
 
         try connected.append(allocator, .{
             .name = spec.name,
             .client = client,
-            .listed = listed,
+            .listed = maybe_listed,
         });
     }
+    if (options.failed_server_name) |out| out.* = null;
 
     // Count sanitized raw names when using `.prefix_on_collision` so collisions
     // across servers or against `options.reserved_names` are detected before resolving.
@@ -197,7 +216,7 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
             gop.value_ptr.* += 1;
         }
         for (connected.items) |srv| {
-            for (srv.listed.tools) |tool_def| {
+            for (srv.toolDefs()) |tool_def| {
                 const sanitized_raw = try sanitizeToolName(arena.allocator(), tool_def.name);
                 const gop = try raw_counts.getOrPut(allocator, sanitized_raw);
                 if (!gop.found_existing) gop.value_ptr.* = 0;
@@ -219,7 +238,7 @@ pub fn init(allocator: Allocator, io: Io, servers: []const ServerSpec, options: 
     const arena_alloc = arena.allocator();
 
     for (connected.items) |srv| {
-        for (srv.listed.tools) |tool_def| {
+        for (srv.toolDefs()) |tool_def| {
             const resolved_name = switch (options.naming_policy) {
                 .prefix_server => try makePrefixedName(arena_alloc, srv.name, tool_def.name),
                 .raw => try sanitizeToolName(arena_alloc, tool_def.name),
@@ -698,5 +717,54 @@ test "formatCallToolResult handles all ContentBlock variants, structuredContent 
         });
         defer allocator.free(formatted);
         try std.testing.expectEqualStrings("MCP tool error: Unknown error", formatted);
+    }
+}
+
+test "ToolSet.init skips tools/list when server does not advertise capabilities.tools and reports failed_server_name" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Server advertising only resources (would fail with -32601 if tools/list were called)
+    {
+        const script =
+            \\while IFS= read -r line; do
+            \\  case "$line" in
+            \\    *'"method":"initialize"'*)
+            \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+            \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"resources":{}}}}\n' "$id"
+            \\      ;;
+            \\    *'"method":"tools/list"'*)
+            \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+            \\      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"
+            \\      ;;
+            \\  esac
+            \\done
+        ;
+        var failed_name: ?[]const u8 = null;
+        var ts = try ToolSet.init(allocator, io, &.{.{
+            .name = "resources_only",
+            .command = "sh",
+            .args = &.{ "-c", script },
+            .stderr = .ignore,
+        }}, .{ .failed_server_name = &failed_name });
+        defer ts.deinit();
+
+        try std.testing.expectEqual(@as(?[]const u8, null), failed_name);
+        try std.testing.expectEqual(@as(usize, 0), ts.tools().len);
+    }
+
+    // 2. Failing server populates failed_server_name
+    {
+        var failed_name: ?[]const u8 = null;
+        const res = ToolSet.init(allocator, io, &.{.{
+            .name = "broken_srv",
+            .command = "sh",
+            .args = &.{ "-c", "exit 1" },
+            .stderr = .ignore,
+        }}, .{ .failed_server_name = &failed_name });
+        try std.testing.expectError(error.TransportClosed, res);
+        try std.testing.expectEqualStrings("broken_srv", failed_name.?);
     }
 }
