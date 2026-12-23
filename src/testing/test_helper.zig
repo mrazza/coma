@@ -182,12 +182,27 @@ fn cmdIgnoreTerm(io: Io) !void {
     }
 }
 
+fn readLine(reader: *Io.Reader, line_buf: *Io.Writer.Allocating) !?[]const u8 {
+    line_buf.clearRetainingCapacity();
+    _ = reader.streamDelimiter(&line_buf.writer, '\n') catch |err| switch (err) {
+        error.EndOfStream => {
+            if (line_buf.written().len == 0) return null;
+            return std.mem.trimEnd(u8, line_buf.written(), "\r");
+        },
+        else => |e| return e,
+    };
+    reader.toss(1);
+    return std.mem.trimEnd(u8, line_buf.written(), "\r");
+}
+
 fn cmdStdioEcho(allocator: Allocator, io: Io, env_map: *const std.process.Environ.Map) !void {
     var stdin_buf: [4096]u8 = undefined;
     var reader = Io.File.stdin().readerStreaming(io, &stdin_buf);
 
-    const raw_line = try reader.interface.takeDelimiter('\n') orelse return;
-    const line = std.mem.trimEnd(u8, raw_line, "\r");
+    var line_buf = Io.Writer.Allocating.init(allocator);
+    defer line_buf.deinit();
+
+    const line = try readLine(&reader.interface, &line_buf) orelse return;
 
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
     defer parsed.deinit();
@@ -261,10 +276,13 @@ fn cmdMcpMock(
     var out_buf: [4096]u8 = undefined;
     var writer = Io.File.stdout().writerStreaming(io, &out_buf);
 
+    var line_buf = Io.Writer.Allocating.init(allocator);
+    defer line_buf.deinit();
+
     var line_arena = std.heap.ArenaAllocator.init(allocator);
     defer line_arena.deinit();
 
-    while (try reader.interface.takeDelimiter('\n')) |raw_line| {
+    while (try readLine(&reader.interface, &line_buf)) |raw_line| {
         defer _ = line_arena.reset(.retain_capacity);
         const arena = line_arena.allocator();
 
