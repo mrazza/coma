@@ -14,7 +14,6 @@ const shared_api = @import("shared_api.zig");
 const converter = @import("converter.zig");
 const JsonRpcReader = common.json_rpc.JsonRpcReader;
 const JsonRpcWriter = common.json_rpc.JsonRpcWriter;
-const ParsedMessage = common.json_rpc.ParsedMessage;
 const SessionStorage = @import("SessionStorage.zig");
 
 /// ACP server configuration.
@@ -88,7 +87,12 @@ pub fn run(self: *Server, acp_config: Config) !void {
     while (true) {
         try self.io.checkCancel();
 
-        const parsed_msg = json_rpc_reader.readMessage() catch |err| switch (err) {
+        var msg_arena = std.heap.ArenaAllocator.init(self.allocator);
+        var arena_transferred = false;
+        defer if (!arena_transferred) msg_arena.deinit();
+
+        const arena = msg_arena.allocator();
+        const message = json_rpc_reader.readMessage(arena) catch |err| switch (err) {
             error.EndOfStream => return,
             error.OutOfMemory => return error.OutOfMemory,
             error.ReadFailed => return error.ReadFailed,
@@ -110,25 +114,19 @@ pub fn run(self: *Server, acp_config: Config) !void {
             },
         };
 
-        const req = switch (parsed_msg.message) {
+        const req = switch (message) {
             .request => |r| r,
             // Per JSON-RPC 2.0 §4.1, notifications never receive a reply; unsolicited responses are ignored.
-            .notification, .response => {
-                parsed_msg.deinit();
-                continue;
-            },
+            .notification, .response => continue,
         };
 
         if (req.id == .null) {
-            parsed_msg.deinit();
             try self.sendError(&json_rpc_writer, .null, .invalid_request, "Missing request ID");
             continue;
         }
 
-        const arena = parsed_msg.parsed.arena.allocator();
         switch (client_api.RequestMethod.fromWire(req.method)) {
             .initialize => {
-                defer parsed_msg.deinit();
                 const params = (try parseRequestParams(client_api.InitializeRequest, arena, req.params)) orelse {
                     try self.sendError(&json_rpc_writer, req.id, .invalid_params, "Invalid initialize parameters");
                     continue;
@@ -136,7 +134,6 @@ pub fn run(self: *Server, acp_config: Config) !void {
                 try self.handleInitialize(&json_rpc_writer, req.id, params);
             },
             .session_new => {
-                defer parsed_msg.deinit();
                 const params = (try parseRequestParams(client_api.NewSessionRequest, arena, req.params)) orelse {
                     try self.sendError(&json_rpc_writer, req.id, .invalid_params, "Invalid session/new parameters");
                     continue;
@@ -144,17 +141,14 @@ pub fn run(self: *Server, acp_config: Config) !void {
                 try self.handleSessionNew(&json_rpc_writer, req.id, params, acp_config);
             },
             .session_prompt => {
-                var msg_transferred = false;
-                defer if (!msg_transferred) parsed_msg.deinit();
                 const params = (try parseRequestParams(client_api.PromptRequest, arena, req.params)) orelse {
                     try self.sendError(&json_rpc_writer, req.id, .invalid_params, "Invalid session/prompt parameters");
                     continue;
                 };
-                task_group.async(self.io, handleSessionPromptFireAndForget, .{ self, &json_rpc_writer, parsed_msg, req.id, params });
-                msg_transferred = true;
+                task_group.async(self.io, handleSessionPromptFireAndForget, .{ self, &json_rpc_writer, msg_arena, req.id, params });
+                arena_transferred = true;
             },
             .unknown => {
-                defer parsed_msg.deinit();
                 try self.sendError(&json_rpc_writer, req.id, .method_not_found, "Method not found");
             },
         }
@@ -395,15 +389,16 @@ fn handleSessionNew(self: *Server, writer: *JsonRpcWriter, id: shared_api.Reques
 
 /// Wrapper for `handleSessionPrompt` that allows it to be called from the main async loop.
 ///
-/// Takes ownership of `parsed_msg`, deinit-ing it upon completion.
+/// Takes ownership of `msg_arena`, deinit-ing it upon completion.
 fn handleSessionPromptFireAndForget(
     self: *const Server,
     writer: *JsonRpcWriter,
-    parsed_msg: ParsedMessage,
+    msg_arena: std.heap.ArenaAllocator,
     id: shared_api.RequestId,
     params: client_api.PromptRequest,
 ) Io.Cancelable!void {
-    defer parsed_msg.deinit();
+    var owned_arena = msg_arena;
+    defer owned_arena.deinit();
     self.handleSessionPrompt(writer, id, params) catch |err| {
         if (err == Io.Cancelable.Canceled) return Io.Cancelable.Canceled;
     };

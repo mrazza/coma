@@ -44,7 +44,7 @@ vtable: *const VTable,
 
 pub const VTable = struct {
     send: *const fn (self: *Transport, io: Io, payload: JsonPayload) Error!void,
-    receive: *const fn (self: *Transport, allocator: Allocator) Error!json_rpc.ParsedMessage,
+    receive: *const fn (self: *Transport, arena: Allocator) Error!json_rpc.IncomingMessage,
     close: *const fn (self: *Transport, io: Io) void,
     deinit: *const fn (self: *Transport, io: Io) void,
 };
@@ -107,11 +107,11 @@ pub fn sendError(
     return self.vtable.send(self, io, JsonPayload.init(&resp));
 }
 
-/// Receives and parses the next JSON-RPC 2.0 message using `allocator`.
+/// Receives and parses the next JSON-RPC 2.0 message into the caller-provided `arena`.
 /// Returns `error.TransportClosed` on clean EOF and `error.InvalidMessage` on malformed frames.
-/// The caller must release the returned `ParsedMessage` by calling `deinit()`.
-pub fn receive(self: *Transport, allocator: Allocator) Error!json_rpc.ParsedMessage {
-    return self.vtable.receive(self, allocator);
+/// All slices and `std.json.Value` nodes in the returned `IncomingMessage` live in `arena`.
+pub fn receive(self: *Transport, arena: Allocator) Error!json_rpc.IncomingMessage {
+    return self.vtable.receive(self, arena);
 }
 
 /// Idempotently closes the transport and unblocks any active `receive` call.

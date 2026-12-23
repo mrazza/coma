@@ -177,17 +177,6 @@ pub const ParseMessageError = error{
     InvalidMessage,
 };
 
-/// Owning handle returned by `JsonRpcReader.readMessage`, pairing the classified
-/// `IncomingMessage` with the `std.json.Parsed` arena backing all borrowed slices/values.
-pub const ParsedMessage = struct {
-    parsed: std.json.Parsed(std.json.Value),
-    message: IncomingMessage,
-
-    pub fn deinit(self: ParsedMessage) void {
-        self.parsed.deinit();
-    }
-};
-
 /// Classifies an incoming JSON-RPC 2.0 `std.json.Value` without performing heap allocations.
 pub fn parseIncomingMessage(value: std.json.Value) ParseMessageError!IncomingMessage {
     if (value != .object) return error.InvalidMessage;

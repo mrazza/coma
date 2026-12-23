@@ -142,10 +142,11 @@ pub fn send(self: *StdioTransport, io: Io, payload: Transport.JsonPayload) Trans
     };
 }
 
-/// Receives and parses a single JSON-RPC 2.0 message from the subprocess stdout pipe.
-pub fn receive(self: *StdioTransport, allocator: Allocator) Transport.Error!json_rpc.ParsedMessage {
+/// Receives and parses a single JSON-RPC 2.0 message from the subprocess stdout pipe
+/// into the caller-provided `arena`.
+pub fn receive(self: *StdioTransport, arena: Allocator) Transport.Error!json_rpc.IncomingMessage {
     self.stdout_reader.err = null;
-    return self.json_reader.readMessageAlloc(allocator) catch |err| switch (err) {
+    return self.json_reader.readMessage(arena) catch |err| switch (err) {
         error.EndOfStream => return error.TransportClosed,
         error.ReadFailed => {
             if (self.stdout_reader.err) |read_err| {
@@ -309,9 +310,9 @@ fn sendImpl(transport: *Transport, io: Io, payload: Transport.JsonPayload) Trans
     return self.send(io, payload);
 }
 
-fn receiveImpl(transport: *Transport, allocator: Allocator) Transport.Error!json_rpc.ParsedMessage {
+fn receiveImpl(transport: *Transport, arena: Allocator) Transport.Error!json_rpc.IncomingMessage {
     const self: *StdioTransport = @fieldParentPtr("transport", transport);
-    return self.receive(allocator);
+    return self.receive(arena);
 }
 
 fn closeImpl(transport: *Transport, io: Io) void {
@@ -379,15 +380,18 @@ test "StdioTransport env inheritance, overrides, cwd, and clean EOF shutdown" {
     const EchoParams = struct { hello: []const u8 };
     try transport.asTransport().sendRequest(io, .{ .integer = 1 }, @as([]const u8, "echo"), EchoParams{ .hello = "world" });
 
+    var recv_arena = std.heap.ArenaAllocator.init(allocator);
+    defer recv_arena.deinit();
+
     // First line is non-JSON -> InvalidMessage without closing transport
-    try std.testing.expectError(error.InvalidMessage, transport.receive(allocator));
+    try std.testing.expectError(error.InvalidMessage, transport.receive(recv_arena.allocator()));
+    _ = recv_arena.reset(.retain_capacity);
 
-    const reply = try transport.receive(allocator);
-    defer reply.deinit();
+    const reply = try transport.receive(recv_arena.allocator());
 
-    try std.testing.expect(reply.message == .response);
-    try std.testing.expect(reply.message.response.id.eql(.{ .integer = 1 }));
-    const res_obj = reply.message.response.payload.result.object;
+    try std.testing.expect(reply == .response);
+    try std.testing.expect(reply.response.id.eql(.{ .integer = 1 }));
+    const res_obj = reply.response.payload.result.object;
 
     try std.testing.expectEqualStrings("from_base", res_obj.get("base").?.string);
     try std.testing.expectEqualStrings("new", res_obj.get("ovr").?.string);
@@ -397,7 +401,7 @@ test "StdioTransport env inheritance, overrides, cwd, and clean EOF shutdown" {
     try std.testing.expectEqualStrings("world", echo_obj.get("params").?.object.get("hello").?.string);
 
     // Clean EOF after child exits
-    try std.testing.expectError(error.TransportClosed, transport.receive(allocator));
+    try std.testing.expectError(error.TransportClosed, transport.receive(recv_arena.allocator()));
 }
 
 test "StdioTransport forced kill on hung subprocess leaves no leaked child or memory" {
@@ -529,8 +533,11 @@ test "StdioTransport send returns TransportClosed after subprocess exits" {
     });
     defer transport.deinit(io);
 
+    var recv_arena = std.heap.ArenaAllocator.init(allocator);
+    defer recv_arena.deinit();
+
     // Wait for stdout EOF to guarantee the subprocess has exited and closed its stdin read end.
-    try std.testing.expectError(error.TransportClosed, transport.receive(allocator));
+    try std.testing.expectError(error.TransportClosed, transport.receive(recv_arena.allocator()));
 
     const PingParams = struct { msg: []const u8 };
     try std.testing.expectError(

@@ -72,41 +72,31 @@ pub fn readRawMessageAlloc(self: *JsonRpcReader, allocator: Allocator) ![]u8 {
     return allocator.dupe(u8, try self.readRawMessageInternal());
 }
 
-/// Reads the next JSON-RPC message from the stream and parses it as an ObjectType.
+/// Reads the next JSON-RPC message from the stream and parses it as `ObjectType`
+/// into the caller-provided `arena`.
 ///
-/// The returned `Parsed(ObjectType)` must be deinitialized when no longer needed by calling `deinit()`.
+/// All allocations in the returned value live in `arena` and are released when
+/// the caller frees or resets `arena`.
 /// Note: returning `error.MessageTooLarge` leaves stream framing unaligned; callers must abort
 /// or close the stream.
-pub fn readJsonObject(self: *JsonRpcReader, ObjectType: type) !std.json.Parsed(ObjectType) {
+pub fn readJsonObject(self: *JsonRpcReader, arena: Allocator, ObjectType: type) !ObjectType {
     const raw = try self.readRawMessageInternal();
-    return try std.json.parseFromSlice(ObjectType, self.allocator, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    return try std.json.parseFromSliceLeaky(ObjectType, arena, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
 }
 
-/// Reads the next JSON-RPC message from the stream, parses its JSON syntax into `self.allocator`,
+/// Reads the next JSON-RPC message from the stream, parses its JSON syntax into `arena`,
 /// validates the `"jsonrpc": "2.0"` envelope, and classifies it into an `IncomingMessage`.
 ///
 /// Syntax errors return `std.json.ParseError`, while invalid envelopes return
 /// `types.ParseMessageError` (`InvalidJsonRpcVersion` or `InvalidMessage`).
+/// All slices and `std.json.Value` nodes in the returned `IncomingMessage` live in `arena`
+/// and remain valid until the caller frees or resets `arena`.
 /// Note: returning `error.MessageTooLarge` leaves stream framing unaligned; callers must abort
 /// or close the stream.
-/// The caller must release the returned `ParsedMessage` by calling `deinit()`.
-pub fn readMessage(self: *JsonRpcReader) !types.ParsedMessage {
-    return self.readMessageAlloc(self.allocator);
-}
-
-/// Same as `readMessage`, allocating the parsed JSON value tree using `allocator`.
-/// Note: returning `error.MessageTooLarge` leaves stream framing unaligned; callers must abort
-/// or close the stream.
-pub fn readMessageAlloc(self: *JsonRpcReader, allocator: Allocator) !types.ParsedMessage {
+pub fn readMessage(self: *JsonRpcReader, arena: Allocator) !types.IncomingMessage {
     const raw = try self.readRawMessageInternal();
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .allocate = .alloc_always });
-    errdefer parsed.deinit();
-
-    const message = try types.parseIncomingMessage(parsed.value);
-    return .{
-        .parsed = parsed,
-        .message = message,
-    };
+    const json_val = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{ .allocate = .alloc_always });
+    return try types.parseIncomingMessage(json_val);
 }
 
 fn streamLine(self: *JsonRpcReader) ![]const u8 {
@@ -194,17 +184,14 @@ test readJsonObject {
         ;
 
         const allocator = std.testing.allocator;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
         var r = std.Io.Reader.fixed(input);
         var reader: JsonRpcReader = .init(allocator, &r);
         defer reader.deinit();
 
-        const json_msg1 = try reader.readJsonObject(TestObject);
-        defer json_msg1.deinit();
-        const msg1 = json_msg1.value;
-
-        const json_msg2 = try reader.readJsonObject(TestObject);
-        defer json_msg2.deinit();
-        const msg2 = json_msg2.value;
+        const msg1 = try reader.readJsonObject(arena.allocator(), TestObject);
+        const msg2 = try reader.readJsonObject(arena.allocator(), TestObject);
 
         try std.testing.expectEqualStrings("2.0", msg1.jsonrpc);
         try std.testing.expectEqualStrings("initialize", msg1.method);
@@ -216,7 +203,7 @@ test readJsonObject {
         try std.testing.expectEqual(2, msg2.id);
         try std.testing.expectEqualStrings("2.0", msg2.params.version);
 
-        try std.testing.expectError(error.EndOfStream, reader.readJsonObject(TestObject));
+        try std.testing.expectError(error.EndOfStream, reader.readJsonObject(arena.allocator(), TestObject));
     }
 
     // test reading messages with headers
@@ -230,17 +217,14 @@ test readJsonObject {
         ;
 
         const allocator = std.testing.allocator;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
         var r = std.Io.Reader.fixed(input);
         var reader: JsonRpcReader = .init(allocator, &r);
         defer reader.deinit();
 
-        const json_msg1 = try reader.readJsonObject(TestObject);
-        defer json_msg1.deinit();
-        const msg1 = json_msg1.value;
-
-        const json_msg2 = try reader.readJsonObject(TestObject);
-        defer json_msg2.deinit();
-        const msg2 = json_msg2.value;
+        const msg1 = try reader.readJsonObject(arena.allocator(), TestObject);
+        const msg2 = try reader.readJsonObject(arena.allocator(), TestObject);
 
         try std.testing.expectEqualStrings("2.0", msg1.jsonrpc);
         try std.testing.expectEqualStrings("initialize", msg1.method);
@@ -252,7 +236,7 @@ test readJsonObject {
         try std.testing.expectEqual(2, msg2.id);
         try std.testing.expectEqualStrings("2.0", msg2.params.version);
 
-        try std.testing.expectError(error.EndOfStream, reader.readJsonObject(TestObject));
+        try std.testing.expectError(error.EndOfStream, reader.readJsonObject(arena.allocator(), TestObject));
     }
 }
 
@@ -414,43 +398,49 @@ test "readMessage classifies valid messages and distinguishes syntax vs envelope
     var reader: JsonRpcReader = .init(allocator, &r);
     defer reader.deinit();
 
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
     // 1. Valid request
     {
-        const parsed_msg = try reader.readMessage();
-        defer parsed_msg.deinit();
-        try std.testing.expect(parsed_msg.message == .request);
-        try std.testing.expect(parsed_msg.message.request.id.eql(.{ .integer = 1 }));
-        try std.testing.expectEqualStrings("initialize", parsed_msg.message.request.method);
+        defer _ = arena.reset(.retain_capacity);
+        const msg = try reader.readMessage(arena.allocator());
+        try std.testing.expect(msg == .request);
+        try std.testing.expect(msg.request.id.eql(.{ .integer = 1 }));
+        try std.testing.expectEqualStrings("initialize", msg.request.method);
     }
 
     // 2. Valid notification
     {
-        const parsed_msg = try reader.readMessage();
-        defer parsed_msg.deinit();
-        try std.testing.expect(parsed_msg.message == .notification);
-        try std.testing.expectEqualStrings("session/cancel", parsed_msg.message.notification.method);
+        defer _ = arena.reset(.retain_capacity);
+        const msg = try reader.readMessage(arena.allocator());
+        try std.testing.expect(msg == .notification);
+        try std.testing.expectEqualStrings("session/cancel", msg.notification.method);
     }
 
     // 3. Malformed JSON syntax
-    try std.testing.expectError(error.SyntaxError, reader.readMessage());
+    try std.testing.expectError(error.SyntaxError, reader.readMessage(arena.allocator()));
+    _ = arena.reset(.retain_capacity);
 
     // 4. Wrong jsonrpc version
-    try std.testing.expectError(error.InvalidJsonRpcVersion, reader.readMessage());
+    try std.testing.expectError(error.InvalidJsonRpcVersion, reader.readMessage(arena.allocator()));
+    _ = arena.reset(.retain_capacity);
 
     // 5. Invalid envelope structure
-    try std.testing.expectError(error.InvalidMessage, reader.readMessage());
+    try std.testing.expectError(error.InvalidMessage, reader.readMessage(arena.allocator()));
+    _ = arena.reset(.retain_capacity);
 
     // 6. Recovery on subsequent valid response
     {
-        const parsed_msg = try reader.readMessage();
-        defer parsed_msg.deinit();
-        try std.testing.expect(parsed_msg.message == .response);
-        try std.testing.expect(parsed_msg.message.response.id.eql(.{ .integer = 4 }));
-        try std.testing.expect(parsed_msg.message.response.payload == .result);
+        defer _ = arena.reset(.retain_capacity);
+        const msg = try reader.readMessage(arena.allocator());
+        try std.testing.expect(msg == .response);
+        try std.testing.expect(msg.response.id.eql(.{ .integer = 4 }));
+        try std.testing.expect(msg.response.payload == .result);
     }
 
     // 7. EOF
-    try std.testing.expectError(error.EndOfStream, reader.readMessage());
+    try std.testing.expectError(error.EndOfStream, reader.readMessage(arena.allocator()));
 }
 
 test "readMessageAlloc with distinct allocator, CRLF headers, size limit, and allow_headers=false" {
