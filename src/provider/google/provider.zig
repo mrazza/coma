@@ -1639,3 +1639,182 @@ test "Gemini OOM cleanup across listModels, executeStep, and executeStepStreamin
         }
     }
 }
+
+test "Gemini independent scratch vs arena OOM cleanup" {
+    const base_alloc = std.testing.allocator;
+    const models_json = "{\"models\":[{\"name\":\"models/g\",\"version\":\"1.0\",\"displayName\":\"G\",\"description\":\"d\",\"inputTokenLimit\":1,\"outputTokenLimit\":1}]}";
+    const step_json = "{\"id\":\"i_1\",\"steps\":[{\"type\":\"thought\",\"summary\":[{\"type\":\"text\",\"text\":\"thinking\"}]},{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]},{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"f\",\"arguments\":{\"a\":1,\"b\":\"two\"}}]}";
+    const stream_body =
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"i_s\"}}\n" ++
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n" ++
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"type\":\"text\",\"text\":\"hmm\"}}}\n" ++
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}\n" ++
+        "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"hello\"}}\n" ++
+        "data: {\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"f\",\"arguments\":{}}}\n" ++
+        "data: {\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"a\\\":1}\"}}\n" ++
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i_s\"}}\n";
+
+    // 1. Arena-only OOM for listModels (self.allocator is base_alloc).
+    {
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            const mock_client = testing.MockHttpClient{
+                .allocator = base_alloc,
+                .expectations = &.{.{
+                    .expected_scheme = "https",
+                    .expected_host = "generativelanguage.googleapis.com",
+                    .expected_path = "/v1beta/models",
+                    .expected_query = "key=K",
+                    .expected_method = .GET,
+                    .expected_payload = null,
+                    .response_status = .ok,
+                    .response_body = models_json,
+                }},
+            };
+            var prov = try MakeProvider(testing.MockHttpClient).init(base_alloc, mock_client, "K");
+            defer prov.deinit();
+
+            var backing_arena = std.heap.ArenaAllocator.init(base_alloc);
+            defer backing_arena.deinit();
+            var failing_arena = std.testing.FailingAllocator.init(backing_arena.allocator(), .{ .fail_index = fail_idx });
+
+            _ = prov.provider().listModels(failing_arena.allocator()) catch |err| {
+                try std.testing.expect(failing_arena.has_induced_failure);
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            break;
+        }
+    }
+
+    // 2. Arena-only OOM for executeStep (self.allocator is base_alloc; StepContinuation must not leak).
+    {
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            const mock_client = testing.MockHttpClient{
+                .allocator = base_alloc,
+                .expectations = &.{.{
+                    .expected_scheme = "https",
+                    .expected_host = "generativelanguage.googleapis.com",
+                    .expected_path = "/v1beta/interactions",
+                    .expected_query = "key=K",
+                    .expected_method = .POST,
+                    .expected_payload = "{\"model\":\"m\",\"input\":[],\"generation_config\":{\"thinking_summaries\":\"auto\"},\"tools\":[],\"stream\":false}",
+                    .response_status = .ok,
+                    .response_body = step_json,
+                }},
+            };
+            var prov = try MakeProvider(testing.MockHttpClient).init(base_alloc, mock_client, "K");
+            defer prov.deinit();
+
+            var backing_arena = std.heap.ArenaAllocator.init(base_alloc);
+            defer backing_arena.deinit();
+            var failing_arena = std.testing.FailingAllocator.init(backing_arena.allocator(), .{ .fail_index = fail_idx });
+
+            const outcome = prov.provider().executeStep(
+                failing_arena.allocator(),
+                .{ .model = .{ .id = "m", .display_name = "M" } },
+                &.{},
+                null,
+            ) catch |err| {
+                try std.testing.expect(failing_arena.has_induced_failure);
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            outcome.continuation.deinit();
+            break;
+        }
+    }
+
+    // 3. Arena-only OOM for executeStepStreaming (step_accumulators and StepContinuation on base_alloc must not leak).
+    {
+        const NoopCb = struct {
+            fn cb(_: ?*anyopaque, _: llm.types.StreamingChunk) void {}
+        };
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            const mock_client = testing.MockHttpClient{
+                .allocator = base_alloc,
+                .expectations = &.{.{
+                    .expected_scheme = "https",
+                    .expected_host = "generativelanguage.googleapis.com",
+                    .expected_path = "/v1beta/interactions",
+                    .expected_query = "key=K",
+                    .expected_method = .POST,
+                    .expected_payload = "{\"model\":\"m\",\"input\":[],\"system_instruction\":null,\"previous_interaction_id\":null,\"generation_config\":{\"thinking_summaries\":\"auto\"},\"tools\":[],\"stream\":true}",
+                    .response_status = .ok,
+                    .response_body = stream_body,
+                }},
+            };
+            var prov = try MakeProvider(testing.MockHttpClient).init(base_alloc, mock_client, "K");
+            defer prov.deinit();
+
+            var backing_arena = std.heap.ArenaAllocator.init(base_alloc);
+            defer backing_arena.deinit();
+            var failing_arena = std.testing.FailingAllocator.init(backing_arena.allocator(), .{ .fail_index = fail_idx });
+
+            const outcome = prov.provider().executeStepStreaming(
+                failing_arena.allocator(),
+                .{ .model = .{ .id = "m", .display_name = "M" } },
+                &.{},
+                null,
+                NoopCb.cb,
+                null,
+            ) catch |err| {
+                try std.testing.expect(failing_arena.has_induced_failure);
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            outcome.continuation.deinit();
+            break;
+        }
+    }
+
+    // 4. Scratch-only OOM for executeStepStreaming (arena is non-failing base_alloc).
+    {
+        const NoopCb = struct {
+            fn cb(_: ?*anyopaque, _: llm.types.StreamingChunk) void {}
+        };
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_idx });
+            const scratch = failing.allocator();
+            const mock_client = testing.MockHttpClient{
+                .allocator = scratch,
+                .expectations = &.{.{
+                    .expected_scheme = "https",
+                    .expected_host = "generativelanguage.googleapis.com",
+                    .expected_path = "/v1beta/interactions",
+                    .expected_query = "key=K",
+                    .expected_method = .POST,
+                    .expected_payload = "{\"model\":\"m\",\"input\":[],\"system_instruction\":null,\"previous_interaction_id\":null,\"generation_config\":{\"thinking_summaries\":\"auto\"},\"tools\":[],\"stream\":true}",
+                    .response_status = .ok,
+                    .response_body = stream_body,
+                }},
+            };
+            var prov = MakeProvider(testing.MockHttpClient).init(scratch, mock_client, "K") catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            defer prov.deinit();
+
+            var arena = std.heap.ArenaAllocator.init(base_alloc);
+            defer arena.deinit();
+
+            const outcome = prov.provider().executeStepStreaming(
+                arena.allocator(),
+                .{ .model = .{ .id = "m", .display_name = "M" } },
+                &.{},
+                null,
+                NoopCb.cb,
+                null,
+            ) catch |err| {
+                try std.testing.expect(failing.has_induced_failure);
+                try std.testing.expect(err == error.OutOfMemory or err == error.HttpRequestFailed or err == error.BadResponse);
+                continue;
+            };
+            outcome.continuation.deinit();
+            break;
+        }
+    }
+}

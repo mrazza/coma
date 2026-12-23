@@ -443,7 +443,7 @@ test "readMessage classifies valid messages and distinguishes syntax vs envelope
     try std.testing.expectError(error.EndOfStream, reader.readMessage(arena.allocator()));
 }
 
-test "readMessageAlloc with distinct allocator, CRLF headers, size limit, and allow_headers=false" {
+test "readMessage with distinct allocator, CRLF headers, size limit, and allow_headers=false" {
     const allocator = std.testing.allocator;
 
     // 1. Distinct allocator + CRLF + tab whitespace + extra Content-Type header
@@ -460,11 +460,12 @@ test "readMessageAlloc with distinct allocator, CRLF headers, size limit, and al
         var reader: JsonRpcReader = .init(reader_fba.allocator(), &r);
         defer reader.deinit();
 
-        const parsed_msg = try reader.readMessageAlloc(allocator);
-        defer parsed_msg.deinit();
-        try std.testing.expect(parsed_msg.message == .request);
-        try std.testing.expect(parsed_msg.message.request.id.eql(.{ .integer = 1 }));
-        try std.testing.expectEqualStrings("initialize", parsed_msg.message.request.method);
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const msg = try reader.readMessage(arena.allocator());
+        try std.testing.expect(msg == .request);
+        try std.testing.expect(msg.request.id.eql(.{ .integer = 1 }));
+        try std.testing.expectEqualStrings("initialize", msg.request.method);
     }
 
     // 2. max_message_bytes rejects oversized lines and Content-Length bodies
@@ -473,14 +474,18 @@ test "readMessageAlloc with distinct allocator, CRLF headers, size limit, and al
         var r = std.Io.Reader.fixed(oversized_line);
         var reader: JsonRpcReader = .initWithOptions(allocator, &r, .{ .max_message_bytes = 16 });
         defer reader.deinit();
-        try std.testing.expectError(error.MessageTooLarge, reader.readMessage());
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        try std.testing.expectError(error.MessageTooLarge, reader.readMessage(arena.allocator()));
     }
     {
         const oversized_header = "Content-Length: 100\r\n\r\n{}";
         var r = std.Io.Reader.fixed(oversized_header);
         var reader: JsonRpcReader = .initWithOptions(allocator, &r, .{ .max_message_bytes = 32 });
         defer reader.deinit();
-        try std.testing.expectError(error.MessageTooLarge, reader.readMessage());
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        try std.testing.expectError(error.MessageTooLarge, reader.readMessage(arena.allocator()));
     }
 
     // 3. allow_headers = false treats Content-Length as a raw line (syntax error)
@@ -489,7 +494,9 @@ test "readMessageAlloc with distinct allocator, CRLF headers, size limit, and al
         var r = std.Io.Reader.fixed(framed);
         var reader: JsonRpcReader = .initWithOptions(allocator, &r, .{ .allow_headers = false });
         defer reader.deinit();
-        try std.testing.expectError(error.SyntaxError, reader.readMessage());
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        try std.testing.expectError(error.SyntaxError, reader.readMessage(arena.allocator()));
     }
 
     // 4. Buffer OOM maps to error.OutOfMemory (not error.WriteFailed)
@@ -498,7 +505,69 @@ test "readMessageAlloc with distinct allocator, CRLF headers, size limit, and al
         var r = std.Io.Reader.fixed(input);
         var reader: JsonRpcReader = .init(std.testing.failing_allocator, &r);
         defer reader.deinit();
-        try std.testing.expectError(error.OutOfMemory, reader.readMessage());
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        try std.testing.expectError(error.OutOfMemory, reader.readMessage(arena.allocator()));
+    }
+}
+
+test "readMessage OOM cleanup across scratch and caller arena" {
+    const base_alloc = std.testing.allocator;
+    const input =
+        \\Content-Length: 77
+        \\
+        \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}
+        \\{"jsonrpc":"2.0","id":4,"result":{"ok":true}}
+    ;
+
+    // 1. Scratch (reader.allocator) OOM sweep while caller arena uses base_alloc.
+    {
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_idx });
+            var r = std.Io.Reader.fixed(input);
+            var reader: JsonRpcReader = .init(failing.allocator(), &r);
+            defer reader.deinit();
+
+            var arena = std.heap.ArenaAllocator.init(base_alloc);
+            defer arena.deinit();
+
+            var ok = true;
+            for (0..3) |_| {
+                _ = reader.readMessage(arena.allocator()) catch |err| {
+                    try std.testing.expect(failing.has_induced_failure);
+                    try std.testing.expectEqual(error.OutOfMemory, err);
+                    ok = false;
+                    break;
+                };
+            }
+            if (ok) break;
+        }
+    }
+
+    // 2. Caller arena OOM sweep (every individual arena allocation tested) while scratch uses base_alloc.
+    {
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var r = std.Io.Reader.fixed(input);
+            var reader: JsonRpcReader = .init(base_alloc, &r);
+            defer reader.deinit();
+
+            var backing_arena = std.heap.ArenaAllocator.init(base_alloc);
+            defer backing_arena.deinit();
+            var failing_arena = std.testing.FailingAllocator.init(backing_arena.allocator(), .{ .fail_index = fail_idx });
+
+            var ok = true;
+            for (0..3) |_| {
+                _ = reader.readMessage(failing_arena.allocator()) catch |err| {
+                    try std.testing.expect(failing_arena.has_induced_failure);
+                    try std.testing.expectEqual(error.OutOfMemory, err);
+                    ok = false;
+                    break;
+                };
+            }
+            if (ok) break;
+        }
     }
 
     // 5. Header count and cumulative header byte caps reject excessive headers

@@ -893,6 +893,7 @@ test "Client readerLoop OOM during parseFromSlice fails pending calls immediatel
     try std.testing.expect(elapsed_ms < 5_000);
 }
 
+<<<<<<< HEAD
 test "Client listTools rejects length-2 cursor cycle, enforces page cap, and rejects deeply nested inputSchema" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -1010,5 +1011,94 @@ test "Client listTools rejects length-2 cursor cycle, enforces page cap, and rej
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         try std.testing.expectError(error.InvalidResponse, client.listTools(arena.allocator()));
+    }
+}
+
+test "Client initialize and callTool OOM cleanup across ok and rpc_error" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ReplyMode = enum { init_ok, call_ok, call_rpc_error };
+
+    const ServerTask = struct {
+        fn run(m: *MockTransport, task_io: Io, alloc: Allocator, mode: ReplyMode) void {
+            const req = m.popSentWait(task_io) catch return;
+            defer alloc.free(req);
+            const parsed = std.json.parseFromSlice(std.json.Value, alloc, req, .{}) catch return;
+            defer parsed.deinit();
+            const id = parsed.value.object.get("id").?.integer;
+
+            const reply = switch (mode) {
+                .init_ok => std.fmt.allocPrint(alloc,
+                    \\{{"jsonrpc":"2.0","id":{d},"result":{{"protocolVersion":"2025-06-18","capabilities":{{"tools":{{"listChanged":true}}}},"serverInfo":{{"name":"srv","version":"1.0"}}}}}}
+                , .{id}),
+                .call_ok => std.fmt.allocPrint(alloc,
+                    \\{{"jsonrpc":"2.0","id":{d},"result":{{"content":[{{"type":"text","text":"hello"}},{{"type":"image","data":"AAAA","mimeType":"image/png"}}],"structuredContent":{{"nested":{{"k":"v"}}}},"isError":false}}}}
+                , .{id}),
+                .call_rpc_error => std.fmt.allocPrint(alloc,
+                    \\{{"jsonrpc":"2.0","id":{d},"error":{{"code":-32602,"message":"bad tool arguments"}}}}
+                , .{id}),
+            } catch return;
+            defer alloc.free(reply);
+            m.pushIncoming(task_io, reply) catch return;
+
+            // Consume notifications/initialized sent after successful initialize
+            if (mode == .init_ok) {
+                if (m.popSentWait(task_io)) |notif| {
+                    alloc.free(notif);
+                } else |_| {}
+            }
+        }
+    };
+
+    inline for (.{ ReplyMode.init_ok, ReplyMode.call_ok, ReplyMode.call_rpc_error }) |mode| {
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var mock = MockTransport.init(allocator, io);
+            defer mock.transport.deinit(io);
+
+            const client = try Client.init(allocator, io, &mock.transport, .{});
+            defer client.deinit();
+
+            var server_fut = try io.concurrent(ServerTask.run, .{ &mock, io, allocator, mode });
+            defer {
+                mock.transport.close(io);
+                server_fut.await(io);
+            }
+
+            var backing_arena = std.heap.ArenaAllocator.init(allocator);
+            defer backing_arena.deinit();
+            var failing_arena = std.testing.FailingAllocator.init(backing_arena.allocator(), .{ .fail_index = fail_idx });
+
+            switch (mode) {
+                .init_ok => {
+                    const res = client.initialize(failing_arena.allocator()) catch |err| {
+                        try std.testing.expect(failing_arena.has_induced_failure);
+                        try std.testing.expectEqual(error.OutOfMemory, err);
+                        continue;
+                    };
+                    try std.testing.expectEqualStrings("srv", res.serverInfo.?.name);
+                },
+                .call_ok => {
+                    const outcome = client.callTool(failing_arena.allocator(), "echo", .{ .object = .empty }) catch |err| {
+                        try std.testing.expect(failing_arena.has_induced_failure);
+                        try std.testing.expectEqual(error.OutOfMemory, err);
+                        continue;
+                    };
+                    try std.testing.expectEqual(@as(usize, 2), outcome.ok.content.len);
+                    try std.testing.expectEqualStrings("hello", outcome.ok.content[0].text.text);
+                },
+                .call_rpc_error => {
+                    const outcome = client.callTool(failing_arena.allocator(), "echo", .{ .object = .empty }) catch |err| {
+                        try std.testing.expect(failing_arena.has_induced_failure);
+                        try std.testing.expectEqual(error.OutOfMemory, err);
+                        continue;
+                    };
+                    try std.testing.expectEqual(@as(i64, -32602), outcome.rpc_error.code);
+                    try std.testing.expectEqualStrings("bad tool arguments", outcome.rpc_error.message);
+                },
+            }
+            break;
+        }
     }
 }

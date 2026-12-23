@@ -1825,3 +1825,127 @@ test "Server filters host secrets from MCP base environment and reports failing 
         try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, "failing_srv") != null);
     }
 }
+
+test "Server OOM cleanup for msg_arena and handleSessionPrompt" {
+    const testing = @import("testing");
+    const base_alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, base_alloc);
+    defer base_alloc.free(tmp_path);
+
+    // 1. Server.run OOM sweep (non-transferred msg_arena + JsonRpcReader scratch).
+    {
+        const input = try std.fmt.allocPrint(
+            base_alloc,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":1}}}}\n" ++
+                "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[]}}}}\n",
+            .{std.json.fmt(tmp_path, .{})},
+        );
+        defer base_alloc.free(input);
+
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_idx });
+            const alloc = failing.allocator();
+
+            var mock_provider = testing.MockProvider{};
+            defer mock_provider.deinit();
+
+            var reader_buf = std.Io.Reader.fixed(input);
+            var out_buf = std.Io.Writer.Allocating.init(base_alloc);
+            defer out_buf.deinit();
+
+            var server = Server.init(alloc, io, &reader_buf, &out_buf.writer);
+            defer server.deinit();
+
+            server.run(.{
+                .provider = mock_provider.provider(),
+                .default_session_config = .{
+                    .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+                },
+            }) catch |err| {
+                try std.testing.expect(failing.has_induced_failure);
+                try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+                continue;
+            };
+            if (!failing.has_induced_failure) {
+                try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "\"sessionId\":\"session_0\"") != null);
+                break;
+            }
+        }
+    }
+
+    // 2. handleSessionPrompt turn_arena OOM sweep while Server.allocator is base_alloc.
+    {
+        const tool = agent.Tool.fromFn(.{
+            .name = "noop",
+            .description = "Noop tool",
+            .parameters = &.{},
+        }, struct {
+            fn run(alloc: Allocator) ![]const u8 {
+                return alloc.dupe(u8, "ok");
+            }
+        }.run);
+
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var mock_provider = testing.MockProvider{};
+            defer mock_provider.deinit();
+
+            const tool_calls = [_]llm.types.ToolCall{
+                .{ .id = "tc-1", .name = "noop", .arguments = &.{} },
+            };
+            const outcomes = [_](llm.Provider.ProviderError!llm.types.StepOutcome){
+                .{ .result = .{ .tool_calls = &tool_calls }, .continuation = testing.MockProvider.stepContinuation() },
+                .{ .result = .{ .model_output = &.{.{ .text = "done" }} }, .continuation = testing.MockProvider.stepContinuation() },
+            };
+            mock_provider.execute_step_results = &outcomes;
+
+            var reader_buf = std.Io.Reader.fixed("");
+            var out_buf = std.Io.Writer.Allocating.init(base_alloc);
+            defer out_buf.deinit();
+
+            var server = Server.init(base_alloc, io, &reader_buf, &out_buf.writer);
+            defer server.deinit();
+
+            const session_state = try server.sessions.createSession(.{
+                base_alloc,
+                io,
+                mock_provider.provider(),
+                .{
+                    .model = .{ .id = "mock-model", .display_name = "Mock Model" },
+                    .tools = &.{&tool},
+                },
+            });
+
+            var writer = JsonRpcWriter.init(base_alloc, &out_buf.writer);
+            defer writer.deinit();
+
+            var backing_arena = std.heap.ArenaAllocator.init(base_alloc);
+            defer backing_arena.deinit();
+            var failing_arena = std.testing.FailingAllocator.init(backing_arena.allocator(), .{ .fail_index = fail_idx });
+
+            const prompt_blocks = [_]shared_api.ContentBlock{
+                .{ .text = "hello" },
+            };
+            try server.handleSessionPrompt(
+                failing_arena.allocator(),
+                &writer,
+                .{ .integer = 1 },
+                .{
+                    .sessionId = session_state.id,
+                    .prompt = &prompt_blocks,
+                },
+            );
+
+            if (!failing_arena.has_induced_failure) {
+                try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "\"stopReason\":\"end_turn\"") != null);
+                break;
+            }
+            try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "Turn execution failed: OutOfMemory") != null);
+        }
+    }
+}
