@@ -173,8 +173,8 @@ fn initMcpToolSet(allocator: Allocator, io: Io, config: types.SessionConfig) Ini
     const scratch = scratch_arena.allocator();
 
     const servers = try scratch.alloc(McpToolSet.Server, config.mcp_servers.len);
-    var created: usize = 0;
-    errdefer for (servers[0..created]) |s| s.transport.deinit(io);
+    var created_count: usize = 0;
+    errdefer for (servers[0..created_count]) |s| s.transport.deinit(io);
 
     for (config.mcp_servers) |srv| {
         switch (srv) {
@@ -196,11 +196,11 @@ fn initMcpToolSet(allocator: Allocator, io: Io, config: types.SessionConfig) Ini
                     }
                     return err;
                 };
-                servers[created] = .{
+                servers[created_count] = .{
                     .name = stdio_cfg.name,
                     .transport = stdio.asTransport(),
                 };
-                created += 1;
+                created_count += 1;
             },
             .http => |http_cfg| {
                 const headers = try scratch.alloc(mcp.HttpTransport.Header, http_cfg.headers.len);
@@ -217,11 +217,11 @@ fn initMcpToolSet(allocator: Allocator, io: Io, config: types.SessionConfig) Ini
                     }
                     return err;
                 };
-                servers[created] = .{
+                servers[created_count] = .{
                     .name = http_cfg.name,
                     .transport = http_transport.asTransport(),
                 };
-                created += 1;
+                created_count += 1;
             },
         }
     }
@@ -232,7 +232,7 @@ fn initMcpToolSet(allocator: Allocator, io: Io, config: types.SessionConfig) Ini
     }
 
     // Ownership of all transports transfers to `McpToolSet.init`, which cleans them up on error.
-    created = 0;
+    created_count = 0;
     return try McpToolSet.init(allocator, io, servers, .{
         .naming_policy = config.mcp_options.naming_policy,
         .client_options = .{
