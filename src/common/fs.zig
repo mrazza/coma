@@ -152,3 +152,77 @@ test "resolveTempDir on POSIX honors TMPDIR and falls back on null, missing, emp
         try std.testing.expectEqualStrings("/tmp", dir);
     }
 }
+
+test "resolveTempDir on Windows honors TEMP, TMP, USERPROFILE, SystemRoot, and fallback" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+
+    // Null environ_map -> C:\Windows\Temp
+    {
+        const dir = try resolveTempDir(allocator, null);
+        defer allocator.free(dir);
+        try std.testing.expectEqualStrings("C:\\Windows\\Temp", dir);
+    }
+
+    // TEMP takes precedence over TMP, USERPROFILE, SystemRoot
+    {
+        var map = std.process.Environ.Map.init(allocator);
+        defer map.deinit();
+        try map.put("TEMP", "C:\\Custom\\Temp");
+        try map.put("TMP", "C:\\Custom\\Tmp");
+        try map.put("USERPROFILE", "C:\\Users\\Tester");
+        try map.put("SystemRoot", "C:\\Win");
+
+        const dir = try resolveTempDir(allocator, &map);
+        defer allocator.free(dir);
+        try std.testing.expectEqualStrings("C:\\Custom\\Temp", dir);
+    }
+
+    // Relative/empty TEMP falls back to TMP
+    {
+        var map = std.process.Environ.Map.init(allocator);
+        defer map.deinit();
+        try map.put("TEMP", "relative\\temp");
+        try map.put("TMP", "D:\\Fallback\\Tmp");
+
+        const dir = try resolveTempDir(allocator, &map);
+        defer allocator.free(dir);
+        try std.testing.expectEqualStrings("D:\\Fallback\\Tmp", dir);
+    }
+
+    // Missing TEMP/TMP falls back to USERPROFILE\AppData\Local\Temp
+    {
+        var map = std.process.Environ.Map.init(allocator);
+        defer map.deinit();
+        try map.put("USERPROFILE", "C:\\Users\\Tester");
+
+        const dir = try resolveTempDir(allocator, &map);
+        defer allocator.free(dir);
+        try std.testing.expectEqualStrings("C:\\Users\\Tester\\AppData\\Local\\Temp", dir);
+    }
+
+    // Missing TEMP/TMP/USERPROFILE falls back to SystemRoot\Temp
+    {
+        var map = std.process.Environ.Map.init(allocator);
+        defer map.deinit();
+        try map.put("SystemRoot", "D:\\Windows");
+
+        const dir = try resolveTempDir(allocator, &map);
+        defer allocator.free(dir);
+        try std.testing.expectEqualStrings("D:\\Windows\\Temp", dir);
+    }
+
+    // Relative/empty values across all vars fall back to C:\Windows\Temp
+    {
+        var map = std.process.Environ.Map.init(allocator);
+        defer map.deinit();
+        try map.put("TEMP", "");
+        try map.put("TMP", "rel\\tmp");
+        try map.put("USERPROFILE", "rel\\profile");
+        try map.put("SystemRoot", "");
+
+        const dir = try resolveTempDir(allocator, &map);
+        defer allocator.free(dir);
+        try std.testing.expectEqualStrings("C:\\Windows\\Temp", dir);
+    }
+}

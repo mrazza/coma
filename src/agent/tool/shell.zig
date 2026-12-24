@@ -386,7 +386,12 @@ test "Shell tool timeout triggered" {
 test "Shell tool line cutoff and temp file overflow" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = try SessionState.init(testing_allocator, io, .{});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, testing_allocator);
+    defer testing_allocator.free(tmp_path);
+
+    var session_state = try SessionState.init(testing_allocator, io, .{ .temp_dir = tmp_path });
     defer session_state.deinit();
 
     const tool = testShellTool();
@@ -545,7 +550,12 @@ test "Shell tool chatty command total timeout" {
 test "Shell tool single long line byte cap truncation" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
-    var session_state = try SessionState.init(testing_allocator, io, .{});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, testing_allocator);
+    defer testing_allocator.free(tmp_path);
+
+    var session_state = try SessionState.init(testing_allocator, io, .{ .temp_dir = tmp_path });
     defer session_state.deinit();
 
     const tool = testShellTool();
@@ -600,12 +610,16 @@ test "Shell tool non-UTF8 output sanitization" {
 test "overflow files created during tool execution are automatically deleted on session_state.deinit" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, testing_allocator);
+    defer testing_allocator.free(tmp_path);
 
     var temp_file_path: ?[]const u8 = null;
     defer if (temp_file_path) |p| testing_allocator.free(p);
 
     {
-        var session_state = try SessionState.init(testing_allocator, io, .{});
+        var session_state = try SessionState.init(testing_allocator, io, .{ .temp_dir = tmp_path });
         defer session_state.deinit();
 
         const tool = testShellTool();
@@ -641,6 +655,10 @@ test "overflow files created during tool execution are automatically deleted on 
 test "processStream overflow files are tracked and cleaned up on session_state.deinit" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, testing_allocator);
+    defer testing_allocator.free(tmp_path);
 
     var temp_path_stdout: ?[]const u8 = null;
     defer if (temp_path_stdout) |p| testing_allocator.free(p);
@@ -648,7 +666,7 @@ test "processStream overflow files are tracked and cleaned up on session_state.d
     defer if (temp_path_stderr) |p| testing_allocator.free(p);
 
     {
-        var session_state = try SessionState.init(testing_allocator, io, .{});
+        var session_state = try SessionState.init(testing_allocator, io, .{ .temp_dir = tmp_path });
         defer session_state.deinit();
 
         const dummy_tool = default;
@@ -845,6 +863,10 @@ test "Shell tool with non-existent SystemEnvironment.cwd returns structured erro
 test "Concurrent processStream overflow tracking is thread-safe and cleaned up on session_state.deinit" {
     const testing_allocator = std.testing.allocator;
     const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, testing_allocator);
+    defer testing_allocator.free(tmp_path);
 
     var paths: [8]?[]const u8 = @splat(null);
     defer for (paths) |maybe_path| {
@@ -852,7 +874,7 @@ test "Concurrent processStream overflow tracking is thread-safe and cleaned up o
     };
 
     {
-        var session_state = try SessionState.init(testing_allocator, io, .{});
+        var session_state = try SessionState.init(testing_allocator, io, .{ .temp_dir = tmp_path });
         defer session_state.deinit();
 
         const dummy_tool = default;

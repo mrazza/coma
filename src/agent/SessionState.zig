@@ -513,13 +513,14 @@ test "SessionState.init default empty and deep-copied SystemEnvironment" {
     }
 
     // Deep-copies cwd, temp_dir, and additional_directories so caller buffers can be overwritten and freed immediately
+    const expected_tmp = if (builtin.os.tag == .windows) "C:\\custom\\temp" else "/custom/temp";
     var state = blk: {
         const cwd = try allocator.dupe(u8, "/workspace/root");
         defer {
             @memset(cwd, 'X');
             allocator.free(cwd);
         }
-        const custom_tmp = try allocator.dupe(u8, "/custom/temp");
+        const custom_tmp = try allocator.dupe(u8, expected_tmp);
         defer {
             @memset(custom_tmp, 'X');
             allocator.free(custom_tmp);
@@ -553,25 +554,29 @@ test "SessionState.init default empty and deep-copied SystemEnvironment" {
 
     const env = state.getSystemEnvironment();
     try std.testing.expectEqualStrings("/workspace/root", env.cwd.?);
-    try std.testing.expectEqualStrings("/custom/temp", env.temp_dir.?);
+    try std.testing.expectEqualStrings(expected_tmp, env.temp_dir.?);
     try std.testing.expectEqual(@as(usize, 2), env.additional_directories.len);
     try std.testing.expectEqualStrings("/extra/path1", env.additional_directories[0]);
     try std.testing.expectEqualStrings("/extra/path2", env.additional_directories[1]);
 }
 
 test "SessionState.init cleans up cleanly on OOM" {
+    const tmp_env_var = if (builtin.os.tag == .windows) "TEMP" else "TMPDIR";
+    const oom_env_tmp = if (builtin.os.tag == .windows) "C:\\oom\\tmp" else "/oom/tmp";
+
     var env_map = std.process.Environ.Map.init(std.testing.allocator);
     defer env_map.deinit();
-    try env_map.put("TMPDIR", "/oom/tmp");
+    try env_map.put(tmp_env_var, oom_env_tmp);
     try env_map.put("FOO", "bar");
 
     const Helper = struct {
         fn testInit(alloc: Allocator, io: Io, map: *const std.process.Environ.Map) !void {
             const dirs = [_][]const u8{ "/extra/dir1", "/extra/dir2" };
+            const custom_oom_tmp = if (builtin.os.tag == .windows) "C:\\custom\\oom\\tmp" else "/custom/oom/tmp";
             var state = try SessionState.init(alloc, io, .{
                 .cwd = "/workspace/root",
                 .additional_directories = &dirs,
-                .temp_dir = "/custom/oom/tmp",
+                .temp_dir = custom_oom_tmp,
                 .environ_map = map,
             });
             state.deinit();
