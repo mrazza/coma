@@ -8,22 +8,19 @@ const BlockingReader = @This();
 
 reader: Io.Reader,
 io: Io,
-buf: [128]u8 = undefined,
 started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 should_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-pub fn init(io: Io) BlockingReader {
-    var self: BlockingReader = .{
+pub fn init(io: Io, buf: []u8) BlockingReader {
+    return .{
         .reader = .{
             .vtable = &vtable,
-            .buffer = &.{},
+            .buffer = buf,
             .seek = 0,
             .end = 0,
         },
         .io = io,
     };
-    self.reader.buffer = &self.buf;
-    return self;
 }
 
 /// Returns true if the reader stream callback has been entered.
