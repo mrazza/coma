@@ -78,48 +78,79 @@ defer result.deinit();
 
 ## Project Structure
 
-- `src/acp/`: Implementation of the Agent Connection Protocol (ACP) JSON-RPC server and session storage.
-- `src/agent/`: Core agent logic, session state management, tool execution, and built-in tools.
+- `src/acp/`: Implementation of the Agent Client Protocol (ACP) JSON-RPC server and session storage.
+- `src/agent/`: Core agent loop, session state management, tool execution, MCP tool integration, and built-in tools (`Todo`, `Shell`).
+- `src/common/`: Shared utilities for JSON/JSON-RPC, SSE streaming, HTTP, filesystem paths, temporary file tracking, and UTF-8 sanitization.
 - `src/llm/`: Generic LLM provider interfaces and message schemas.
+- `src/mcp/`: Model Context Protocol (MCP) client, JSON schema resolver, and stdio / Streamable HTTP transports.
 - `src/provider/`: Concrete implementations for LLM services (e.g., Google Gemini).
 - `src/testing/`: Mocks and utilities for testing without network calls.
 - `src/MarkdownRendering.zig`: Dedicated module for ANSI-formatted streaming markdown output in the terminal.
-- `src/main.zig`: CLI entry point, supporting interactive chat and ACP server mode.
+- `src/cli.zig`: CLI flag parsing, `.env` / environment configuration resolution, model matching, and REPL slash commands.
+- `src/main.zig`: CLI entry point, supporting interactive chat, model listing, and ACP server mode.
+- `src/root.zig`: Library package root module (exposes `version`).
 
 ## Setup
 
 COMA is tested and built with **Zig 0.17.1**.
 
-### 1. Configure the API Key
-Get an API key from Google AI Studio. You can set it in your environment:
+### 1. Configure API Key & Model
+Get an API key from Google AI Studio and choose a Gemini model. You can set them in your environment:
 
 ```bash
 export GEMINI_API_KEY="your-api-key"
+export COMA_MODEL="gemini-2.5-flash"
 ```
 
-Or create a `.env` file in the root of the project:
+Or create a `.env` file in the working directory (used as a fallback behind CLI flags and environment variables):
 
 ```bash
 GEMINI_API_KEY="your-api-key"
+COMA_MODEL="gemini-2.5-flash"
+```
+
+To see which models are available for your API key:
+
+```bash
+zig build run -- --list-models
 ```
 
 ### 2. Run the Interactive Chat
-To build and start the CLI agent interface:
+To build and start the CLI agent interface (pass `--model` or set `COMA_MODEL`):
 
 ```bash
-zig build run
+zig build run -- --model gemini-2.5-flash
 ```
+
+Inside the interactive chat, use `/help` for available commands or `/exit` / `/quit` (or `Ctrl+D`) to quit.
 
 ### 3. Run as an ACP Server
 To run COMA as an ACP server over stdio for external client integrations:
 
 ```bash
-zig build run -- --acp
+zig build run -- --acp --model gemini-2.5-flash
 ```
 
 You can test the ACP server with [coma-acp-repl](https://github.com/mrazza/coma-acp-repl).
 
-### 4. Run the Test Suite & Coverage
+### 4. CLI Options & Environment Variables
+
+Configuration precedence is **CLI flag > environment variable > `.env` file > built-in default**.
+
+| CLI Flag | Environment Variable | Description | Default |
+|---|---|---|---|
+| `-m`, `--model <id>` | `COMA_MODEL` | Model ID or display name (validated via provider; required for chat & ACP) | None |
+| `--acp` (or `acp`) | — | Run as an ACP JSON-RPC server over stdio | Interactive chat |
+| `--list-models` | — | List available models from the provider and exit | — |
+| `--system-prompt <text>` | `COMA_SYSTEM_PROMPT` | Override the default system prompt inline | Built-in general prompt |
+| `--system-prompt-file <path>` | `COMA_SYSTEM_PROMPT_FILE` | Override the default system prompt from a file | Built-in general prompt |
+| `--shell <choice>` | `COMA_SHELL` | Built-in shell tool: `default`, `sh`, `bash`, `zsh`, `cmd`, `powershell`, `pwsh`, `none` | `default` |
+| `--no-todo` | `COMA_NO_TODO` | Disable the built-in `write_todo` tool (`1`/`true`/`yes`) | Enabled |
+| `-V`, `--version` | — | Print the COMA version and exit | — |
+| `-h`, `--help` | — | Show CLI usage and exit | — |
+| — | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Google Gemini API key | None |
+
+### 5. Run the Test Suite & Coverage
 To compile and execute all tests:
 
 ```bash

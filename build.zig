@@ -1,4 +1,5 @@
 const std = @import("std");
+const manifest = @import("build.zig.zon");
 
 // Although this function looks imperative, it does not perform the build
 // directly and instead it mutates the build graph (`b`) that will be then
@@ -19,6 +20,10 @@ pub fn build(b: *std.Build) void {
     // of this build script using `b.option()`. All defined flags (including
     // target and optimize options) will be listed when running `zig build --help`
     // in this directory.
+
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", manifest.version);
+    const build_options_mod = build_options.createModule();
 
     const common = b.addModule("common", .{
         .root_source_file = b.path("src/common/root.zig"),
@@ -59,6 +64,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "common", .module = common },
             .{ .name = "llm", .module = llm },
+            .{ .name = "build_options", .module = build_options_mod },
         },
     });
 
@@ -84,6 +90,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "agent", .module = agent },
             .{ .name = "llm", .module = llm },
             .{ .name = "testing", .module = testing },
+            .{ .name = "build_options", .module = build_options_mod },
         },
     });
 
@@ -112,6 +119,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "agent", .module = agent },
             .{ .name = "mcp", .module = mcp },
             .{ .name = "acp", .module = acp },
+            .{ .name = "build_options", .module = build_options_mod },
         },
     });
 
@@ -159,6 +167,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "agent", .module = agent },
                 .{ .name = "mcp", .module = mcp },
                 .{ .name = "acp", .module = acp },
+                .{ .name = "build_options", .module = build_options_mod },
             },
         }),
     });
@@ -194,7 +203,7 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
 
     // Run all tests in the standard build step
-    const standard_test_suites = createTestSuites(b, target, optimize);
+    const standard_test_suites = createTestSuites(b, target, optimize, build_options_mod);
     const test_step = b.step("test", "Run tests");
     for (standard_test_suites) |suite| {
         const run = b.addRunArtifact(suite);
@@ -202,7 +211,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const coverage_step = b.step("coverage", "Generate coverage reports using kcov");
-    const coverage_test_suites = createTestSuites(b, target, .ReleaseSafe);
+    const coverage_test_suites = createTestSuites(b, target, .ReleaseSafe, build_options_mod);
     const make_dir = b.addSystemCommand(&.{ "mkdir", "-p", "kcov-out" });
 
     var merge_args = b.allocator.alloc([]const u8, 3 + coverage_test_suites.len) catch @panic("OOM");
@@ -254,6 +263,7 @@ fn createTestSuites(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.OptimizeMode,
+    build_options_mod: *std.Build.Module,
 ) [9]*std.Build.Step.Compile {
     const common = b.createModule(.{
         .root_source_file = b.path("src/common/root.zig"),
@@ -310,6 +320,7 @@ fn createTestSuites(
             .{ .name = "common", .module = common },
             .{ .name = "llm", .module = llm },
             .{ .name = "test_options", .module = test_options_mod },
+            .{ .name = "build_options", .module = build_options_mod },
         },
     });
 
@@ -335,6 +346,7 @@ fn createTestSuites(
             .{ .name = "agent", .module = agent },
             .{ .name = "llm", .module = llm },
             .{ .name = "testing", .module = testing },
+            .{ .name = "build_options", .module = build_options_mod },
         },
     });
 
@@ -349,6 +361,7 @@ fn createTestSuites(
             .{ .name = "agent", .module = agent },
             .{ .name = "mcp", .module = mcp },
             .{ .name = "acp", .module = acp },
+            .{ .name = "build_options", .module = build_options_mod },
         },
     });
 
@@ -364,6 +377,7 @@ fn createTestSuites(
             .{ .name = "agent", .module = agent },
             .{ .name = "mcp", .module = mcp },
             .{ .name = "acp", .module = acp },
+            .{ .name = "build_options", .module = build_options_mod },
         },
     });
 

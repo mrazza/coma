@@ -1,6 +1,7 @@
 //! Multiplexed MCP client over a message-oriented `Transport`.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const common = @import("common");
 const protocol = @import("protocol.zig");
 const Transport = @import("Transport.zig");
@@ -14,7 +15,7 @@ const Client = @This();
 pub const Options = struct {
     client_info: protocol.Implementation = .{
         .name = "coma",
-        .version = "0.1.0",
+        .version = build_options.version,
     },
     init_timeout_ms: ?u64 = 30_000,
     list_timeout_ms: ?u64 = 30_000,
