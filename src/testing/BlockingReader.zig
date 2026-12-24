@@ -1,4 +1,4 @@
-//! An I/O reader implementation for testing that blocks until `should_stop` is set to true
+//! An I/O reader implementation for testing that blocks until `stop` is called
 //! or the underlying I/O context is canceled.
 
 const std = @import("std");
@@ -8,8 +8,8 @@ const BlockingReader = @This();
 
 reader: Io.Reader,
 io: Io,
-started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-should_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+started_event: Io.Event = .unset,
+stop_event: Io.Event = .unset,
 
 pub fn init(io: Io, buf: []u8) BlockingReader {
     return .{
@@ -25,20 +25,17 @@ pub fn init(io: Io, buf: []u8) BlockingReader {
 
 /// Returns true if the reader stream callback has been entered.
 pub fn isStarted(self: *const BlockingReader) bool {
-    return self.started.load(.monotonic);
+    return self.started_event.isSet();
 }
 
 /// Blocks until the stream callback is entered.
-pub fn waitUntilStarted(self: *const BlockingReader) void {
-    var attempts: usize = 0;
-    while (!self.isStarted() and attempts < 1_000_000) : (attempts += 1) {
-        std.atomic.spinLoopHint();
-    }
+pub fn waitUntilStarted(self: *BlockingReader) void {
+    self.started_event.waitUncancelable(self.io);
 }
 
 /// Signals the reader stream to stop blocking and exit.
 pub fn stop(self: *BlockingReader) void {
-    self.should_stop.store(true, .monotonic);
+    self.stop_event.set(self.io);
 }
 
 const vtable: Io.Reader.VTable = .{
@@ -49,9 +46,7 @@ fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!u
     _ = w;
     _ = limit;
     const self: *BlockingReader = @fieldParentPtr("reader", r);
-    self.started.store(true, .monotonic);
-    while (!self.should_stop.load(.monotonic)) {
-        self.io.checkCancel() catch return error.ReadFailed;
-    }
+    self.started_event.set(self.io);
+    self.stop_event.wait(self.io) catch return error.ReadFailed;
     return error.EndOfStream;
 }
