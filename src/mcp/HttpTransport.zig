@@ -43,16 +43,234 @@ pub const InitError = error{
     InvalidHeader,
 } || Allocator.Error;
 
-const InboxItem = union(enum) {
-    message: []u8,
-    err: Transport.Error,
-};
-
 const ContentKind = enum {
     json,
     event_stream,
     none,
     other,
+};
+
+const CustomHeaders = struct {
+    authorization: ?[]u8 = null,
+    user_agent: ?[]u8 = null,
+    extra: []http.Header = &.{},
+
+    fn init(allocator: Allocator, raw_headers: []const Header) InitError!CustomHeaders {
+        var result: CustomHeaders = .{};
+        errdefer result.deinit(allocator);
+
+        var extra_list: std.ArrayList(http.Header) = .empty;
+        errdefer {
+            for (extra_list.items) |h| {
+                allocator.free(h.name);
+                allocator.free(h.value);
+            }
+            extra_list.deinit(allocator);
+        }
+
+        for (raw_headers) |hdr| {
+            if (!isValidHeaderName(hdr.name) or !isValidHeaderValue(hdr.value)) {
+                return error.InvalidHeader;
+            }
+            if (isTransportManagedHeader(hdr.name)) continue;
+
+            if (std.ascii.eqlIgnoreCase(hdr.name, "authorization")) {
+                const copy = try allocator.dupe(u8, hdr.value);
+                if (result.authorization) |old| allocator.free(old);
+                result.authorization = copy;
+                continue;
+            }
+            if (std.ascii.eqlIgnoreCase(hdr.name, "user-agent")) {
+                const copy = try allocator.dupe(u8, hdr.value);
+                if (result.user_agent) |old| allocator.free(old);
+                result.user_agent = copy;
+                continue;
+            }
+
+            const name_copy = try allocator.dupe(u8, hdr.name);
+            errdefer allocator.free(name_copy);
+            const value_copy = try allocator.dupe(u8, hdr.value);
+            errdefer allocator.free(value_copy);
+            try extra_list.append(allocator, .{ .name = name_copy, .value = value_copy });
+        }
+
+        result.extra = try extra_list.toOwnedSlice(allocator);
+        return result;
+    }
+
+    fn deinit(self: *const CustomHeaders, allocator: Allocator) void {
+        if (self.authorization) |a| allocator.free(a);
+        if (self.user_agent) |ua| allocator.free(ua);
+        for (self.extra) |h| {
+            allocator.free(h.name);
+            allocator.free(h.value);
+        }
+        if (self.extra.len > 0) allocator.free(self.extra);
+    }
+
+    fn stdHeaders(self: *const CustomHeaders, content_type: http.Client.Request.Headers.Value) http.Client.Request.Headers {
+        return .{
+            .content_type = content_type,
+            .accept_encoding = .{ .override = "identity" },
+            .authorization = if (self.authorization) |a| .{ .override = a } else .default,
+            .user_agent = if (self.user_agent) |ua| .{ .override = ua } else .default,
+        };
+    }
+
+    fn buildExtra(
+        self: *const CustomHeaders,
+        allocator: Allocator,
+        include_accept: bool,
+        session_id: ?[]const u8,
+        protocol_version: ?[]const u8,
+    ) Allocator.Error![]http.Header {
+        const count = self.extra.len +
+            @as(usize, @intFromBool(include_accept)) +
+            @as(usize, @intFromBool(session_id != null)) +
+            @as(usize, @intFromBool(protocol_version != null));
+        const out = try allocator.alloc(http.Header, count);
+        var i: usize = 0;
+        if (include_accept) {
+            out[i] = .{ .name = "Accept", .value = "application/json, text/event-stream" };
+            i += 1;
+        }
+        if (session_id) |sid| {
+            out[i] = .{ .name = "Mcp-Session-Id", .value = sid };
+            i += 1;
+        }
+        if (protocol_version) |pv| {
+            out[i] = .{ .name = "MCP-Protocol-Version", .value = pv };
+            i += 1;
+        }
+        @memcpy(out[i..], self.extra);
+        return out;
+    }
+};
+
+const SessionState = struct {
+    const Snapshot = struct {
+        session_id: ?[]u8,
+        protocol_version: ?[]u8,
+
+        fn deinit(self: Snapshot, allocator: Allocator) void {
+            if (self.session_id) |s| allocator.free(s);
+            if (self.protocol_version) |p| allocator.free(p);
+        }
+    };
+
+    mutex: Io.Mutex = .init,
+    session_id: ?[]u8 = null,
+    protocol_version: ?[]u8 = null,
+
+    fn deinit(self: *SessionState, allocator: Allocator) void {
+        if (self.session_id) |s| allocator.free(s);
+        if (self.protocol_version) |p| allocator.free(p);
+    }
+
+    fn snapshot(self: *SessionState, allocator: Allocator, io: Io) Allocator.Error!Snapshot {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        const sid = if (self.session_id) |s| try allocator.dupe(u8, s) else null;
+        errdefer if (sid) |s| allocator.free(s);
+        const proto = if (self.protocol_version) |p| try allocator.dupe(u8, p) else null;
+        return .{ .session_id = sid, .protocol_version = proto };
+    }
+
+    fn setSessionId(self: *SessionState, allocator: Allocator, io: Io, new_id: []const u8) Allocator.Error!void {
+        if (!isValidSessionId(new_id)) return;
+        const copy = try allocator.dupe(u8, new_id);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.session_id) |old| allocator.free(old);
+        self.session_id = copy;
+    }
+
+    fn clearSessionId(self: *SessionState, allocator: Allocator, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.session_id) |old| {
+            allocator.free(old);
+            self.session_id = null;
+        }
+    }
+
+    fn setProtocolVersion(self: *SessionState, allocator: Allocator, io: Io, version: []const u8) Allocator.Error!void {
+        if (!isValidHeaderValue(version)) return;
+        const copy = try allocator.dupe(u8, version);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.protocol_version) |old| allocator.free(old);
+        self.protocol_version = copy;
+    }
+};
+
+const Inbox = struct {
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    messages: std.ArrayList([]u8) = .empty,
+    closed: bool = false,
+    fatal_err: ?Transport.Error = null,
+
+    fn deinit(self: *Inbox, allocator: Allocator) void {
+        for (self.messages.items) |msg| allocator.free(msg);
+        self.messages.deinit(allocator);
+    }
+
+    /// Takes ownership of `raw_json`. Returns `false` if already closed.
+    fn push(self: *Inbox, allocator: Allocator, io: Io, raw_json: []u8) Allocator.Error!bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        if (self.closed) {
+            allocator.free(raw_json);
+            return false;
+        }
+        self.messages.append(allocator, raw_json) catch {
+            allocator.free(raw_json);
+            return error.OutOfMemory;
+        };
+        self.cond.signal(io);
+        return true;
+    }
+
+    fn pop(self: *Inbox, io: Io) Transport.Error![]u8 {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+
+        while (self.messages.items.len == 0) {
+            if (self.closed) return error.TransportClosed;
+            if (self.fatal_err) |e| return e;
+            try self.cond.wait(io, &self.mutex);
+        }
+        return self.messages.orderedRemove(0);
+    }
+
+    fn fail(self: *Inbox, io: Io, err: Transport.Error) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        if (self.closed) return;
+        if (self.fatal_err == null) self.fatal_err = err;
+        self.cond.broadcast(io);
+    }
+
+    /// Marks the inbox closed and wakes all waiters. Returns `false` if already closed.
+    fn markClosed(self: *Inbox, io: Io) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        if (self.closed) return false;
+        self.closed = true;
+        self.cond.broadcast(io);
+        return true;
+    }
+
+    fn isClosed(self: *Inbox, io: Io) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.closed;
+    }
 };
 
 allocator: Allocator,
@@ -62,19 +280,11 @@ owned_http_client: ?http.Client,
 http_client: *http.Client,
 url_owned: []u8,
 uri: std.Uri,
-auth_header: ?[]u8,
-user_agent_header: ?[]u8,
-extra_headers: []http.Header,
+headers: CustomHeaders,
 max_message_bytes: usize,
 close_timeout_ms: u64,
-state_mutex: Io.Mutex,
-session_id: ?[]u8,
-protocol_version: ?[]u8,
-inbox_mutex: Io.Mutex,
-inbox_cond: Io.Condition,
-inbox: std.ArrayList(InboxItem),
-closed: bool,
-fatal_err: ?Transport.Error,
+session: SessionState,
+inbox: Inbox,
 close_mutex: Io.Mutex,
 task_group: Io.Group,
 
@@ -102,56 +312,8 @@ pub fn init(allocator: Allocator, io: Io, options: Options) InitError!*HttpTrans
     var host_buf: [Io.net.HostName.max_len]u8 = undefined;
     _ = Io.net.HostName.fromUri(uri, &host_buf) catch return error.InvalidUrl;
 
-    var auth_header: ?[]u8 = null;
-    errdefer if (auth_header) |a| allocator.free(a);
-
-    var user_agent_header: ?[]u8 = null;
-    errdefer if (user_agent_header) |ua| allocator.free(ua);
-
-    var extra_list: std.ArrayList(http.Header) = .empty;
-    errdefer {
-        for (extra_list.items) |h| {
-            allocator.free(h.name);
-            allocator.free(h.value);
-        }
-        extra_list.deinit(allocator);
-    }
-
-    for (options.headers) |hdr| {
-        if (!isValidHeaderName(hdr.name) or !isValidHeaderValue(hdr.value)) {
-            return error.InvalidHeader;
-        }
-        if (isTransportManagedHeader(hdr.name)) {
-            continue;
-        }
-        if (std.ascii.eqlIgnoreCase(hdr.name, "authorization")) {
-            const copy = try allocator.dupe(u8, hdr.value);
-            if (auth_header) |old| allocator.free(old);
-            auth_header = copy;
-            continue;
-        }
-        if (std.ascii.eqlIgnoreCase(hdr.name, "user-agent")) {
-            const copy = try allocator.dupe(u8, hdr.value);
-            if (user_agent_header) |old| allocator.free(old);
-            user_agent_header = copy;
-            continue;
-        }
-
-        const name_copy = try allocator.dupe(u8, hdr.name);
-        errdefer allocator.free(name_copy);
-        const value_copy = try allocator.dupe(u8, hdr.value);
-        errdefer allocator.free(value_copy);
-        try extra_list.append(allocator, .{ .name = name_copy, .value = value_copy });
-    }
-
-    const extra_headers = try extra_list.toOwnedSlice(allocator);
-    errdefer {
-        for (extra_headers) |h| {
-            allocator.free(h.name);
-            allocator.free(h.value);
-        }
-        allocator.free(extra_headers);
-    }
+    const headers = try CustomHeaders.init(allocator, options.headers);
+    errdefer headers.deinit(allocator);
 
     const self = try allocator.create(HttpTransport);
     self.* = .{
@@ -162,19 +324,11 @@ pub fn init(allocator: Allocator, io: Io, options: Options) InitError!*HttpTrans
         .http_client = undefined,
         .url_owned = url_owned,
         .uri = uri,
-        .auth_header = auth_header,
-        .user_agent_header = user_agent_header,
-        .extra_headers = extra_headers,
+        .headers = headers,
         .max_message_bytes = options.max_message_bytes,
         .close_timeout_ms = options.close_timeout_ms,
-        .state_mutex = .init,
-        .session_id = null,
-        .protocol_version = null,
-        .inbox_mutex = .init,
-        .inbox_cond = .init,
-        .inbox = .empty,
-        .closed = false,
-        .fatal_err = null,
+        .session = .{},
+        .inbox = .{},
         .close_mutex = .init,
         .task_group = .init,
     };
@@ -192,11 +346,13 @@ pub fn send(self: *HttpTransport, io: Io, payload: Transport.JsonPayload) Transp
     const body = try common.json.stringifyAlloc(self.allocator, payload, .{});
     errdefer self.allocator.free(body);
 
-    self.inbox_mutex.lockUncancelable(io);
-    defer self.inbox_mutex.unlock(io);
+    // Hold `inbox.mutex` across `task_group.concurrent` so `close()` cannot finish
+    // `task_group.cancel()` before this fiber is registered.
+    self.inbox.mutex.lockUncancelable(io);
+    defer self.inbox.mutex.unlock(io);
 
-    if (self.closed) return error.TransportClosed;
-    if (self.fatal_err) |e| return e;
+    if (self.inbox.closed) return error.TransportClosed;
+    if (self.inbox.fatal_err) |e| return e;
 
     self.task_group.concurrent(io, executePost, .{ self, body, payload.expects_response }) catch |err| switch (err) {
         error.ConcurrencyUnavailable => return error.SendFailed,
@@ -205,49 +361,25 @@ pub fn send(self: *HttpTransport, io: Io, payload: Transport.JsonPayload) Transp
 
 /// Waits for and parses the next incoming JSON-RPC 2.0 message into `arena`.
 pub fn receive(self: *HttpTransport, arena: Allocator) Transport.Error!json_rpc.IncomingMessage {
-    const io = self.io;
+    const raw_json = try self.inbox.pop(self.io);
+    defer self.allocator.free(raw_json);
 
-    const item: InboxItem = blk: {
-        try self.inbox_mutex.lock(io);
-        defer self.inbox_mutex.unlock(io);
-
-        while (self.inbox.items.len == 0) {
-            if (self.closed) return error.TransportClosed;
-            if (self.fatal_err) |e| return e;
-            try self.inbox_cond.wait(io, &self.inbox_mutex);
-        }
-
-        break :blk self.inbox.orderedRemove(0);
+    const json_val = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        raw_json,
+        .{ .allocate = .alloc_always },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidMessage,
     };
 
-    switch (item) {
-        .err => |e| return e,
-        .message => |raw_json| {
-            defer self.allocator.free(raw_json);
-
-            const json_val = std.json.parseFromSliceLeaky(
-                std.json.Value,
-                arena,
-                raw_json,
-                .{ .allocate = .alloc_always },
-            ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidMessage,
-            };
-
-            return json_rpc.parseIncomingMessage(json_val) catch return error.InvalidMessage;
-        },
-    }
+    return json_rpc.parseIncomingMessage(json_val) catch return error.InvalidMessage;
 }
 
 /// Stores the negotiated MCP protocol version so subsequent requests include `MCP-Protocol-Version`.
 pub fn setProtocolVersion(self: *HttpTransport, io: Io, version: []const u8) Allocator.Error!void {
-    if (!isValidHeaderValue(version)) return;
-    const copy = try self.allocator.dupe(u8, version);
-    self.state_mutex.lockUncancelable(io);
-    defer self.state_mutex.unlock(io);
-    if (self.protocol_version) |old| self.allocator.free(old);
-    self.protocol_version = copy;
+    try self.session.setProtocolVersion(self.allocator, io, version);
 }
 
 /// Idempotently closes the transport, cancels and joins all in-flight HTTP POST fibers,
@@ -259,64 +391,21 @@ pub fn close(self: *HttpTransport, io: Io) void {
     self.close_mutex.lockUncancelable(io);
     defer self.close_mutex.unlock(io);
 
-    {
-        self.inbox_mutex.lockUncancelable(io);
-        defer self.inbox_mutex.unlock(io);
-        if (self.closed) return;
-        self.closed = true;
-        self.inbox_cond.broadcast(io);
-    }
+    if (!self.inbox.markClosed(io)) return;
 
     // Cancel and join every in-flight POST fiber so all active HTTP requests release
     // their pooled connections cleanly before we issue DELETE or deinit `http_client`.
     self.task_group.cancel(io);
-
-    const sid_copy, const proto_copy = self.snapshotSessionState(io);
-    defer if (sid_copy) |s| self.allocator.free(s);
-    defer if (proto_copy) |p| self.allocator.free(p);
-
-    if (sid_copy) |sid| {
-        if (self.close_timeout_ms > 0) {
-            var done_event: Io.Event = .unset;
-            if (io.concurrent(sendDeleteSession, .{ self, sid, proto_copy, &done_event })) |fut_val| {
-                var del_fut = fut_val;
-                const timeout: Io.Timeout = .{
-                    .duration = .{
-                        .raw = .fromMilliseconds(@intCast(self.close_timeout_ms)),
-                        .clock = .awake,
-                    },
-                };
-                done_event.waitTimeout(io, timeout) catch {
-                    del_fut.cancel(io);
-                    return;
-                };
-                del_fut.await(io);
-            } else |_| {}
-        }
-    }
+    self.terminateSessionBestEffort(io);
 }
 
 /// Closes the transport (if still open) and frees all owned resources.
 pub fn deinit(self: *HttpTransport, io: Io) void {
     self.close(io);
 
-    for (self.inbox.items) |item| {
-        switch (item) {
-            .message => |m| self.allocator.free(m),
-            .err => {},
-        }
-    }
     self.inbox.deinit(self.allocator);
-
-    if (self.session_id) |s| self.allocator.free(s);
-    if (self.protocol_version) |p| self.allocator.free(p);
-    if (self.auth_header) |a| self.allocator.free(a);
-    if (self.user_agent_header) |ua| self.allocator.free(ua);
-    for (self.extra_headers) |h| {
-        self.allocator.free(h.name);
-        self.allocator.free(h.value);
-    }
-    self.allocator.free(self.extra_headers);
+    self.session.deinit(self.allocator);
+    self.headers.deinit(self.allocator);
     self.allocator.free(self.url_owned);
 
     if (self.owned_http_client) |*owned| {
@@ -326,165 +415,52 @@ pub fn deinit(self: *HttpTransport, io: Io) void {
     self.allocator.destroy(self);
 }
 
+fn fromTransport(t: *Transport) *HttpTransport {
+    return @alignCast(@fieldParentPtr("transport", t));
+}
+
 fn sendImpl(t: *Transport, io: Io, payload: Transport.JsonPayload) Transport.Error!void {
-    const self: *HttpTransport = @alignCast(@fieldParentPtr("transport", t));
-    return self.send(io, payload);
+    return fromTransport(t).send(io, payload);
 }
 
 fn receiveImpl(t: *Transport, arena: Allocator) Transport.Error!json_rpc.IncomingMessage {
-    const self: *HttpTransport = @alignCast(@fieldParentPtr("transport", t));
-    return self.receive(arena);
+    return fromTransport(t).receive(arena);
 }
 
 fn closeImpl(t: *Transport, io: Io) void {
-    const self: *HttpTransport = @alignCast(@fieldParentPtr("transport", t));
-    self.close(io);
+    fromTransport(t).close(io);
 }
 
 fn deinitImpl(t: *Transport, io: Io) void {
-    const self: *HttpTransport = @alignCast(@fieldParentPtr("transport", t));
-    self.deinit(io);
+    fromTransport(t).deinit(io);
 }
 
 fn setProtocolVersionImpl(t: *Transport, io: Io, version: []const u8) Allocator.Error!void {
-    const self: *HttpTransport = @alignCast(@fieldParentPtr("transport", t));
-    return self.setProtocolVersion(io, version);
-}
-
-fn snapshotSessionState(self: *HttpTransport, io: Io) struct { ?[]u8, ?[]u8 } {
-    self.state_mutex.lockUncancelable(io);
-    defer self.state_mutex.unlock(io);
-
-    const sid = if (self.session_id) |s| self.allocator.dupe(u8, s) catch null else null;
-    const proto = if (self.protocol_version) |p| self.allocator.dupe(u8, p) catch null else null;
-    return .{ sid, proto };
-}
-
-fn updateSessionId(self: *HttpTransport, io: Io, new_id: []const u8) Allocator.Error!void {
-    if (!isValidSessionId(new_id)) return;
-    const copy = try self.allocator.dupe(u8, new_id);
-    self.state_mutex.lockUncancelable(io);
-    defer self.state_mutex.unlock(io);
-    if (self.session_id) |old| self.allocator.free(old);
-    self.session_id = copy;
-}
-
-fn clearSessionId(self: *HttpTransport, io: Io) void {
-    self.state_mutex.lockUncancelable(io);
-    defer self.state_mutex.unlock(io);
-    if (self.session_id) |old| {
-        self.allocator.free(old);
-        self.session_id = null;
-    }
-}
-
-fn isClosed(self: *HttpTransport) bool {
-    self.inbox_mutex.lockUncancelable(self.io);
-    defer self.inbox_mutex.unlock(self.io);
-    return self.closed;
-}
-
-fn isClosedOrFailed(self: *HttpTransport) bool {
-    self.inbox_mutex.lockUncancelable(self.io);
-    defer self.inbox_mutex.unlock(self.io);
-    return self.closed or self.fatal_err != null;
-}
-
-fn pushMessage(self: *HttpTransport, raw_json: []u8) bool {
-    self.inbox_mutex.lockUncancelable(self.io);
-    defer self.inbox_mutex.unlock(self.io);
-
-    if (self.closed) {
-        self.allocator.free(raw_json);
-        return false;
-    }
-
-    self.inbox.append(self.allocator, .{ .message = raw_json }) catch {
-        self.allocator.free(raw_json);
-        if (self.fatal_err == null) self.fatal_err = error.OutOfMemory;
-        self.inbox_cond.broadcast(self.io);
-        return false;
-    };
-    self.inbox_cond.signal(self.io);
-    return true;
-}
-
-fn failTransport(self: *HttpTransport, err: Transport.Error) void {
-    self.inbox_mutex.lockUncancelable(self.io);
-    defer self.inbox_mutex.unlock(self.io);
-
-    if (self.closed) return;
-    if (self.fatal_err == null) {
-        self.fatal_err = err;
-    }
-    self.inbox_cond.broadcast(self.io);
-}
-
-fn buildRequestHeaders(
-    self: *const HttpTransport,
-    allocator: Allocator,
-    include_accept: bool,
-    session_id: ?[]const u8,
-    protocol_version: ?[]const u8,
-) Allocator.Error![]http.Header {
-    var list: std.ArrayList(http.Header) = .empty;
-    errdefer list.deinit(allocator);
-
-    try list.ensureTotalCapacity(allocator, self.extra_headers.len + 3);
-    if (include_accept) {
-        list.appendAssumeCapacity(.{ .name = "Accept", .value = "application/json, text/event-stream" });
-    }
-    if (session_id) |sid| {
-        list.appendAssumeCapacity(.{ .name = "Mcp-Session-Id", .value = sid });
-    }
-    if (protocol_version) |pv| {
-        list.appendAssumeCapacity(.{ .name = "MCP-Protocol-Version", .value = pv });
-    }
-    for (self.extra_headers) |h| {
-        list.appendAssumeCapacity(h);
-    }
-    return try list.toOwnedSlice(allocator);
-}
-
-fn buildStdHeaders(self: *const HttpTransport, content_type: http.Client.Request.Headers.Value) http.Client.Request.Headers {
-    return .{
-        .content_type = content_type,
-        .accept_encoding = .{ .override = "identity" },
-        .authorization = if (self.auth_header) |a| .{ .override = a } else .default,
-        .user_agent = if (self.user_agent_header) |ua| .{ .override = ua } else .default,
-    };
+    return fromTransport(t).setProtocolVersion(io, version);
 }
 
 fn executePost(self: *HttpTransport, body: []u8, expects_response: bool) Io.Cancelable!void {
     defer self.allocator.free(body);
-
-    const io = self.io;
-    const sid_copy, const proto_copy = self.snapshotSessionState(io);
-    defer if (sid_copy) |s| self.allocator.free(s);
-    defer if (proto_copy) |p| self.allocator.free(p);
-
-    const req_headers = self.buildRequestHeaders(self.allocator, true, sid_copy, proto_copy) catch {
-        self.failTransport(error.OutOfMemory);
-        return;
+    self.runPost(body, expects_response) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
+        self.inbox.fail(self.io, err);
     };
+}
+
+fn runPost(self: *HttpTransport, body: []u8, expects_response: bool) Transport.Error!void {
+    const io = self.io;
+    const snap = try self.session.snapshot(self.allocator, io);
+    defer snap.deinit(self.allocator);
+
+    const req_headers = try self.headers.buildExtra(self.allocator, true, snap.session_id, snap.protocol_version);
     defer self.allocator.free(req_headers);
 
     var req = self.http_client.request(.POST, self.uri, .{
         .redirect_behavior = .not_allowed,
-        .headers = self.buildStdHeaders(.{ .override = "application/json" }),
+        .headers = self.headers.stdHeaders(.{ .override = "application/json" }),
         .extra_headers = req_headers,
-    }) catch |err| {
-        if (err == error.Canceled) return error.Canceled;
-        if (err == error.OutOfMemory) {
-            self.failTransport(error.OutOfMemory);
-            return;
-        }
-        if (!self.isClosed()) {
-            std.log.warn("MCP HTTP POST connect failed ({s}): {s}", .{ self.url_owned, @errorName(err) });
-            self.failTransport(error.SendFailed);
-        }
-        return;
-    };
+    }) catch |err| return self.mapPostIoError(err, error.SendFailed, "POST connect failed");
+
     var keep_conn = false;
     defer {
         if (!keep_conn) {
@@ -493,170 +469,178 @@ fn executePost(self: *HttpTransport, body: []u8, expects_response: bool) Io.Canc
         req.deinit();
     }
 
-    req.sendBodyComplete(body) catch |err| {
-        try io.checkCancel();
-        if (self.isClosed()) return;
-        std.log.warn("MCP HTTP POST send failed ({s}): {s}", .{ self.url_owned, @errorName(err) });
-        self.failTransport(error.SendFailed);
-        return;
-    };
+    req.sendBodyComplete(body) catch |err|
+        return self.mapPostIoError(err, error.SendFailed, "POST send failed");
 
-    var response = req.receiveHead(&.{}) catch |err| {
-        if (err == error.Canceled) return error.Canceled;
-        try io.checkCancel();
-        if (self.isClosed()) return;
-        std.log.warn("MCP HTTP POST receiveHead failed ({s}): {s}", .{ self.url_owned, @errorName(err) });
-        self.failTransport(error.ReceiveFailed);
-        return;
-    };
+    var response = req.receiveHead(&.{}) catch |err|
+        return self.mapPostIoError(err, error.ReceiveFailed, "POST receiveHead failed");
 
-    // Extract all header metadata BEFORE calling `response.reader()` (which invalidates `response.head` strings).
+    // Extract header metadata before `response.reader()` invalidates `response.head` strings.
     const status = response.head.status;
     const content_kind = classifyContentType(response.head.content_type);
 
     if (status.class() == .success) {
-        var header_it = response.head.iterateHeaders();
-        while (header_it.next()) |h| {
-            if (std.ascii.eqlIgnoreCase(h.name, "mcp-session-id")) {
-                self.updateSessionId(io, h.value) catch {
-                    self.failTransport(error.OutOfMemory);
-                    return;
-                };
-            }
-        }
+        try self.captureSessionId(response.head);
     }
 
     if (status == .accepted or status == .no_content) {
         keep_conn = true;
         if (expects_response) {
             std.log.warn("MCP HTTP server returned {d} for a JSON-RPC request ({s})", .{ @backingInt(status), self.url_owned });
-            self.failTransport(error.ReceiveFailed);
-        }
-        return;
-    }
-
-    if (status == .not_found and sid_copy != null) {
-        self.clearSessionId(io);
-        if (!self.isClosed()) {
-            std.log.warn("MCP HTTP session expired or not found (404) at {s}", .{self.url_owned});
-            self.failTransport(error.TransportClosed);
+            return error.ReceiveFailed;
         }
         return;
     }
 
     if (status.class() != .success) {
-        if (content_kind == .json) json_err: {
-            var transfer_buf: [4096]u8 = undefined;
-            const reader = response.reader(&transfer_buf);
-            const raw_body = self.readBoundedBody(reader) catch |err| {
-                try io.checkCancel();
-                if (self.isClosed()) return;
-                if (err == error.OutOfMemory) {
-                    self.failTransport(error.OutOfMemory);
-                    return;
-                }
-                break :json_err;
-            };
-            keep_conn = true;
-            const trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
-            if (trimmed.len > 0) {
-                const is_rpc_err = self.isValidJsonRpcErrorBody(trimmed) catch {
-                    self.allocator.free(raw_body);
-                    self.failTransport(error.OutOfMemory);
-                    return;
-                };
-                if (is_rpc_err) {
-                    _ = self.pushMessage(raw_body);
-                    return;
-                }
-            }
-            self.allocator.free(raw_body);
-        }
-        if (!self.isClosed()) {
-            std.log.warn("MCP HTTP server returned status {d} ({s})", .{ @backingInt(status), self.url_owned });
-            self.failTransport(error.ReceiveFailed);
-        }
-        return;
+        return self.handleNonSuccessResponse(&response, status, content_kind, snap.session_id != null, &keep_conn);
     }
 
     var transfer_buf: [4096]u8 = undefined;
     const body_reader = response.reader(&transfer_buf);
 
     switch (content_kind) {
-        .json => {
-            const raw_body = self.readBoundedBody(body_reader) catch |err| {
-                try io.checkCancel();
-                if (self.isClosed()) return;
-                if (err == error.OutOfMemory) {
-                    self.failTransport(error.OutOfMemory);
-                    return;
-                }
-                std.log.warn("MCP HTTP failed reading JSON response ({s}): {s}", .{ self.url_owned, @errorName(err) });
-                self.failTransport(error.ReceiveFailed);
-                return;
-            };
-            keep_conn = true;
-
-            const delivered = self.enqueueJsonPayload(raw_body);
-            if (expects_response and delivered == 0 and !self.isClosedOrFailed()) {
-                self.failTransport(error.ReceiveFailed);
-            }
+        .json => try self.readJsonResponse(body_reader, expects_response, &keep_conn),
+        .event_stream => try self.readSseResponse(body_reader, expects_response, &keep_conn),
+        .none, .other => if (expects_response) {
+            const reason = if (content_kind == .none) "missing" else "unsupported";
+            std.log.warn("MCP HTTP 200 response had {s} Content-Type ({s})", .{ reason, self.url_owned });
+            return error.ReceiveFailed;
         },
-        .event_stream => {
-            var sse = SseReader.initWithOptions(self.allocator, body_reader, .{
-                .max_event_bytes = self.max_message_bytes,
-            });
-            defer sse.deinit();
+    }
+}
 
-            var delivered: usize = 0;
-            while (true) {
-                const maybe_ev = sse.nextEvent() catch |err| {
-                    try io.checkCancel();
-                    if (self.isClosed()) return;
-                    if (err == error.OutOfMemory) {
-                        self.failTransport(error.OutOfMemory);
-                        return;
-                    }
-                    std.log.warn("MCP HTTP SSE stream error ({s}): {s}", .{ self.url_owned, @errorName(err) });
-                    self.failTransport(error.ReceiveFailed);
-                    return;
-                };
-                const ev = maybe_ev orelse break;
+fn mapPostIoError(
+    self: *HttpTransport,
+    err: anyerror,
+    fallback: Transport.Error,
+    comptime label: []const u8,
+) Transport.Error!void {
+    if (err == error.Canceled) return error.Canceled;
+    try self.io.checkCancel();
+    if (self.inbox.isClosed(self.io)) return;
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    std.log.warn("MCP HTTP " ++ label ++ " ({s}): {s}", .{ self.url_owned, @errorName(err) });
+    return fallback;
+}
 
-                if (!std.mem.eql(u8, ev.event_type, "message")) continue;
+fn captureSessionId(self: *HttpTransport, head: http.Client.Response.Head) Allocator.Error!void {
+    var header_it = head.iterateHeaders();
+    while (header_it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "mcp-session-id")) {
+            try self.session.setSessionId(self.allocator, self.io, h.value);
+        }
+    }
+}
 
-                const data_copy = self.allocator.dupe(u8, ev.data) catch {
-                    self.failTransport(error.OutOfMemory);
-                    return;
-                };
-                delivered += self.enqueueJsonPayload(data_copy);
-            }
-            keep_conn = true;
+fn handleNonSuccessResponse(
+    self: *HttpTransport,
+    response: *http.Client.Response,
+    status: http.Status,
+    content_kind: ContentKind,
+    had_session: bool,
+    keep_conn: *bool,
+) Transport.Error!void {
+    if (status == .not_found and had_session) {
+        self.session.clearSessionId(self.allocator, self.io);
+        if (!self.inbox.isClosed(self.io)) {
+            std.log.warn("MCP HTTP session expired or not found (404) at {s}", .{self.url_owned});
+        }
+        return error.TransportClosed;
+    }
 
-            if (expects_response and delivered == 0 and !self.isClosedOrFailed()) {
-                std.log.warn("MCP HTTP SSE stream ended without a response ({s})", .{self.url_owned});
-                self.failTransport(error.ReceiveFailed);
-            }
-        },
-        .none => {
-            if (expects_response) {
-                std.log.warn("MCP HTTP 200 response missing Content-Type ({s})", .{self.url_owned});
-                self.failTransport(error.ReceiveFailed);
-            }
-        },
-        .other => {
-            if (expects_response) {
-                std.log.warn("MCP HTTP 200 response had unsupported Content-Type ({s})", .{self.url_owned});
-                self.failTransport(error.ReceiveFailed);
-            }
-        },
+    if (content_kind == .json) {
+        if (try self.tryDeliverJsonRpcError(response, keep_conn)) return;
+    }
+
+    if (!self.inbox.isClosed(self.io)) {
+        std.log.warn("MCP HTTP server returned status {d} ({s})", .{ @backingInt(status), self.url_owned });
+    }
+    return error.ReceiveFailed;
+}
+
+/// Attempts to deliver a JSON-RPC error payload from a non-2xx JSON response.
+/// Returns `true` if handled (delivered or transport closed) and `false` to fall back
+/// to failing the transport with `error.ReceiveFailed`.
+fn tryDeliverJsonRpcError(
+    self: *HttpTransport,
+    response: *http.Client.Response,
+    keep_conn: *bool,
+) Transport.Error!bool {
+    var transfer_buf: [4096]u8 = undefined;
+    const raw_body = self.readBoundedBody(response.reader(&transfer_buf)) catch |err| {
+        try self.io.checkCancel();
+        if (self.inbox.isClosed(self.io)) return true;
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return false;
+    };
+    keep_conn.* = true;
+
+    const trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
+    if (trimmed.len > 0) {
+        const is_rpc_err = self.isValidJsonRpcErrorBody(trimmed) catch |err| {
+            self.allocator.free(raw_body);
+            return err;
+        };
+        if (is_rpc_err) {
+            _ = try self.inbox.push(self.allocator, self.io, raw_body);
+            return true;
+        }
+    }
+
+    self.allocator.free(raw_body);
+    return false;
+}
+
+fn readJsonResponse(
+    self: *HttpTransport,
+    body_reader: *Io.Reader,
+    expects_response: bool,
+    keep_conn: *bool,
+) Transport.Error!void {
+    const raw_body = self.readBoundedBody(body_reader) catch |err|
+        return self.mapPostIoError(err, error.ReceiveFailed, "failed reading JSON response");
+    keep_conn.* = true;
+
+    const delivered = try self.enqueueJsonPayload(raw_body);
+    if (expects_response and delivered == 0 and !self.inbox.isClosed(self.io)) {
+        return error.ReceiveFailed;
+    }
+}
+
+fn readSseResponse(
+    self: *HttpTransport,
+    body_reader: *Io.Reader,
+    expects_response: bool,
+    keep_conn: *bool,
+) Transport.Error!void {
+    var sse = SseReader.initWithOptions(self.allocator, body_reader, .{
+        .max_event_bytes = self.max_message_bytes,
+    });
+    defer sse.deinit();
+
+    var delivered: usize = 0;
+    while (true) {
+        const maybe_ev = sse.nextEvent() catch |err|
+            return self.mapPostIoError(err, error.ReceiveFailed, "SSE stream error");
+        const ev = maybe_ev orelse break;
+        if (!std.mem.eql(u8, ev.event_type, "message")) continue;
+
+        const data_copy = try self.allocator.dupe(u8, ev.data);
+        delivered += try self.enqueueJsonPayload(data_copy);
+    }
+    keep_conn.* = true;
+
+    if (expects_response and delivered == 0 and !self.inbox.isClosed(self.io)) {
+        std.log.warn("MCP HTTP SSE stream ended without a response ({s})", .{self.url_owned});
+        return error.ReceiveFailed;
     }
 }
 
 /// Takes ownership of `raw_body`, enqueuing either a single JSON-RPC message or each
 /// item of a JSON-RPC batch array (for MCP `2025-03-26` compatibility).
 /// Returns the number of enqueued messages.
-fn enqueueJsonPayload(self: *HttpTransport, raw_body: []u8) usize {
+fn enqueueJsonPayload(self: *HttpTransport, raw_body: []u8) Allocator.Error!usize {
     const trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
     if (trimmed.len == 0) {
         self.allocator.free(raw_body);
@@ -664,44 +648,35 @@ fn enqueueJsonPayload(self: *HttpTransport, raw_body: []u8) usize {
     }
 
     if (trimmed[0] == '[') {
-        defer self.allocator.free(raw_body);
         var temp_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer temp_arena.deinit();
 
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, temp_arena.allocator(), trimmed, .{}) catch |err| {
-            if (err == error.OutOfMemory) {
-                self.failTransport(error.OutOfMemory);
-                return 0;
-            }
-            // Let `receive()` classify malformed JSON as `error.InvalidMessage`.
-            const fallback = self.allocator.dupe(u8, trimmed) catch {
-                self.failTransport(error.OutOfMemory);
-                return 0;
-            };
-            return if (self.pushMessage(fallback)) 1 else 0;
+        const maybe_parsed: ?std.json.Value = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            temp_arena.allocator(),
+            trimmed,
+            .{},
+        ) catch |err| switch (err) {
+            error.OutOfMemory => {
+                self.allocator.free(raw_body);
+                return error.OutOfMemory;
+            },
+            else => null,
         };
 
-        if (parsed != .array) {
-            const fallback = self.allocator.dupe(u8, trimmed) catch {
-                self.failTransport(error.OutOfMemory);
-                return 0;
-            };
-            return if (self.pushMessage(fallback)) 1 else 0;
-        }
-
-        var count: usize = 0;
-        for (parsed.array.items) |elem| {
-            const elem_json = common.json.stringifyAlloc(self.allocator, elem, .{}) catch {
-                self.failTransport(error.OutOfMemory);
-                return count;
-            };
-            if (!self.pushMessage(elem_json)) return count;
-            count += 1;
-        }
-        return count;
+        if (maybe_parsed) |parsed| if (parsed == .array) {
+            defer self.allocator.free(raw_body);
+            var count: usize = 0;
+            for (parsed.array.items) |elem| {
+                const elem_json = try common.json.stringifyAlloc(self.allocator, elem, .{});
+                if (!try self.inbox.push(self.allocator, self.io, elem_json)) return count;
+                count += 1;
+            }
+            return count;
+        };
     }
 
-    return if (self.pushMessage(raw_body)) 1 else 0;
+    return if (try self.inbox.push(self.allocator, self.io, raw_body)) 1 else 0;
 }
 
 fn isValidJsonRpcErrorBody(self: *const HttpTransport, body: []const u8) Allocator.Error!bool {
@@ -737,17 +712,39 @@ fn readBoundedBody(self: *const HttpTransport, reader: *Io.Reader) (Allocator.Er
     return try out.toOwnedSlice();
 }
 
+fn terminateSessionBestEffort(self: *HttpTransport, io: Io) void {
+    if (self.close_timeout_ms == 0) return;
+
+    const snap = self.session.snapshot(self.allocator, io) catch return;
+    defer snap.deinit(self.allocator);
+    const sid = snap.session_id orelse return;
+
+    var done_event: Io.Event = .unset;
+    var del_fut = io.concurrent(sendDeleteSession, .{ self, sid, snap.protocol_version, &done_event }) catch return;
+    const timeout: Io.Timeout = .{
+        .duration = .{
+            .raw = .fromMilliseconds(@intCast(self.close_timeout_ms)),
+            .clock = .awake,
+        },
+    };
+    done_event.waitTimeout(io, timeout) catch {
+        del_fut.cancel(io);
+        return;
+    };
+    del_fut.await(io);
+}
+
 fn sendDeleteSession(self: *HttpTransport, session_id: []const u8, protocol_version: ?[]const u8, done_event: *Io.Event) void {
     // Allow `close()`'s timeout to cancel a hung DELETE request.
     _ = self.io.swapCancelProtection(.unblocked);
     defer done_event.set(self.io);
 
-    const req_headers = self.buildRequestHeaders(self.allocator, false, session_id, protocol_version) catch return;
+    const req_headers = self.headers.buildExtra(self.allocator, false, session_id, protocol_version) catch return;
     defer self.allocator.free(req_headers);
 
     var req = self.http_client.request(.DELETE, self.uri, .{
         .redirect_behavior = .not_allowed,
-        .headers = self.buildStdHeaders(.omit),
+        .headers = self.headers.stdHeaders(.omit),
         .extra_headers = req_headers,
     }) catch return;
     defer {
@@ -819,329 +816,56 @@ fn isTransportManagedHeader(name: []const u8) bool {
 
 // --- Tests ---
 
-const MockHttpMcpServer = struct {
-    const Mode = enum {
-        json_ok,
-        sse_ok,
-        sse_with_ping,
-        delete_405,
-        status_400_jsonrpc_err,
-        status_404_after_init,
-        status_500_plain,
-        status_202_on_request,
-        hang_on_call,
-    };
+const FakeHttpServer = @import("testing/FakeHttpServer.zig");
 
+const TestHarness = struct {
     allocator: Allocator,
     io: Io,
-    net_server: Io.net.Server,
-    mode: Mode,
-    mutex: Io.Mutex = .init,
-    stopping: bool = false,
-    delete_received: bool = false,
-    saw_auth_header: bool = false,
-    saw_custom_header: bool = false,
-    saw_protocol_version: bool = false,
-    saw_session_id_on_initialized: bool = false,
-    saw_session_id_on_list: bool = false,
-    saw_ping_reply: bool = false,
-    ping_reply_event: Io.Event = .unset,
-    conn_group: Io.Group = .init,
+    srv: *FakeHttpServer,
+    url: []u8,
+    transport: *HttpTransport,
+    client: *Client,
+    arena: std.heap.ArenaAllocator,
 
-    fn start(allocator: Allocator, io: Io, mode: Mode) !*MockHttpMcpServer {
-        const addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-        const net_server = try addr.listen(io, .{ .reuse_address = true });
+    const InitOpts = struct {
+        headers: []const Header = &.{},
+        http_client: ?*http.Client = null,
+        close_timeout_ms: u64 = 2_000,
+        call_timeout_ms: ?u64 = 60_000,
+    };
 
-        const self = try allocator.create(MockHttpMcpServer);
-        self.* = .{
+    fn init(allocator: Allocator, io: Io, mode: FakeHttpServer.Mode, opts: InitOpts) !TestHarness {
+        const srv = try FakeHttpServer.start(allocator, io, mode);
+        errdefer srv.stop();
+        const url = try srv.urlAlloc(allocator);
+        errdefer allocator.free(url);
+        const transport = try HttpTransport.init(allocator, io, .{
+            .url = url,
+            .headers = opts.headers,
+            .http_client = opts.http_client,
+            .close_timeout_ms = opts.close_timeout_ms,
+        });
+        errdefer transport.deinit(io);
+        const client = try Client.init(allocator, io, transport.asTransport(), .{
+            .call_timeout_ms = opts.call_timeout_ms,
+        });
+        return .{
             .allocator = allocator,
             .io = io,
-            .net_server = net_server,
-            .mode = mode,
+            .srv = srv,
+            .url = url,
+            .transport = transport,
+            .client = client,
+            .arena = std.heap.ArenaAllocator.init(allocator),
         };
-        try self.conn_group.concurrent(io, acceptLoop, .{self});
-        return self;
     }
 
-    fn urlAlloc(self: *const MockHttpMcpServer, allocator: Allocator) ![]u8 {
-        const port = self.net_server.socket.address.getPort();
-        return try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/mcp", .{port});
-    }
-
-    fn stop(self: *MockHttpMcpServer) void {
-        self.mutex.lockUncancelable(self.io);
-        self.stopping = true;
-        self.mutex.unlock(self.io);
-        self.ping_reply_event.set(self.io);
-        self.net_server.deinit(self.io);
-        self.conn_group.cancel(self.io);
-        self.allocator.destroy(self);
-    }
-
-    fn acceptLoop(self: *MockHttpMcpServer) Io.Cancelable!void {
-        while (true) {
-            const stream = self.net_server.accept(self.io) catch |err| {
-                if (err == error.Canceled) return error.Canceled;
-                return;
-            };
-            self.conn_group.concurrent(self.io, handleConnection, .{ self, stream }) catch {
-                stream.close(self.io);
-            };
-        }
-    }
-
-    fn handleConnection(self: *MockHttpMcpServer, stream: Io.net.Stream) Io.Cancelable!void {
-        defer stream.close(self.io);
-
-        var read_buf: [8192]u8 = undefined;
-        var write_buf: [8192]u8 = undefined;
-        var sr = stream.reader(self.io, &read_buf);
-        var sw = stream.writer(self.io, &write_buf);
-        var http_server = http.Server.init(&sr.interface, &sw.interface);
-
-        while (true) {
-            var request = http_server.receiveHead() catch return;
-
-            var has_accept_json = false;
-            var has_accept_sse = false;
-            var req_session_id: ?[]u8 = null;
-            defer if (req_session_id) |s| self.allocator.free(s);
-            var req_proto: ?[]u8 = null;
-            defer if (req_proto) |p| self.allocator.free(p);
-
-            var it = request.iterateHeaders();
-            while (it.next()) |h| {
-                if (std.ascii.eqlIgnoreCase(h.name, "accept")) {
-                    if (std.mem.indexOf(u8, h.value, "application/json") != null) has_accept_json = true;
-                    if (std.mem.indexOf(u8, h.value, "text/event-stream") != null) has_accept_sse = true;
-                } else if (std.ascii.eqlIgnoreCase(h.name, "authorization") and std.mem.eql(u8, h.value, "Bearer tok-123")) {
-                    self.mutex.lockUncancelable(self.io);
-                    self.saw_auth_header = true;
-                    self.mutex.unlock(self.io);
-                } else if (std.ascii.eqlIgnoreCase(h.name, "x-custom") and std.mem.eql(u8, h.value, "val-42")) {
-                    self.mutex.lockUncancelable(self.io);
-                    self.saw_custom_header = true;
-                    self.mutex.unlock(self.io);
-                } else if (std.ascii.eqlIgnoreCase(h.name, "mcp-session-id")) {
-                    req_session_id = self.allocator.dupe(u8, h.value) catch null;
-                } else if (std.ascii.eqlIgnoreCase(h.name, "mcp-protocol-version")) {
-                    req_proto = self.allocator.dupe(u8, h.value) catch null;
-                }
-            }
-
-            if (request.head.method == .DELETE) {
-                self.mutex.lockUncancelable(self.io);
-                self.delete_received = true;
-                self.mutex.unlock(self.io);
-                const status: http.Status = if (self.mode == .delete_405) .method_not_allowed else .ok;
-                request.respond("", .{ .status = status }) catch return;
-                continue;
-            }
-
-            // Enforce FastMCP's strict Accept header check on POST.
-            if (!has_accept_json or !has_accept_sse) {
-                request.respond("Not Acceptable", .{ .status = .not_acceptable }) catch return;
-                continue;
-            }
-
-            var body_transfer: [4096]u8 = undefined;
-            const body_reader = request.readerExpectNone(&body_transfer);
-            var body_out: Io.Writer.Allocating = .init(self.allocator);
-            defer body_out.deinit();
-            _ = body_reader.streamRemaining(&body_out.writer) catch return;
-            const body_str = body_out.written();
-
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena.deinit();
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body_str, .{}) catch {
-                request.respond("bad json", .{ .status = .bad_request }) catch return;
-                continue;
-            };
-            const msg = json_rpc.parseIncomingMessage(parsed) catch {
-                request.respond("bad jsonrpc", .{ .status = .bad_request }) catch return;
-                continue;
-            };
-
-            switch (msg) {
-                .notification => |notif| {
-                    if (std.mem.eql(u8, notif.method, "notifications/initialized")) {
-                        self.mutex.lockUncancelable(self.io);
-                        if (req_session_id) |sid| {
-                            if (std.mem.eql(u8, sid, "sess-abc-123")) self.saw_session_id_on_initialized = true;
-                        }
-                        if (req_proto) |pv| {
-                            if (std.mem.eql(u8, pv, "2025-06-18")) self.saw_protocol_version = true;
-                        }
-                        self.mutex.unlock(self.io);
-                    }
-                    request.respond("", .{ .status = .accepted }) catch return;
-                },
-                .response => |resp| {
-                    if (resp.id == .string and std.mem.eql(u8, resp.id.string, "srv-ping")) {
-                        self.mutex.lockUncancelable(self.io);
-                        self.saw_ping_reply = true;
-                        self.mutex.unlock(self.io);
-                        self.ping_reply_event.set(self.io);
-                    }
-                    request.respond("", .{ .status = .accepted }) catch return;
-                },
-                .request => |req_msg| {
-                    const id_int = req_msg.id.integer;
-                    if (std.mem.eql(u8, req_msg.method, "initialize")) {
-                        if (self.mode == .status_500_plain) {
-                            request.respond("Internal Server Error", .{
-                                .status = .internal_server_error,
-                                .extra_headers = &.{.{ .name = "content-type", .value = "text/plain" }},
-                            }) catch return;
-                            continue;
-                        }
-                        if (self.mode == .status_202_on_request) {
-                            request.respond("", .{ .status = .accepted }) catch return;
-                            continue;
-                        }
-                        const resp_json = std.fmt.allocPrint(
-                            arena.allocator(),
-                            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"mock-http\",\"version\":\"1.0\"}}}}}}",
-                            .{id_int},
-                        ) catch return;
-
-                        if (self.mode == .sse_ok or self.mode == .sse_with_ping) {
-                            const sse_body = std.fmt.allocPrint(
-                                arena.allocator(),
-                                "id: init-1\ndata:\n\nevent: message\ndata: {s}\n\n",
-                                .{resp_json},
-                            ) catch return;
-                            request.respond(sse_body, .{
-                                .status = .ok,
-                                .extra_headers = &.{
-                                    .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
-                                    .{ .name = "mcp-session-id", .value = "sess-abc-123" },
-                                },
-                            }) catch return;
-                        } else {
-                            request.respond(resp_json, .{
-                                .status = .ok,
-                                .extra_headers = &.{
-                                    .{ .name = "content-type", .value = "application/json" },
-                                    .{ .name = "mcp-session-id", .value = "sess-abc-123" },
-                                },
-                            }) catch return;
-                        }
-                    } else if (std.mem.eql(u8, req_msg.method, "tools/list")) {
-                        self.mutex.lockUncancelable(self.io);
-                        if (req_session_id) |sid| {
-                            if (std.mem.eql(u8, sid, "sess-abc-123")) self.saw_session_id_on_list = true;
-                        }
-                        self.mutex.unlock(self.io);
-
-                        if (self.mode == .status_404_after_init) {
-                            request.respond("Session expired", .{ .status = .not_found }) catch return;
-                            continue;
-                        }
-
-                        const resp_json = std.fmt.allocPrint(
-                            arena.allocator(),
-                            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"tools\":[{{\"name\":\"echo\",\"description\":\"Echo\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"msg\":{{\"type\":\"string\"}}}},\"required\":[\"msg\"]}}}}]}}}}",
-                            .{id_int},
-                        ) catch return;
-
-                        if (self.mode == .sse_ok or self.mode == .sse_with_ping) {
-                            const sse_body = std.fmt.allocPrint(arena.allocator(), "event: message\ndata: {s}\n\n", .{resp_json}) catch return;
-                            request.respond(sse_body, .{
-                                .status = .ok,
-                                .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
-                            }) catch return;
-                        } else {
-                            request.respond(resp_json, .{
-                                .status = .ok,
-                                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
-                            }) catch return;
-                        }
-                    } else if (std.mem.eql(u8, req_msg.method, "tools/call")) {
-                        if (self.mode == .hang_on_call) {
-                            // Block until server stops so we can verify `close()` cancels hung requests.
-                            self.ping_reply_event.wait(self.io) catch return error.Canceled;
-                            return;
-                        }
-                        if (self.mode == .status_400_jsonrpc_err) {
-                            const err_json = std.fmt.allocPrint(
-                                arena.allocator(),
-                                "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32602,\"message\":\"Bad tool args\"}}}}",
-                                .{id_int},
-                            ) catch return;
-                            request.respond(err_json, .{
-                                .status = .bad_request,
-                                .extra_headers = &.{
-                                    .{ .name = "content-type", .value = "application/json" },
-                                    .{ .name = "mcp-session-id", .value = "bogus-error-session" },
-                                },
-                            }) catch return;
-                            continue;
-                        }
-
-                        const msg_arg: []const u8 = blk: {
-                            const p = req_msg.params orelse break :blk "";
-                            const args = p.object.get("arguments") orelse break :blk "";
-                            if (args != .object) break :blk "";
-                            const m = args.object.get("msg") orelse break :blk "";
-                            break :blk if (m == .string) m.string else "";
-                        };
-
-                        if (self.mode == .sse_with_ping) {
-                            var resp_buf: [1024]u8 = undefined;
-                            var stream_resp = request.respondStreaming(&resp_buf, .{
-                                .respond_options = .{
-                                    .status = .ok,
-                                    .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
-                                },
-                            }) catch return;
-
-                            // First send a server-initiated ping over the SSE stream and flush.
-                            stream_resp.writer.writeAll(
-                                ": keepalive\n" ++
-                                    "event: message\n" ++
-                                    "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":50}}\n\n" ++
-                                    "event: message\n" ++
-                                    "data: {\"jsonrpc\":\"2.0\",\"id\":\"srv-ping\",\"method\":\"ping\"}\n\n",
-                            ) catch return;
-                            stream_resp.writer.flush() catch return;
-                            stream_resp.flush() catch return;
-
-                            // Wait for client's concurrent POST reply to the ping before finishing the tool call!
-                            self.ping_reply_event.wait(self.io) catch return error.Canceled;
-
-                            const final_json = std.fmt.allocPrint(
-                                arena.allocator(),
-                                "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"echo:{s}\"}}]}}}}\n\n",
-                                .{ id_int, msg_arg },
-                            ) catch return;
-                            stream_resp.writer.writeAll(final_json) catch return;
-                            stream_resp.end() catch return;
-                        } else if (self.mode == .sse_ok) {
-                            const sse_body = std.fmt.allocPrint(
-                                arena.allocator(),
-                                "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"echo:{s}\"}}]}}}}\n\n",
-                                .{ id_int, msg_arg },
-                            ) catch return;
-                            request.respond(sse_body, .{
-                                .status = .ok,
-                                .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
-                            }) catch return;
-                        } else {
-                            const resp_json = std.fmt.allocPrint(
-                                arena.allocator(),
-                                "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"echo:{s}\"}}]}}}}\n",
-                                .{ id_int, msg_arg },
-                            ) catch return;
-                            request.respond(resp_json, .{
-                                .status = .ok,
-                                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
-                            }) catch return;
-                        }
-                    }
-                },
-            }
-        }
+    fn deinit(self: *TestHarness) void {
+        self.arena.deinit();
+        self.client.deinit();
+        self.transport.deinit(self.io);
+        self.allocator.free(self.url);
+        self.srv.stop();
     }
 };
 
@@ -1176,18 +900,11 @@ test "HttpTransport JSON flow: headers, Mcp-Session-Id, MCP-Protocol-Version, co
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    const srv = try MockHttpMcpServer.start(allocator, io, .json_ok);
-    defer srv.stop();
-
-    const url = try srv.urlAlloc(allocator);
-    defer allocator.free(url);
-
     // Use a shared std.http.Client to verify borrowed-client lifecycle too.
     var shared_http: http.Client = .{ .allocator = allocator, .io = io };
     defer shared_http.deinit();
 
-    const transport = try HttpTransport.init(allocator, io, .{
-        .url = url,
+    var h = try TestHarness.init(allocator, io, .json_ok, .{
         .http_client = &shared_http,
         .headers = &.{
             .{ .name = "Authorization", .value = "Bearer tok-123" },
@@ -1197,22 +914,15 @@ test "HttpTransport JSON flow: headers, Mcp-Session-Id, MCP-Protocol-Version, co
             .{ .name = "Mcp-Session-Id", .value = "spoofed" },
         },
     });
-    defer transport.deinit(io);
+    defer h.deinit();
 
-    const client = try Client.init(allocator, io, transport.asTransport(), .{});
-    defer client.deinit();
-
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-
-    const init_res = try client.initialize(arena.allocator());
+    const init_res = try h.client.initialize(h.arena.allocator());
     try std.testing.expectEqualStrings("2025-06-18", init_res.protocolVersion);
 
-    const tools = try client.listTools(arena.allocator());
+    const tools = try h.client.listTools(h.arena.allocator());
     try std.testing.expectEqual(@as(usize, 1), tools.len);
     try std.testing.expectEqualStrings("echo", tools[0].name);
 
-    // Run two concurrent tools/call requests simultaneously.
     const Caller = struct {
         fn call(c: *Client, alloc: Allocator, text: []const u8) ![]u8 {
             var a = std.heap.ArenaAllocator.init(alloc);
@@ -1224,8 +934,8 @@ test "HttpTransport JSON flow: headers, Mcp-Session-Id, MCP-Protocol-Version, co
         }
     };
 
-    var f1 = try io.concurrent(Caller.call, .{ client, allocator, "one" });
-    var f2 = try io.concurrent(Caller.call, .{ client, allocator, "two" });
+    var f1 = try io.concurrent(Caller.call, .{ h.client, allocator, "one" });
+    var f2 = try io.concurrent(Caller.call, .{ h.client, allocator, "two" });
     const r1 = try f1.await(io);
     defer allocator.free(r1);
     const r2 = try f2.await(io);
@@ -1234,178 +944,107 @@ test "HttpTransport JSON flow: headers, Mcp-Session-Id, MCP-Protocol-Version, co
     try std.testing.expectEqualStrings("echo:one", r1);
     try std.testing.expectEqualStrings("echo:two", r2);
 
-    transport.close(io);
+    h.transport.close(io);
 
-    try std.testing.expect(srv.saw_auth_header);
-    try std.testing.expect(srv.saw_custom_header);
-    try std.testing.expect(srv.saw_session_id_on_initialized);
-    try std.testing.expect(srv.saw_protocol_version);
-    try std.testing.expect(srv.saw_session_id_on_list);
-    try std.testing.expect(srv.delete_received);
+    try std.testing.expect(h.srv.saw_auth_header);
+    try std.testing.expect(h.srv.saw_custom_header);
+    try std.testing.expect(h.srv.saw_session_id_on_initialized);
+    try std.testing.expect(h.srv.saw_protocol_version);
+    try std.testing.expect(h.srv.saw_session_id_on_list);
+    try std.testing.expect(h.srv.delete_received);
 }
 
 test "HttpTransport SSE flow handles priming events and mid-stream server ping without deadlock" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    const srv = try MockHttpMcpServer.start(allocator, io, .sse_with_ping);
-    defer srv.stop();
-
-    const url = try srv.urlAlloc(allocator);
-    defer allocator.free(url);
-
     // Test with owned fallback http_client (http_client = null).
-    const transport = try HttpTransport.init(allocator, io, .{ .url = url });
-    defer transport.deinit(io);
+    var h = try TestHarness.init(allocator, io, .sse_with_ping, .{});
+    defer h.deinit();
 
-    const client = try Client.init(allocator, io, transport.asTransport(), .{});
-    defer client.deinit();
-
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-
-    _ = try client.initialize(arena.allocator());
-    const tools = try client.listTools(arena.allocator());
+    _ = try h.client.initialize(h.arena.allocator());
+    const tools = try h.client.listTools(h.arena.allocator());
     try std.testing.expectEqual(@as(usize, 1), tools.len);
 
     var args_obj: std.json.ObjectMap = .empty;
-    try args_obj.put(arena.allocator(), "msg", .{ .string = "streamed" });
-    const outcome = try client.callTool(arena.allocator(), "echo", .{ .object = args_obj });
+    try args_obj.put(h.arena.allocator(), "msg", .{ .string = "streamed" });
+    const outcome = try h.client.callTool(h.arena.allocator(), "echo", .{ .object = args_obj });
     try std.testing.expectEqualStrings("echo:streamed", outcome.ok.content[0].text.text);
-    try std.testing.expect(srv.saw_ping_reply);
+    try std.testing.expect(h.srv.saw_ping_reply);
 }
 
-test "HttpTransport handles HTTP 400 JSON-RPC error, 404 session expiry, 405 DELETE, 500 plain, 202 on request, and hung cancellation" {
+test "HttpTransport delivers HTTP 400 JSON-RPC error without killing transport or overwriting session ID" {
+    var h = try TestHarness.init(std.testing.allocator, std.testing.io, .status_400_jsonrpc_err, .{});
+    defer h.deinit();
+
+    _ = try h.client.initialize(h.arena.allocator());
+
+    const outcome = try h.client.callTool(h.arena.allocator(), "echo", .{ .object = .empty });
+    try std.testing.expect(outcome == .rpc_error);
+    try std.testing.expectEqual(@as(i64, -32602), outcome.rpc_error.code);
+    try std.testing.expectEqualStrings("Bad tool args", outcome.rpc_error.message);
+
+    // Transport is still healthy for subsequent requests and preserved its original session ID.
+    const tools = try h.client.listTools(h.arena.allocator());
+    try std.testing.expectEqual(@as(usize, 1), tools.len);
+    try std.testing.expect(h.srv.saw_session_id_on_list);
+}
+
+test "HttpTransport treats HTTP 404 with active session as TransportClosed and skips DELETE" {
+    var h = try TestHarness.init(std.testing.allocator, std.testing.io, .status_404_after_init, .{});
+    defer h.deinit();
+
+    _ = try h.client.initialize(h.arena.allocator());
+    try std.testing.expectError(error.TransportClosed, h.client.listTools(h.arena.allocator()));
+    h.transport.close(std.testing.io);
+    try std.testing.expect(!h.srv.delete_received);
+}
+
+test "HttpTransport ignores HTTP 405 on teardown DELETE" {
+    var h = try TestHarness.init(std.testing.allocator, std.testing.io, .delete_405, .{});
+    defer h.deinit();
+
+    _ = try h.client.initialize(h.arena.allocator());
+    h.transport.close(std.testing.io);
+    try std.testing.expect(h.srv.delete_received);
+}
+
+test "HttpTransport fails fast on non-JSON HTTP 500" {
+    var h = try TestHarness.init(std.testing.allocator, std.testing.io, .status_500_plain, .{});
+    defer h.deinit();
+
+    try std.testing.expectError(error.ReceiveFailed, h.client.initialize(h.arena.allocator()));
+}
+
+test "HttpTransport fails fast on HTTP 202 for a JSON-RPC request" {
+    var h = try TestHarness.init(std.testing.allocator, std.testing.io, .status_202_on_request, .{});
+    defer h.deinit();
+
+    try std.testing.expectError(error.ReceiveFailed, h.client.initialize(h.arena.allocator()));
+}
+
+test "HttpTransport cancels hung POST cleanly on close" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. HTTP 400 carrying a valid JSON-RPC error delivers .rpc_error without killing the transport.
-    {
-        const srv = try MockHttpMcpServer.start(allocator, io, .status_400_jsonrpc_err);
-        defer srv.stop();
-        const url = try srv.urlAlloc(allocator);
-        defer allocator.free(url);
+    var h = try TestHarness.init(allocator, io, .hang_on_call, .{
+        .close_timeout_ms = 200,
+        .call_timeout_ms = 5_000,
+    });
+    defer h.deinit();
 
-        const transport = try HttpTransport.init(allocator, io, .{ .url = url });
-        defer transport.deinit(io);
-        const client = try Client.init(allocator, io, transport.asTransport(), .{});
-        defer client.deinit();
+    _ = try h.client.initialize(h.arena.allocator());
 
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        _ = try client.initialize(arena.allocator());
+    const Caller = struct {
+        fn run(c: *Client, alloc: Allocator) Client.Error!void {
+            var a = std.heap.ArenaAllocator.init(alloc);
+            defer a.deinit();
+            _ = try c.callTool(a.allocator(), "echo", .{ .object = .empty });
+        }
+    };
 
-        const outcome = try client.callTool(arena.allocator(), "echo", .{ .object = .empty });
-        try std.testing.expect(outcome == .rpc_error);
-        try std.testing.expectEqual(@as(i64, -32602), outcome.rpc_error.code);
-        try std.testing.expectEqualStrings("Bad tool args", outcome.rpc_error.message);
-
-        // Transport is still healthy for subsequent requests and preserved its original session ID.
-        const tools = try client.listTools(arena.allocator());
-        try std.testing.expectEqual(@as(usize, 1), tools.len);
-        try std.testing.expect(srv.saw_session_id_on_list);
-    }
-
-    // 2. HTTP 404 with active session returns TransportClosed and clears session_id (no doomed DELETE).
-    {
-        const srv = try MockHttpMcpServer.start(allocator, io, .status_404_after_init);
-        defer srv.stop();
-        const url = try srv.urlAlloc(allocator);
-        defer allocator.free(url);
-
-        const transport = try HttpTransport.init(allocator, io, .{ .url = url });
-        defer transport.deinit(io);
-        const client = try Client.init(allocator, io, transport.asTransport(), .{});
-        defer client.deinit();
-
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        _ = try client.initialize(arena.allocator());
-        try std.testing.expectError(error.TransportClosed, client.listTools(arena.allocator()));
-        transport.close(io);
-        try std.testing.expect(!srv.delete_received);
-    }
-
-    // 3. HTTP 405 on DELETE is ignored cleanly during close.
-    {
-        const srv = try MockHttpMcpServer.start(allocator, io, .delete_405);
-        defer srv.stop();
-        const url = try srv.urlAlloc(allocator);
-        defer allocator.free(url);
-
-        const transport = try HttpTransport.init(allocator, io, .{ .url = url });
-        defer transport.deinit(io);
-        const client = try Client.init(allocator, io, transport.asTransport(), .{});
-        defer client.deinit();
-
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        _ = try client.initialize(arena.allocator());
-        transport.close(io);
-        try std.testing.expect(srv.delete_received);
-    }
-
-    // 4. Non-JSON HTTP 500 fails fast with ReceiveFailed.
-    {
-        const srv = try MockHttpMcpServer.start(allocator, io, .status_500_plain);
-        defer srv.stop();
-        const url = try srv.urlAlloc(allocator);
-        defer allocator.free(url);
-
-        const transport = try HttpTransport.init(allocator, io, .{ .url = url });
-        defer transport.deinit(io);
-        const client = try Client.init(allocator, io, transport.asTransport(), .{});
-        defer client.deinit();
-
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        try std.testing.expectError(error.ReceiveFailed, client.initialize(arena.allocator()));
-    }
-
-    // 5. HTTP 202 on a JSON-RPC request fails fast with ReceiveFailed.
-    {
-        const srv = try MockHttpMcpServer.start(allocator, io, .status_202_on_request);
-        defer srv.stop();
-        const url = try srv.urlAlloc(allocator);
-        defer allocator.free(url);
-
-        const transport = try HttpTransport.init(allocator, io, .{ .url = url });
-        defer transport.deinit(io);
-        const client = try Client.init(allocator, io, transport.asTransport(), .{});
-        defer client.deinit();
-
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        try std.testing.expectError(error.ReceiveFailed, client.initialize(arena.allocator()));
-    }
-
-    // 6. Hung POST is cancelled cleanly by close/deinit without leaking connections or memory.
-    {
-        const srv = try MockHttpMcpServer.start(allocator, io, .hang_on_call);
-        defer srv.stop();
-        const url = try srv.urlAlloc(allocator);
-        defer allocator.free(url);
-
-        const transport = try HttpTransport.init(allocator, io, .{ .url = url, .close_timeout_ms = 200 });
-        defer transport.deinit(io);
-        const client = try Client.init(allocator, io, transport.asTransport(), .{ .call_timeout_ms = 5_000 });
-        defer client.deinit();
-
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        _ = try client.initialize(arena.allocator());
-
-        const Caller = struct {
-            fn run(c: *Client, alloc: Allocator) Client.Error!void {
-                var a = std.heap.ArenaAllocator.init(alloc);
-                defer a.deinit();
-                _ = try c.callTool(a.allocator(), "echo", .{ .object = .empty });
-            }
-        };
-
-        var call_fut = try io.concurrent(Caller.run, .{ client, allocator });
-        try io.sleep(.fromMilliseconds(30), .awake);
-        transport.close(io);
-        try std.testing.expectError(error.TransportClosed, call_fut.await(io));
-    }
+    var call_fut = try io.concurrent(Caller.run, .{ h.client, allocator });
+    try io.sleep(.fromMilliseconds(30), .awake);
+    h.transport.close(io);
+    try std.testing.expectError(error.TransportClosed, call_fut.await(io));
 }
