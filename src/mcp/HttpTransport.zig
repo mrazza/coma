@@ -746,19 +746,16 @@ fn sendDeleteSession(self: *HttpTransport, session_id: []const u8, protocol_vers
     const req_headers = self.headers.buildExtra(self.allocator, false, session_id, protocol_version) catch return;
     defer self.allocator.free(req_headers);
 
-    var req = self.http_client.request(.DELETE, self.uri, .{
-        .redirect_behavior = .not_allowed,
-        .headers = self.headers.stdHeaders(.omit),
-        .extra_headers = req_headers,
+    var req: http.Client.Request = undefined;
+    _ = common.http.sendAndReceiveHead(self.http_client, .DELETE, self.uri, &req, .{
+        .request_options = .{
+            .redirect_behavior = .not_allowed,
+            .headers = self.headers.stdHeaders(.omit),
+            .extra_headers = req_headers,
+        },
     }) catch return;
-    defer {
-        // Close teardown connections rather than draining potentially large/slow DELETE or 405 bodies.
-        if (req.connection) |conn| conn.closing = true;
-        req.deinit();
-    }
-
-    req.sendBodiless() catch return;
-    _ = req.receiveHead(&.{}) catch return;
+    // Close teardown connections rather than draining potentially large/slow DELETE or 405 bodies.
+    common.http.abortRequest(&req);
 }
 
 fn classifyContentType(maybe_ct: ?[]const u8) ContentKind {
@@ -1067,6 +1064,7 @@ test "HttpTransport retries stale keep-alive socket on same transport and across
     defer allocator.free(url);
 
     // Session 1: initialize + notifications/initialized + listTools all cross closed idle sockets.
+    // Disable DELETE here so Session 1 leaves a stale pooled socket for Session 2 to recover from.
     {
         const transport = try HttpTransport.init(allocator, io, .{
             .url = url,
@@ -1090,12 +1088,12 @@ test "HttpTransport retries stale keep-alive socket on same transport and across
     try io.sleep(.fromMilliseconds(20), .awake);
 
     // Session 2 (mirrors ACP session/new retry sharing the same std.http.Client):
-    // must recover from the stale pooled socket left by Session 1.
+    // must recover from the stale pooled socket left by Session 1, and its teardown
+    // DELETE must also recover from the stale pooled socket left after `initialize`.
     {
         const transport = try HttpTransport.init(allocator, io, .{
             .url = url,
             .http_client = &shared_http,
-            .close_timeout_ms = 0,
         });
         defer transport.deinit(io);
         const client = try Client.init(allocator, io, transport.asTransport(), .{});
@@ -1106,6 +1104,9 @@ test "HttpTransport retries stale keep-alive socket on same transport and across
 
         const init_res = try client.initialize(arena.allocator());
         try std.testing.expectEqualStrings("2025-06-18", init_res.protocolVersion);
+        try io.sleep(.fromMilliseconds(20), .awake);
+        transport.close(io);
+        try std.testing.expect(srv.delete_received);
     }
 }
 
