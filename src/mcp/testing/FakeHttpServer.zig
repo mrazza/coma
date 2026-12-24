@@ -91,8 +91,8 @@ pub fn stop(self: *FakeHttpServer) void {
     self.mutex.unlock(self.io);
     self.ping_reply_event.set(self.io);
     self.call_barrier_event.set(self.io);
-    self.net_server.deinit(self.io);
     self.conn_group.cancel(self.io);
+    self.net_server.deinit(self.io);
     self.allocator.destroy(self);
 }
 

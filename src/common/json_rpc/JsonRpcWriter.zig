@@ -265,22 +265,19 @@ test "writeRawMessage - handles short writes" {
     const ShortSink = struct {
         out: std.ArrayList(u8) = .empty,
         allocator: Allocator,
-        writer_buf: [4]u8 = undefined,
         interface: Io.Writer,
         drain_calls: usize = 0,
 
-        fn init(alloc: Allocator) @This() {
-            var self: @This() = .{
+        fn init(alloc: Allocator, writer_buf: []u8) @This() {
+            return .{
                 .allocator = alloc,
-                .interface = undefined,
-            };
-            self.interface = .{
-                .vtable = &.{
-                    .drain = drain,
+                .interface = .{
+                    .vtable = &.{
+                        .drain = drain,
+                    },
+                    .buffer = writer_buf,
                 },
-                .buffer = &self.writer_buf,
             };
-            return self;
         }
 
         fn deinit(self: *@This()) void {
@@ -315,7 +312,8 @@ test "writeRawMessage - handles short writes" {
 
     // Without headers
     {
-        var sink = ShortSink.init(allocator);
+        var writer_buf: [4]u8 = undefined;
+        var sink = ShortSink.init(allocator, &writer_buf);
         defer sink.deinit();
 
         var writer = JsonRpcWriter.init(allocator, &sink.interface);
@@ -328,7 +326,8 @@ test "writeRawMessage - handles short writes" {
 
     // With headers
     {
-        var sink = ShortSink.init(allocator);
+        var writer_buf: [4]u8 = undefined;
+        var sink = ShortSink.init(allocator, &writer_buf);
         defer sink.deinit();
 
         var writer = JsonRpcWriter.init(allocator, &sink.interface);

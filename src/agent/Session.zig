@@ -1923,8 +1923,8 @@ test "Session.init supports HTTP MCP servers with shared http_client, mixed stdi
         }
 
         fn stop(self: *@This()) void {
-            self.net_server.deinit(self.io);
             self.group.cancel(self.io);
+            self.net_server.deinit(self.io);
             self.allocator.destroy(self);
         }
 

@@ -886,13 +886,12 @@ test "Server session/new cwd is used by shell tool during session/prompt" {
         remaining: []const u8,
         done: *Io.Event,
         io: Io,
-        buf: [128]u8 = undefined,
 
-        fn init(data: []const u8, done_event: *Io.Event, reader_io: Io) @This() {
-            var self: @This() = .{
+        fn init(data: []const u8, done_event: *Io.Event, reader_io: Io, buf: []u8) @This() {
+            return .{
                 .reader = .{
                     .vtable = &.{ .stream = stream },
-                    .buffer = &.{},
+                    .buffer = buf,
                     .seek = 0,
                     .end = 0,
                 },
@@ -900,8 +899,6 @@ test "Server session/new cwd is used by shell tool during session/prompt" {
                 .done = done_event,
                 .io = reader_io,
             };
-            self.reader.buffer = &self.buf;
-            return self;
         }
 
         fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
@@ -965,7 +962,8 @@ test "Server session/new cwd is used by shell tool during session/prompt" {
         }
     };
 
-    var sig_reader = SignalReader.init(input, &done, io);
+    var sig_reader_buf: [128]u8 = undefined;
+    var sig_reader = SignalReader.init(input, &done, io, &sig_reader_buf);
     var sig_writer = SignalWriter.init(allocator, &done, io);
     defer sig_writer.deinit();
 
@@ -1109,7 +1107,8 @@ test "Server concurrency - error.ServerAlreadyRunning" {
     const testing = @import("testing");
     const allocator = std.testing.allocator;
 
-    var blocking_reader = testing.BlockingReader.init(std.testing.io);
+    var blocking_reader_buf: [128]u8 = undefined;
+    var blocking_reader = testing.BlockingReader.init(std.testing.io, &blocking_reader_buf);
     var buffer = std.Io.Writer.Allocating.init(allocator);
     defer buffer.deinit();
 
@@ -1486,13 +1485,12 @@ test "Server end-to-end session/new with MCP server and session/prompt invokes M
         remaining: []const u8,
         done: *Io.Event,
         io: Io,
-        buf: [128]u8 = undefined,
 
-        fn init(data: []const u8, done_event: *Io.Event, reader_io: Io) @This() {
-            var self: @This() = .{
+        fn init(data: []const u8, done_event: *Io.Event, reader_io: Io, buf: []u8) @This() {
+            return .{
                 .reader = .{
                     .vtable = &.{ .stream = stream },
-                    .buffer = &.{},
+                    .buffer = buf,
                     .seek = 0,
                     .end = 0,
                 },
@@ -1500,8 +1498,6 @@ test "Server end-to-end session/new with MCP server and session/prompt invokes M
                 .done = done_event,
                 .io = reader_io,
             };
-            self.reader.buffer = &self.buf;
-            return self;
         }
 
         fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
@@ -1565,7 +1561,8 @@ test "Server end-to-end session/new with MCP server and session/prompt invokes M
         }
     };
 
-    var sig_reader = SignalReader.init(input, &done, io);
+    var sig_reader_buf: [128]u8 = undefined;
+    var sig_reader = SignalReader.init(input, &done, io, &sig_reader_buf);
     var sig_writer = SignalWriter.init(allocator, &done, io);
     defer sig_writer.deinit();
 
@@ -1860,8 +1857,8 @@ test "Server end-to-end session/new with HTTP MCP server and session/prompt invo
         }
 
         fn stop(self: *@This()) void {
-            self.net_server.deinit(self.io);
             self.group.cancel(self.io);
+            self.net_server.deinit(self.io);
             self.allocator.destroy(self);
         }
 
@@ -2001,13 +1998,12 @@ test "Server end-to-end session/new with HTTP MCP server and session/prompt invo
         remaining: []const u8,
         done: *Io.Event,
         io: Io,
-        buf: [128]u8 = undefined,
 
-        fn init(data: []const u8, done_event: *Io.Event, reader_io: Io) @This() {
-            var self: @This() = .{
+        fn init(data: []const u8, done_event: *Io.Event, reader_io: Io, buf: []u8) @This() {
+            return .{
                 .reader = .{
                     .vtable = &.{ .stream = stream },
-                    .buffer = &.{},
+                    .buffer = buf,
                     .seek = 0,
                     .end = 0,
                 },
@@ -2015,8 +2011,6 @@ test "Server end-to-end session/new with HTTP MCP server and session/prompt invo
                 .done = done_event,
                 .io = reader_io,
             };
-            self.reader.buffer = &self.buf;
-            return self;
         }
 
         fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
@@ -2080,7 +2074,8 @@ test "Server end-to-end session/new with HTTP MCP server and session/prompt invo
         }
     };
 
-    var sig_reader = SignalReader.init(input, &done, io);
+    var sig_reader_buf: [128]u8 = undefined;
+    var sig_reader = SignalReader.init(input, &done, io, &sig_reader_buf);
     var sig_writer = SignalWriter.init(allocator, &done, io);
     defer sig_writer.deinit();
 

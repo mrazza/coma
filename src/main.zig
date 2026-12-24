@@ -195,8 +195,7 @@ pub fn main(init: std.process.Init) !void {
         .system_environment = .{ .environ_map = init.environ_map },
     };
 
-    const args = try init.minimal.args.toSlice(allocator);
-    defer allocator.free(args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var run_acp = false;
     for (args) |arg| {
