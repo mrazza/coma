@@ -21,6 +21,9 @@ pub const default_system_prompt: []const u8 =
 /// Maximum allowed size of a `--system-prompt-file` or `.env` file (1 MiB).
 pub const max_config_file_bytes: usize = 1024 * 1024;
 
+/// Maximum allowed size of a single interactive REPL input line (1 MiB).
+pub const max_repl_input_bytes: usize = 1024 * 1024;
+
 /// Usage and help text printed by `--help` / `-h`.
 pub const help_text: []const u8 = std.fmt.comptimePrint(
     \\COMA (Comptime Agent) v{s}
@@ -258,20 +261,29 @@ fn readFilePathAlloc(allocator: Allocator, io: Io, path: []const u8, max_bytes: 
     return try readFileAll(allocator, io, file, max_bytes);
 }
 
+fn lookupMapNonEmpty(
+    environ_map: ?*const std.process.Environ.Map,
+    key: []const u8,
+) ?[]const u8 {
+    const map = environ_map orelse return null;
+    const val = map.get(key) orelse return null;
+    return if (val.len > 0) val else null;
+}
+
+fn lookupDotEnvNonEmpty(
+    dotenv: *const DotEnv,
+    key: []const u8,
+) ?[]const u8 {
+    const val = dotenv.get(key) orelse return null;
+    return if (val.len > 0) val else null;
+}
+
 fn lookupNonEmpty(
     environ_map: ?*const std.process.Environ.Map,
     dotenv: *const DotEnv,
     key: []const u8,
 ) ?[]const u8 {
-    if (environ_map) |map| {
-        if (map.get(key)) |val| {
-            if (val.len > 0) return val;
-        }
-    }
-    if (dotenv.get(key)) |val| {
-        if (val.len > 0) return val;
-    }
-    return null;
+    return lookupMapNonEmpty(environ_map, key) orelse lookupDotEnvNonEmpty(dotenv, key);
 }
 
 fn parseBoolEnv(raw: []const u8) ?bool {
@@ -411,17 +423,22 @@ pub fn loadConfig(
     const mode: Mode = if (list_models) .list_models else if (run_acp) .acp else .chat;
 
     // Resolve API key (required for list_models, chat, and acp).
-    const raw_api_key = lookupNonEmpty(environ_map, dotenv, "GEMINI_API_KEY") orelse
-        lookupNonEmpty(environ_map, dotenv, "GOOGLE_API_KEY") orelse
+    // Check process environment first for both variable names before falling back to .env.
+    const raw_api_key = lookupMapNonEmpty(environ_map, "GEMINI_API_KEY") orelse
+        lookupMapNonEmpty(environ_map, "GOOGLE_API_KEY") orelse
+        lookupDotEnvNonEmpty(dotenv, "GEMINI_API_KEY") orelse
+        lookupDotEnvNonEmpty(dotenv, "GOOGLE_API_KEY") orelse
         return makeError(allocator, "GEMINI_API_KEY (or GOOGLE_API_KEY) is not set in the environment or .env file.", .{});
 
     var arena = std.heap.ArenaAllocator.init(allocator);
-    errdefer arena.deinit();
+    var arena_transferred = false;
+    defer if (!arena_transferred) arena.deinit();
     const a = arena.allocator();
 
     const api_key = try a.dupe(u8, raw_api_key);
 
     if (mode == .list_models) {
+        arena_transferred = true;
         return .{ .ok = .{
             .arena = arena,
             .mode = .list_models,
@@ -433,13 +450,11 @@ pub fn loadConfig(
     const raw_model = blk: {
         if (cli_model) |m| {
             if (m.len == 0) {
-                arena.deinit();
                 return makeError(allocator, "Option '--model' cannot be empty.", .{});
             }
             break :blk m;
         }
         break :blk lookupNonEmpty(environ_map, dotenv, "COMA_MODEL") orelse {
-            arena.deinit();
             return makeError(
                 allocator,
                 "No model specified. Pass --model <id> or set COMA_MODEL (use --list-models to see available models).",
@@ -452,7 +467,6 @@ pub fn loadConfig(
     // Resolve shell tool.
     const raw_shell = cli_shell orelse lookupNonEmpty(environ_map, dotenv, "COMA_SHELL") orelse "default";
     const shell = ShellChoice.parse(raw_shell) orelse {
-        arena.deinit();
         return makeError(
             allocator,
             "Invalid shell '{s}'. Expected one of: default, sh, bash, zsh, cmd, powershell, pwsh, none.",
@@ -466,7 +480,6 @@ pub fn loadConfig(
         enable_todo = false;
     } else if (lookupNonEmpty(environ_map, dotenv, "COMA_NO_TODO")) |raw_no_todo| {
         const parsed_bool = parseBoolEnv(raw_no_todo) orelse {
-            arena.deinit();
             return makeError(
                 allocator,
                 "Invalid boolean value for COMA_NO_TODO: '{s}'. Expected 1/true/yes or 0/false/no.",
@@ -476,36 +489,48 @@ pub fn loadConfig(
         enable_todo = !parsed_bool;
     }
 
-    // Resolve system prompt (replace-only override).
+    // Resolve system prompt (replace-only override; precedence: CLI > process env > .env > default).
     if (cli_system_prompt != null and cli_system_prompt_file != null) {
-        arena.deinit();
         return makeError(allocator, "Cannot specify both --system-prompt and --system-prompt-file.", .{});
     }
 
     const system_prompt: []const u8 = if (cli_system_prompt) |inline_sp|
         try a.dupe(u8, inline_sp)
     else if (cli_system_prompt_file) |sp_path|
-        readFilePathAlloc(a, io, sp_path, max_config_file_bytes) catch |err| {
-            arena.deinit();
-            return makeError(allocator, "Failed to read system prompt file '{s}': {s}", .{ sp_path, @errorName(err) });
+        readFilePathAlloc(a, io, sp_path, max_config_file_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return makeError(allocator, "Failed to read system prompt file '{s}': {s}", .{ sp_path, @errorName(err) }),
         }
     else blk: {
-        const env_inline = lookupNonEmpty(environ_map, dotenv, "COMA_SYSTEM_PROMPT");
-        const env_file = lookupNonEmpty(environ_map, dotenv, "COMA_SYSTEM_PROMPT_FILE");
+        const env_inline = lookupMapNonEmpty(environ_map, "COMA_SYSTEM_PROMPT");
+        const env_file = lookupMapNonEmpty(environ_map, "COMA_SYSTEM_PROMPT_FILE");
         if (env_inline != null and env_file != null) {
-            arena.deinit();
             return makeError(allocator, "Cannot set both COMA_SYSTEM_PROMPT and COMA_SYSTEM_PROMPT_FILE.", .{});
         }
         if (env_inline) |sp| break :blk try a.dupe(u8, sp);
         if (env_file) |sp_path| {
-            break :blk readFilePathAlloc(a, io, sp_path, max_config_file_bytes) catch |err| {
-                arena.deinit();
-                return makeError(allocator, "Failed to read system prompt file '{s}': {s}", .{ sp_path, @errorName(err) });
+            break :blk readFilePathAlloc(a, io, sp_path, max_config_file_bytes) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return makeError(allocator, "Failed to read system prompt file '{s}': {s}", .{ sp_path, @errorName(err) }),
+            };
+        }
+
+        const dot_inline = lookupDotEnvNonEmpty(dotenv, "COMA_SYSTEM_PROMPT");
+        const dot_file = lookupDotEnvNonEmpty(dotenv, "COMA_SYSTEM_PROMPT_FILE");
+        if (dot_inline != null and dot_file != null) {
+            return makeError(allocator, "Cannot set both COMA_SYSTEM_PROMPT and COMA_SYSTEM_PROMPT_FILE in .env.", .{});
+        }
+        if (dot_inline) |sp| break :blk try a.dupe(u8, sp);
+        if (dot_file) |sp_path| {
+            break :blk readFilePathAlloc(a, io, sp_path, max_config_file_bytes) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return makeError(allocator, "Failed to read system prompt file '{s}': {s}", .{ sp_path, @errorName(err) }),
             };
         }
         break :blk default_system_prompt;
     };
 
+    arena_transferred = true;
     return .{ .ok = .{
         .arena = arena,
         .mode = mode,
@@ -605,6 +630,61 @@ pub fn parseSlashCommand(input: []const u8) SlashCommand {
         return .exit;
     }
     return .{ .unknown = cmd };
+}
+
+/// Errors returned by `readLine`.
+pub const ReadLineError = error{
+    LineTooLong,
+    ReadFailed,
+    OutOfMemory,
+};
+
+/// Dynamically reads a single `\n`-terminated line from `reader` into an allocation backed by
+/// `allocator`, up to `max_bytes` bytes (excluding the trailing `\n`).
+///
+/// Returns `null` on clean EOF before any bytes were read. If the line exceeds `max_bytes`,
+/// drains the remainder of the line up to `\n` (or EOF) so subsequent reads remain aligned,
+/// and returns `error.LineTooLong`.
+pub fn readLine(allocator: Allocator, reader: *Io.Reader, max_bytes: usize) ReadLineError!?[]u8 {
+    var line: std.ArrayList(u8) = .empty;
+    errdefer line.deinit(allocator);
+
+    var overflowed = false;
+    var read_any = false;
+
+    while (true) {
+        const buf = reader.buffered();
+        if (buf.len > 0) {
+            read_any = true;
+            if (std.mem.indexOfScalar(u8, buf, '\n')) |nl_idx| {
+                if (overflowed or line.items.len +| nl_idx > max_bytes) {
+                    reader.toss(nl_idx + 1);
+                    return error.LineTooLong;
+                }
+                try line.appendSlice(allocator, buf[0..nl_idx]);
+                reader.toss(nl_idx + 1);
+                return try line.toOwnedSlice(allocator);
+            }
+
+            if (overflowed or line.items.len +| buf.len > max_bytes) {
+                overflowed = true;
+                line.clearRetainingCapacity();
+                reader.toss(buf.len);
+            } else {
+                try line.appendSlice(allocator, buf);
+                reader.toss(buf.len);
+            }
+        }
+
+        reader.fillMore() catch |err| switch (err) {
+            error.EndOfStream => {
+                if (overflowed) return error.LineTooLong;
+                if (!read_any) return null;
+                return try line.toOwnedSlice(allocator);
+            },
+            error.ReadFailed => return error.ReadFailed,
+        };
+    }
 }
 
 // ============================================================================
@@ -1006,5 +1086,193 @@ test "parseSlashCommand distinguishes commands, unknown commands, and Unix paths
     switch (parseSlashCommand("/foo bar")) {
         .unknown => |cmd| try std.testing.expectEqualStrings("/foo", cmd),
         else => return error.TestUnexpectedResult,
+    }
+}
+
+test "loadConfig resolves env layer before .env for system prompt and API key" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile(io, "env_prompt.txt", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "Prompt from env file.");
+    }
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, allocator);
+    defer allocator.free(tmp_path);
+    const env_prompt_path = try std.fs.path.join(allocator, &.{ tmp_path, "env_prompt.txt" });
+    defer allocator.free(env_prompt_path);
+
+    // Process env COMA_SYSTEM_PROMPT overrides .env COMA_SYSTEM_PROMPT_FILE (even if .env file does not exist)
+    {
+        var dotenv = try DotEnv.parse(allocator,
+            \\GEMINI_API_KEY=dotenv-gemini-key
+            \\COMA_MODEL=m1
+            \\COMA_SYSTEM_PROMPT_FILE=/nonexistent/should_not_be_read.txt
+        );
+        defer dotenv.deinit();
+
+        var env_map = std.process.Environ.Map.init(allocator);
+        defer env_map.deinit();
+        try env_map.put("COMA_SYSTEM_PROMPT", "Override from process env");
+        try env_map.put("GOOGLE_API_KEY", "env-google-key");
+
+        var res = try loadConfig(allocator, io, &.{}, &env_map, &dotenv);
+        defer res.deinit();
+        try std.testing.expect(res == .ok);
+        try std.testing.expectEqualStrings("Override from process env", res.ok.system_prompt);
+        // Process env GOOGLE_API_KEY also takes precedence over .env GEMINI_API_KEY
+        try std.testing.expectEqualStrings("env-google-key", res.ok.api_key.?);
+    }
+
+    // Process env COMA_SYSTEM_PROMPT_FILE overrides .env COMA_SYSTEM_PROMPT
+    {
+        var dotenv = try DotEnv.parse(allocator,
+            \\GEMINI_API_KEY=dotenv-key
+            \\COMA_MODEL=m1
+            \\COMA_SYSTEM_PROMPT=Dotenv inline prompt
+        );
+        defer dotenv.deinit();
+
+        var env_map = std.process.Environ.Map.init(allocator);
+        defer env_map.deinit();
+        try env_map.put("COMA_SYSTEM_PROMPT_FILE", env_prompt_path);
+
+        var res = try loadConfig(allocator, io, &.{}, &env_map, &dotenv);
+        defer res.deinit();
+        try std.testing.expect(res == .ok);
+        try std.testing.expectEqualStrings("Prompt from env file.", res.ok.system_prompt);
+    }
+
+    // Both COMA_SYSTEM_PROMPT and COMA_SYSTEM_PROMPT_FILE inside .env still errors
+    {
+        var dotenv = try DotEnv.parse(allocator,
+            \\GEMINI_API_KEY=dotenv-key
+            \\COMA_MODEL=m1
+            \\COMA_SYSTEM_PROMPT=inline
+            \\COMA_SYSTEM_PROMPT_FILE=file.txt
+        );
+        defer dotenv.deinit();
+
+        var res = try loadConfig(allocator, io, &.{}, null, &dotenv);
+        defer res.deinit();
+        try std.testing.expect(res == .err);
+        try std.testing.expect(std.mem.indexOf(u8, res.err.message, "Cannot set both") != null);
+    }
+}
+
+test "loadConfig handles OOM without leaks or double-free on both ok and err paths" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var key_only_dotenv = try DotEnv.parse(allocator, "GEMINI_API_KEY=test-key\n");
+    defer key_only_dotenv.deinit();
+
+    var full_dotenv = try DotEnv.parse(allocator, "GEMINI_API_KEY=test-key\nCOMA_MODEL=m1\nCOMA_SYSTEM_PROMPT=hello\n");
+    defer full_dotenv.deinit();
+
+    const Cases = struct {
+        fn runErrMissingModel(alloc: Allocator, test_io: Io, dotenv: *const DotEnv) !void {
+            var res = try loadConfig(alloc, test_io, &.{}, null, dotenv);
+            defer res.deinit();
+            try std.testing.expect(res == .err);
+        }
+
+        fn runErrInvalidShell(alloc: Allocator, test_io: Io, dotenv: *const DotEnv) !void {
+            var res = try loadConfig(alloc, test_io, &.{ "--shell", "fish" }, null, dotenv);
+            defer res.deinit();
+            try std.testing.expect(res == .err);
+        }
+
+        fn runOk(alloc: Allocator, test_io: Io, dotenv: *const DotEnv) !void {
+            var res = try loadConfig(alloc, test_io, &.{}, null, dotenv);
+            defer res.deinit();
+            try std.testing.expect(res == .ok);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(allocator, Cases.runErrMissingModel, .{ io, &key_only_dotenv });
+    try std.testing.checkAllAllocationFailures(allocator, Cases.runErrInvalidShell, .{ io, &full_dotenv });
+    try std.testing.checkAllAllocationFailures(allocator, Cases.runOk, .{ io, &full_dotenv });
+}
+
+test "readLine handles normal lines, long lines (>1 KiB), EOF without newline, and LineTooLong recovery" {
+    const allocator = std.testing.allocator;
+
+    // Normal lines + empty line + final line without trailing newline
+    {
+        var reader = Io.Reader.fixed("first\n\nlast without newline");
+        const l1 = (try readLine(allocator, &reader, 1024)).?;
+        defer allocator.free(l1);
+        try std.testing.expectEqualStrings("first", l1);
+
+        const l2 = (try readLine(allocator, &reader, 1024)).?;
+        defer allocator.free(l2);
+        try std.testing.expectEqualStrings("", l2);
+
+        const l3 = (try readLine(allocator, &reader, 1024)).?;
+        defer allocator.free(l3);
+        try std.testing.expectEqualStrings("last without newline", l3);
+
+        try std.testing.expectEqual(@as(?[]u8, null), try readLine(allocator, &reader, 1024));
+    }
+
+    // Long line > 1 KiB streamed through a tiny 32-byte reader buffer
+    {
+        const long_payload = try allocator.alloc(u8, 4096);
+        defer allocator.free(long_payload);
+        @memset(long_payload, 'a');
+
+        const stream_data = try std.fmt.allocPrint(allocator, "{s}\nsecond\n", .{long_payload});
+        defer allocator.free(stream_data);
+
+        const ChunkedReader = struct {
+            data: []const u8,
+            pos: usize = 0,
+            interface: Io.Reader,
+
+            fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+                const self: *@This() = @fieldParentPtr("interface", r);
+                if (self.pos >= self.data.len) return error.EndOfStream;
+                const remaining = self.data[self.pos..];
+                const to_take = limit.minInt(@min(remaining.len, 17));
+                const written = try w.write(remaining[0..to_take]);
+                self.pos += written;
+                return written;
+            }
+        };
+
+        var small_buf: [32]u8 = undefined;
+        var chunked = ChunkedReader{
+            .data = stream_data,
+            .interface = .{
+                .vtable = &.{ .stream = ChunkedReader.stream },
+                .buffer = &small_buf,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+
+        const got_long = (try readLine(allocator, &chunked.interface, 8192)).?;
+        defer allocator.free(got_long);
+        try std.testing.expectEqualStrings(long_payload, got_long);
+
+        const got_second = (try readLine(allocator, &chunked.interface, 8192)).?;
+        defer allocator.free(got_second);
+        try std.testing.expectEqualStrings("second", got_second);
+
+        try std.testing.expectEqual(@as(?[]u8, null), try readLine(allocator, &chunked.interface, 8192));
+    }
+
+    // LineTooLong drains to next newline so following line reads cleanly
+    {
+        var reader = Io.Reader.fixed("1234567890abcdef\nnext ok\n");
+        try std.testing.expectError(error.LineTooLong, readLine(allocator, &reader, 8));
+
+        const next = (try readLine(allocator, &reader, 8)).?;
+        defer allocator.free(next);
+        try std.testing.expectEqualStrings("next ok", next);
     }
 }
