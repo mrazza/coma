@@ -166,7 +166,11 @@ fn sendOnce(
     };
 
     return out_req.receiveHead(opts.redirect_buffer) catch |err| {
-        if (out_stale) |stale| stale.* = isStaleReceiveHeadError(out_req.connection, err);
+        if (out_stale) |stale| {
+            const same_attempt = out_req.connection == pooled_conn and
+                out_req.redirect_behavior == req_opts.redirect_behavior;
+            stale.* = same_attempt and isStaleReceiveHeadError(out_req.connection, err);
+        }
         return failAt(opts.failed_stage, .receive_head, err);
     };
 }
@@ -346,6 +350,7 @@ const TestServer = struct {
         close_after_first_response,
         close_immediately_without_response,
         barrier_two_then_close,
+        redirect_to_drop,
     };
 
     io: Io,
@@ -354,6 +359,7 @@ const TestServer = struct {
     mutex: Io.Mutex = .init,
     accepted_connections: usize = 0,
     handled_requests: usize = 0,
+    redirect_requests: usize = 0,
     barrier_arrived: usize = 0,
     barrier_event: Io.Event = .unset,
     group: Io.Group = .init,
@@ -407,6 +413,28 @@ const TestServer = struct {
         var sr = stream.reader(self.io, &read_buf);
         var sw = stream.writer(self.io, &write_buf);
         var http_server = http.Server.init(&sr.interface, &sw.interface);
+
+        if (self.mode == .redirect_to_drop) {
+            while (true) {
+                var request = http_server.receiveHead() catch return;
+                const target = request.head.target;
+                if (std.mem.eql(u8, target, "/seed")) {
+                    request.respond("seeded", .{ .status = .ok, .keep_alive = true }) catch return;
+                } else if (std.mem.eql(u8, target, "/redirect")) {
+                    self.mutex.lockUncancelable(self.io);
+                    self.redirect_requests += 1;
+                    self.mutex.unlock(self.io);
+                    request.respond("", .{
+                        .status = .found,
+                        .keep_alive = true,
+                        .extra_headers = &.{.{ .name = "location", .value = "/drop" }},
+                    }) catch return;
+                } else {
+                    // Drop the redirected request without sending response headers.
+                    return;
+                }
+            }
+        }
 
         var request = http_server.receiveHead() catch return;
 
@@ -632,4 +660,45 @@ test "common.http.fetch recovers from stale pooled keep-alive sockets for GET an
         try std.testing.expectEqual(http.Status.ok, res.status);
         try std.testing.expectEqualStrings("ok-3", out.written());
     }
+}
+
+test "common.http.fetch does not replay original request when redirect target closes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const srv = try TestServer.start(allocator, io, .redirect_to_drop);
+    defer srv.stop(allocator);
+
+    const port = srv.net_server.socket.address.getPort();
+    const seed_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/seed", .{port});
+    defer allocator.free(seed_url);
+    const redirect_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/redirect", .{port});
+    defer allocator.free(redirect_url);
+
+    var client: http.Client = .{ .allocator = allocator, .io = io };
+    defer client.deinit();
+
+    // 1. Seed a healthy keep-alive socket in `connection_pool.free`.
+    {
+        var out: Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        const res = try fetch(&client, .{
+            .location = .{ .url = seed_url },
+            .response_writer = &out.writer,
+        });
+        try std.testing.expectEqual(http.Status.ok, res.status);
+        try std.testing.expectEqualStrings("seeded", out.written());
+    }
+    try std.testing.expectEqual(@as(usize, 1), client.connection_pool.free_len);
+
+    // 2. Request `/redirect` on the pooled socket; server replies 302 -> `/drop` on the same
+    //    host (reusing the same connection pointer) and then closes `/drop` without headers.
+    //    Must NOT mark the original pooled request stale or replay `/redirect`.
+    var out: Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try std.testing.expectError(error.HttpConnectionClosing, fetch(&client, .{
+        .location = .{ .url = redirect_url },
+        .response_writer = &out.writer,
+    }));
+    try std.testing.expectEqual(@as(usize, 1), srv.redirect_requests);
 }

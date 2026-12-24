@@ -329,6 +329,17 @@ fn MakeProvider(comptime ClientType: type) type {
                                 },
                             },
                         });
+                        if (e.step == .function_call and e.step.function_call.arguments.len > 0) {
+                            const fc = e.step.function_call;
+                            callback(callback_context, .{
+                                .event = .{
+                                    .step_event = .{
+                                        .index = e.index,
+                                        .event = .{ .delta = converter.toToolCallDelta(fc.id, fc.name, fc.arguments) },
+                                    },
+                                },
+                            });
+                        }
                     },
                     .step_delta => |e| {
                         if (e.index >= step_accumulators.items.len) return ProviderError.BadResponse;
@@ -1962,10 +1973,26 @@ test "Gemini.executeStepStreaming inline function_call arguments without argumen
     const p = prov.provider();
     defer p.deinit();
 
-    const Noop = struct {
-        fn cb(_: ?*anyopaque, _: llm.types.StreamingChunk) void {}
+    const CallbackState = struct {
+        saw_start: bool = false,
+        delta_arg_count: usize = 0,
+
+        fn cb(ctx_ptr: ?*anyopaque, chunk: llm.types.StreamingChunk) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+            if (chunk.event != .step_event) return;
+            switch (chunk.event.step_event.event) {
+                .start => |s| {
+                    if (s == .tool_call) self.saw_start = true;
+                },
+                .delta => |d| {
+                    if (d == .tool_call) self.delta_arg_count += d.tool_call.arguments.len;
+                },
+                .end => {},
+            }
+        }
     };
 
+    var cb_state: CallbackState = .{};
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
@@ -1974,10 +2001,13 @@ test "Gemini.executeStepStreaming inline function_call arguments without argumen
         .{ .model = .{ .id = "gemini-helium", .display_name = "Gemini Helium" } },
         &.{},
         null,
-        Noop.cb,
-        null,
+        CallbackState.cb,
+        &cb_state,
     );
     defer outcome.continuation.deinit();
+
+    try std.testing.expect(cb_state.saw_start);
+    try std.testing.expectEqual(@as(usize, 3), cb_state.delta_arg_count);
 
     try std.testing.expectEqual(@as(usize, 1), outcome.result.tool_calls.len);
     const tc = outcome.result.tool_calls[0];
