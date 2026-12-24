@@ -379,8 +379,8 @@ const TestServer = struct {
 
     fn stop(self: *TestServer, allocator: std.mem.Allocator) void {
         self.barrier_event.set(self.io);
-        self.net_server.deinit(self.io);
         self.group.cancel(self.io);
+        self.net_server.deinit(self.io);
         allocator.destroy(self);
     }
 

@@ -1124,6 +1124,7 @@ test "HttpTransport evicts multiple stale pooled sockets after concurrent tool c
     defer h.deinit();
 
     _ = try h.client.initialize(h.arena.allocator());
+    try h.transport.task_group.await(io);
 
     const Caller = struct {
         fn call(c: *Client, alloc: Allocator, text: []const u8) ![]u8 {
