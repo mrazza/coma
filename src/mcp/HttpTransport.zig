@@ -369,10 +369,25 @@ fn updateSessionId(self: *HttpTransport, io: Io, new_id: []const u8) Allocator.E
     self.session_id = copy;
 }
 
+fn clearSessionId(self: *HttpTransport, io: Io) void {
+    self.state_mutex.lockUncancelable(io);
+    defer self.state_mutex.unlock(io);
+    if (self.session_id) |old| {
+        self.allocator.free(old);
+        self.session_id = null;
+    }
+}
+
 fn isClosed(self: *HttpTransport) bool {
     self.inbox_mutex.lockUncancelable(self.io);
     defer self.inbox_mutex.unlock(self.io);
     return self.closed;
+}
+
+fn isClosedOrFailed(self: *HttpTransport) bool {
+    self.inbox_mutex.lockUncancelable(self.io);
+    defer self.inbox_mutex.unlock(self.io);
+    return self.closed or self.fatal_err != null;
 }
 
 fn pushMessage(self: *HttpTransport, raw_json: []u8) bool {
@@ -499,13 +514,15 @@ fn executePost(self: *HttpTransport, body: []u8, expects_response: bool) Io.Canc
     const status = response.head.status;
     const content_kind = classifyContentType(response.head.content_type);
 
-    var header_it = response.head.iterateHeaders();
-    while (header_it.next()) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, "mcp-session-id")) {
-            self.updateSessionId(io, h.value) catch {
-                self.failTransport(error.OutOfMemory);
-                return;
-            };
+    if (status.class() == .success) {
+        var header_it = response.head.iterateHeaders();
+        while (header_it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "mcp-session-id")) {
+                self.updateSessionId(io, h.value) catch {
+                    self.failTransport(error.OutOfMemory);
+                    return;
+                };
+            }
         }
     }
 
@@ -519,6 +536,7 @@ fn executePost(self: *HttpTransport, body: []u8, expects_response: bool) Io.Canc
     }
 
     if (status == .not_found and sid_copy != null) {
+        self.clearSessionId(io);
         if (!self.isClosed()) {
             std.log.warn("MCP HTTP session expired or not found (404) at {s}", .{self.url_owned});
             self.failTransport(error.TransportClosed);
@@ -527,18 +545,32 @@ fn executePost(self: *HttpTransport, body: []u8, expects_response: bool) Io.Canc
     }
 
     if (status.class() != .success) {
-        if (content_kind == .json) {
+        if (content_kind == .json) json_err: {
             var transfer_buf: [4096]u8 = undefined;
             const reader = response.reader(&transfer_buf);
-            if (self.readBoundedBody(reader)) |raw_body| {
-                keep_conn = true;
-                const trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
-                if (trimmed.len > 0 and self.isValidJsonRpcErrorBody(trimmed)) {
+            const raw_body = self.readBoundedBody(reader) catch |err| {
+                try io.checkCancel();
+                if (self.isClosed()) return;
+                if (err == error.OutOfMemory) {
+                    self.failTransport(error.OutOfMemory);
+                    return;
+                }
+                break :json_err;
+            };
+            keep_conn = true;
+            const trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
+            if (trimmed.len > 0) {
+                const is_rpc_err = self.isValidJsonRpcErrorBody(trimmed) catch {
+                    self.allocator.free(raw_body);
+                    self.failTransport(error.OutOfMemory);
+                    return;
+                };
+                if (is_rpc_err) {
                     _ = self.pushMessage(raw_body);
                     return;
                 }
-                self.allocator.free(raw_body);
-            } else |_| {}
+            }
+            self.allocator.free(raw_body);
         }
         if (!self.isClosed()) {
             std.log.warn("MCP HTTP server returned status {d} ({s})", .{ @backingInt(status), self.url_owned });
@@ -566,7 +598,7 @@ fn executePost(self: *HttpTransport, body: []u8, expects_response: bool) Io.Canc
             keep_conn = true;
 
             const delivered = self.enqueueJsonPayload(raw_body);
-            if (expects_response and delivered == 0) {
+            if (expects_response and delivered == 0 and !self.isClosedOrFailed()) {
                 self.failTransport(error.ReceiveFailed);
             }
         },
@@ -601,7 +633,7 @@ fn executePost(self: *HttpTransport, body: []u8, expects_response: bool) Io.Canc
             }
             keep_conn = true;
 
-            if (expects_response and delivered == 0 and !self.isClosed()) {
+            if (expects_response and delivered == 0 and !self.isClosedOrFailed()) {
                 std.log.warn("MCP HTTP SSE stream ended without a response ({s})", .{self.url_owned});
                 self.failTransport(error.ReceiveFailed);
             }
@@ -636,7 +668,11 @@ fn enqueueJsonPayload(self: *HttpTransport, raw_body: []u8) usize {
         var temp_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer temp_arena.deinit();
 
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, temp_arena.allocator(), trimmed, .{}) catch {
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, temp_arena.allocator(), trimmed, .{}) catch |err| {
+            if (err == error.OutOfMemory) {
+                self.failTransport(error.OutOfMemory);
+                return 0;
+            }
             // Let `receive()` classify malformed JSON as `error.InvalidMessage`.
             const fallback = self.allocator.dupe(u8, trimmed) catch {
                 self.failTransport(error.OutOfMemory);
@@ -668,11 +704,14 @@ fn enqueueJsonPayload(self: *HttpTransport, raw_body: []u8) usize {
     return if (self.pushMessage(raw_body)) 1 else 0;
 }
 
-fn isValidJsonRpcErrorBody(self: *const HttpTransport, body: []const u8) bool {
+fn isValidJsonRpcErrorBody(self: *const HttpTransport, body: []const u8) Allocator.Error!bool {
     var temp_arena = std.heap.ArenaAllocator.init(self.allocator);
     defer temp_arena.deinit();
 
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, temp_arena.allocator(), body, .{}) catch return false;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, temp_arena.allocator(), body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     const msg = json_rpc.parseIncomingMessage(parsed) catch return false;
     return switch (msg) {
         .response => |resp| resp.payload == .@"error",
@@ -711,17 +750,14 @@ fn sendDeleteSession(self: *HttpTransport, session_id: []const u8, protocol_vers
         .headers = self.buildStdHeaders(.omit),
         .extra_headers = req_headers,
     }) catch return;
-    var keep_conn = false;
     defer {
-        if (!keep_conn) {
-            if (req.connection) |conn| conn.closing = true;
-        }
+        // Close teardown connections rather than draining potentially large/slow DELETE or 405 bodies.
+        if (req.connection) |conn| conn.closing = true;
         req.deinit();
     }
 
     req.sendBodiless() catch return;
     _ = req.receiveHead(&.{}) catch return;
-    keep_conn = true;
 }
 
 fn classifyContentType(maybe_ct: ?[]const u8) ContentKind {
@@ -1035,7 +1071,10 @@ const MockHttpMcpServer = struct {
                             ) catch return;
                             request.respond(err_json, .{
                                 .status = .bad_request,
-                                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                                .extra_headers = &.{
+                                    .{ .name = "content-type", .value = "application/json" },
+                                    .{ .name = "mcp-session-id", .value = "bogus-error-session" },
+                                },
                             }) catch return;
                             continue;
                         }
@@ -1261,12 +1300,13 @@ test "HttpTransport handles HTTP 400 JSON-RPC error, 404 session expiry, 405 DEL
         try std.testing.expectEqual(@as(i64, -32602), outcome.rpc_error.code);
         try std.testing.expectEqualStrings("Bad tool args", outcome.rpc_error.message);
 
-        // Transport is still healthy for subsequent requests.
+        // Transport is still healthy for subsequent requests and preserved its original session ID.
         const tools = try client.listTools(arena.allocator());
         try std.testing.expectEqual(@as(usize, 1), tools.len);
+        try std.testing.expect(srv.saw_session_id_on_list);
     }
 
-    // 2. HTTP 404 with active session returns TransportClosed.
+    // 2. HTTP 404 with active session returns TransportClosed and clears session_id (no doomed DELETE).
     {
         const srv = try MockHttpMcpServer.start(allocator, io, .status_404_after_init);
         defer srv.stop();
@@ -1282,6 +1322,8 @@ test "HttpTransport handles HTTP 400 JSON-RPC error, 404 session expiry, 405 DEL
         defer arena.deinit();
         _ = try client.initialize(arena.allocator());
         try std.testing.expectError(error.TransportClosed, client.listTools(arena.allocator()));
+        transport.close(io);
+        try std.testing.expect(!srv.delete_received);
     }
 
     // 3. HTTP 405 on DELETE is ignored cleanly during close.
