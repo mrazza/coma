@@ -163,7 +163,13 @@ pub fn main(init: std.process.Init) !void {
         defer _ = turn_arena.reset(.retain_capacity);
 
         std.debug.print("\n{s}User > {s}", .{ MarkdownRendering.color_green ++ MarkdownRendering.color_bold, MarkdownRendering.color_reset });
-        const raw_input = try stdin_reader.interface.takeDelimiter('\n') orelse break;
+        const raw_input = (cli.readLine(turn_arena.allocator(), &stdin_reader.interface, cli.max_repl_input_bytes) catch |err| switch (err) {
+            error.LineTooLong => {
+                std.debug.print("Error: Input exceeds maximum length ({d} bytes).\n", .{cli.max_repl_input_bytes});
+                continue;
+            },
+            else => |e| return e,
+        }) orelse break;
         const user_input = std.mem.trim(u8, raw_input, " \t\r\n");
         if (user_input.len == 0) continue;
 
