@@ -4,36 +4,17 @@ const llm = @import("llm");
 
 const max_json_depth: usize = 64;
 
-fn isSkippedKey(key: []const u8, skip_keys: []const []const u8) bool {
-    for (skip_keys) |skip| {
-        if (std.mem.eql(u8, key, skip)) return true;
-    }
-    return false;
-}
-
 fn parseObjectMapToArguments(
     arena: std.mem.Allocator,
     obj: std.json.ObjectMap,
-    skip_keys: []const []const u8,
     depth: usize,
 ) (std.mem.Allocator.Error || error{UnexpectedToken})![]const llm.types.Argument {
     if (depth > max_json_depth) return error.UnexpectedToken;
 
-    var count: usize = 0;
-    if (skip_keys.len == 0) {
-        count = obj.count();
-    } else {
-        var count_it = obj.iterator();
-        while (count_it.next()) |entry| {
-            if (!isSkippedKey(entry.key_ptr.*, skip_keys)) count += 1;
-        }
-    }
-
-    const result = try arena.alloc(llm.types.Argument, count);
+    const result = try arena.alloc(llm.types.Argument, obj.count());
     var it = obj.iterator();
     var i: usize = 0;
     while (it.next()) |entry| {
-        if (skip_keys.len > 0 and isSkippedKey(entry.key_ptr.*, skip_keys)) continue;
         result[i] = .{
             .name = entry.key_ptr.*,
             .value = try jsonValueToArgumentValue(arena, entry.value_ptr.*, depth + 1),
@@ -66,7 +47,7 @@ fn jsonValueToArgumentValue(
             }
             return .{ .array = items };
         },
-        .object => |obj| .{ .object = try parseObjectMapToArguments(arena, obj, &.{}, depth + 1) },
+        .object => |obj| .{ .object = try parseObjectMapToArguments(arena, obj, depth + 1) },
     };
 }
 
@@ -305,7 +286,7 @@ pub const FunctionArgument = llm.types.Argument;
 /// `.string` slices and `ObjectMap` keys from `source`.
 pub fn parseArgumentsFromJsonObject(arena: std.mem.Allocator, source: std.json.Value) ![]const FunctionArgument {
     if (source != .object) return error.UnexpectedToken;
-    return parseObjectMapToArguments(arena, source.object, &.{}, 0);
+    return parseObjectMapToArguments(arena, source.object, 0);
 }
 
 /// Represents a request from the model to execute a function.
@@ -319,9 +300,10 @@ pub const FunctionCall = struct {
         if (source != .object) return error.UnexpectedToken;
         const id = try std.json.innerParseFromValue([]const u8, arena, source.object.get("id") orelse return error.MissingField, options);
         const name = try std.json.innerParseFromValue([]const u8, arena, source.object.get("name") orelse return error.MissingField, options);
-        const arguments_value = source.object.get("arguments") orelse return error.MissingField;
-        if (arguments_value != .object) return error.UnexpectedToken;
-        const arguments = try parseObjectMapToArguments(arena, arguments_value.object, &.{ "name", "id" }, 0);
+        const arguments: []const FunctionArgument = if (source.object.get("arguments")) |arguments_value| blk: {
+            if (arguments_value != .object) return error.UnexpectedToken;
+            break :blk try parseObjectMapToArguments(arena, arguments_value.object, 0);
+        } else &.{};
         return .{
             .id = id,
             .name = name,
@@ -859,9 +841,9 @@ test "Property recursive object and array jsonStringify" {
     );
 }
 
-test "InteractionStreamEvent jsonParse step.start function_call with arguments and skip key" {
+test "InteractionStreamEvent jsonParse step.start function_call preserves name and id arguments" {
     const allocator = std.testing.allocator;
-    const payload = "{ \"index\": 0, \"step\": {\"type\": \"function_call\", \"id\":\"un6k8t18\", \"name\": \"get_weather\", \"arguments\":{\"location\":\"Chicago\",\"name\":\"ignored_name\",\"id\":\"ignored_id\"}}, \"event_type\": \"step.start\" }";
+    const payload = "{ \"index\": 0, \"step\": {\"type\": \"function_call\", \"id\":\"un6k8t18\", \"name\": \"get_weather\", \"arguments\":{\"location\":\"Chicago\",\"name\":\"alice\",\"id\":\"user_42\"}}, \"event_type\": \"step.start\" }";
     const event = try std.json.parseFromSlice(InteractionStreamEvent, allocator, payload, .{ .ignore_unknown_fields = true });
     defer event.deinit();
     const interaction_event = event.value;
@@ -871,9 +853,35 @@ test "InteractionStreamEvent jsonParse step.start function_call with arguments a
     const function_call_step = interaction_event.step_start.step.function_call;
     try std.testing.expectEqualStrings("un6k8t18", function_call_step.id);
     try std.testing.expectEqualStrings("get_weather", function_call_step.name);
-    try std.testing.expectEqual(1, function_call_step.arguments.len);
-    try std.testing.expectEqualStrings("location", function_call_step.arguments[0].name);
-    try std.testing.expectEqualStrings("Chicago", function_call_step.arguments[0].value.string);
+    try std.testing.expectEqual(@as(usize, 3), function_call_step.arguments.len);
+
+    var found_location = false;
+    var found_name = false;
+    var found_id = false;
+    for (function_call_step.arguments) |arg| {
+        if (std.mem.eql(u8, arg.name, "location")) {
+            try std.testing.expectEqualStrings("Chicago", arg.value.string);
+            found_location = true;
+        } else if (std.mem.eql(u8, arg.name, "name")) {
+            try std.testing.expectEqualStrings("alice", arg.value.string);
+            found_name = true;
+        } else if (std.mem.eql(u8, arg.name, "id")) {
+            try std.testing.expectEqualStrings("user_42", arg.value.string);
+            found_id = true;
+        }
+    }
+    try std.testing.expect(found_location and found_name and found_id);
+}
+
+test "InteractionStreamEvent jsonParse step.start function_call defaults missing arguments to empty" {
+    const allocator = std.testing.allocator;
+    const payload = "{ \"index\": 0, \"step\": {\"type\": \"function_call\", \"id\":\"call_zero\", \"name\": \"list_channels\"}, \"event_type\": \"step.start\" }";
+    const event = try std.json.parseFromSlice(InteractionStreamEvent, allocator, payload, .{ .ignore_unknown_fields = true });
+    defer event.deinit();
+    const fc = event.value.step_start.step.function_call;
+    try std.testing.expectEqualStrings("call_zero", fc.id);
+    try std.testing.expectEqualStrings("list_channels", fc.name);
+    try std.testing.expectEqual(@as(usize, 0), fc.arguments.len);
 }
 
 test "InteractionStreamEvent jsonParse step.start function_call with nested object, array, and null" {

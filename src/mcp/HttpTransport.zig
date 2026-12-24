@@ -455,11 +455,21 @@ fn runPost(self: *HttpTransport, body: []u8, expects_response: bool) Transport.E
     const req_headers = try self.headers.buildExtra(self.allocator, true, snap.session_id, snap.protocol_version);
     defer self.allocator.free(req_headers);
 
-    var req = self.http_client.request(.POST, self.uri, .{
-        .redirect_behavior = .not_allowed,
-        .headers = self.headers.stdHeaders(.{ .override = "application/json" }),
-        .extra_headers = req_headers,
-    }) catch |err| return self.mapPostIoError(err, error.SendFailed, "POST connect failed");
+    var req: http.Client.Request = undefined;
+    var failed_stage: common.http.Stage = .connect;
+    var response = common.http.sendAndReceiveHead(self.http_client, .POST, self.uri, &req, .{
+        .request_options = .{
+            .redirect_behavior = .not_allowed,
+            .headers = self.headers.stdHeaders(.{ .override = "application/json" }),
+            .extra_headers = req_headers,
+        },
+        .payload = body,
+        .failed_stage = &failed_stage,
+    }) catch |err| return switch (failed_stage) {
+        .connect => self.mapPostIoError(err, error.SendFailed, "POST connect failed"),
+        .send => self.mapPostIoError(err, error.SendFailed, "POST send failed"),
+        .receive_head => self.mapPostIoError(err, error.ReceiveFailed, "POST receiveHead failed"),
+    };
 
     var keep_conn = false;
     defer {
@@ -468,12 +478,6 @@ fn runPost(self: *HttpTransport, body: []u8, expects_response: bool) Transport.E
         }
         req.deinit();
     }
-
-    req.sendBodyComplete(body) catch |err|
-        return self.mapPostIoError(err, error.SendFailed, "POST send failed");
-
-    var response = req.receiveHead(&.{}) catch |err|
-        return self.mapPostIoError(err, error.ReceiveFailed, "POST receiveHead failed");
 
     // Extract header metadata before `response.reader()` invalidates `response.head` strings.
     const status = response.head.status;
@@ -1047,4 +1051,115 @@ test "HttpTransport cancels hung POST cleanly on close" {
     try io.sleep(.fromMilliseconds(30), .awake);
     h.transport.close(io);
     try std.testing.expectError(error.TransportClosed, call_fut.await(io));
+}
+
+test "HttpTransport retries stale keep-alive socket on same transport and across shared http_client sessions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var shared_http: http.Client = .{ .allocator = allocator, .io = io };
+    defer shared_http.deinit();
+
+    // Server closes each keep-alive TCP socket right after sending 1 response.
+    const srv = try FakeHttpServer.start(allocator, io, .close_after_first_response);
+    defer srv.stop();
+    const url = try srv.urlAlloc(allocator);
+    defer allocator.free(url);
+
+    // Session 1: initialize + notifications/initialized + listTools all cross closed idle sockets.
+    {
+        const transport = try HttpTransport.init(allocator, io, .{
+            .url = url,
+            .http_client = &shared_http,
+            .close_timeout_ms = 0,
+        });
+        defer transport.deinit(io);
+        const client = try Client.init(allocator, io, transport.asTransport(), .{});
+        defer client.deinit();
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+
+        _ = try client.initialize(arena.allocator());
+        try io.sleep(.fromMilliseconds(20), .awake);
+        const tools = try client.listTools(arena.allocator());
+        try std.testing.expectEqual(@as(usize, 1), tools.len);
+        try std.testing.expectEqualStrings("echo", tools[0].name);
+    }
+
+    try io.sleep(.fromMilliseconds(20), .awake);
+
+    // Session 2 (mirrors ACP session/new retry sharing the same std.http.Client):
+    // must recover from the stale pooled socket left by Session 1.
+    {
+        const transport = try HttpTransport.init(allocator, io, .{
+            .url = url,
+            .http_client = &shared_http,
+            .close_timeout_ms = 0,
+        });
+        defer transport.deinit(io);
+        const client = try Client.init(allocator, io, transport.asTransport(), .{});
+        defer client.deinit();
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+
+        const init_res = try client.initialize(arena.allocator());
+        try std.testing.expectEqualStrings("2025-06-18", init_res.protocolVersion);
+    }
+}
+
+test "HttpTransport evicts multiple stale pooled sockets after concurrent tool calls" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var shared_http: http.Client = .{ .allocator = allocator, .io = io };
+    defer shared_http.deinit();
+
+    var h = try TestHarness.init(allocator, io, .barrier_two_calls_then_close, .{
+        .http_client = &shared_http,
+        .close_timeout_ms = 0,
+    });
+    defer h.deinit();
+
+    _ = try h.client.initialize(h.arena.allocator());
+
+    const Caller = struct {
+        fn call(c: *Client, alloc: Allocator, text: []const u8) ![]u8 {
+            var a = std.heap.ArenaAllocator.init(alloc);
+            defer a.deinit();
+            var obj: std.json.ObjectMap = .empty;
+            try obj.put(a.allocator(), "msg", .{ .string = text });
+            const outcome = try c.callTool(a.allocator(), "echo", .{ .object = obj });
+            return try alloc.dupe(u8, outcome.ok.content[0].text.text);
+        }
+    };
+
+    // Two concurrent tool calls occupy 2 sockets; server responds keep-alive and closes both.
+    var f1 = try io.concurrent(Caller.call, .{ h.client, allocator, "one" });
+    var f2 = try io.concurrent(Caller.call, .{ h.client, allocator, "two" });
+    const r1 = try f1.await(io);
+    defer allocator.free(r1);
+    const r2 = try f2.await(io);
+    defer allocator.free(r2);
+    try std.testing.expectEqualStrings("echo:one", r1);
+    try std.testing.expectEqualStrings("echo:two", r2);
+
+    try std.testing.expectEqual(@as(usize, 2), shared_http.connection_pool.free_len);
+    try io.sleep(.fromMilliseconds(20), .awake);
+
+    // Next call must evict both stale pooled sockets and succeed on a fresh connection.
+    const r3 = try Caller.call(h.client, allocator, "three");
+    defer allocator.free(r3);
+    try std.testing.expectEqualStrings("echo:three", r3);
+}
+
+test "HttpTransport does not retry a fresh connection closed before headers" {
+    var h = try TestHarness.init(std.testing.allocator, std.testing.io, .close_fresh_connection_immediately, .{
+        .close_timeout_ms = 0,
+    });
+    defer h.deinit();
+
+    try std.testing.expectError(error.ReceiveFailed, h.client.initialize(h.arena.allocator()));
+    try std.testing.expectEqual(@as(usize, 1), h.srv.accepted_connections);
 }
