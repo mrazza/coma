@@ -136,6 +136,31 @@ fn agentThoughtChunk(session_id: shared_api.SessionId, thought: llm.types.Though
     };
 }
 
+/// Constructs an `AgentNotification` for the start of a tool call step.
+///
+/// Emitted as soon as the model begins a tool call (before any argument deltas arrive),
+/// ensuring zero-argument tools still produce an `in_progress` update before `completed`.
+fn agentToolCallStart(session_id: shared_api.SessionId, tool_call_start: llm.types.ToolCallStart) agent_api.AgentNotification {
+    return .{
+        .method = .session_update,
+        .params = .{
+            .session_update = .{
+                .sessionId = session_id,
+                .update = .{
+                    .tool_call_update = .{
+                        .toolCallId = tool_call_start.id,
+                        .title = tool_call_start.name,
+                        .name = tool_call_start.name,
+                        .status = .in_progress,
+                        .rawInput = null,
+                        .rawOutput = null,
+                    },
+                },
+            },
+        },
+    };
+}
+
 /// Constructs an `AgentNotification` for a tool call update chunk.
 ///
 /// - `arena`: Arena allocator used to JSON-serialize the tool call arguments into `rawInput`.
@@ -194,12 +219,19 @@ fn agentToolResult(session_id: shared_api.SessionId, tool_result: llm.types.Tool
 /// - `chunk`: The streaming chunk from the agent layer to convert.
 pub fn streamingChunkToNotification(arena: Allocator, session_id: shared_api.SessionId, chunk: agent.types.StreamingChunk) !?agent_api.AgentNotification {
     switch (chunk) {
-        .model_chunk => {
-            const delta = extractDelta(chunk) orelse return null;
-            return switch (delta) {
-                .model_output => |model_output| agentMessageChunk(session_id, model_output),
-                .thought => |thought| agentThoughtChunk(session_id, thought),
-                .tool_call => |tool_call| try agentToolCallUpdate(arena, session_id, tool_call),
+        .model_chunk => |model_chunk| {
+            if (model_chunk.event != .step_event) return null;
+            return switch (model_chunk.event.step_event.event) {
+                .start => |start_payload| switch (start_payload) {
+                    .tool_call => |tool_call| agentToolCallStart(session_id, tool_call),
+                    .thought, .model_output => null,
+                },
+                .delta => |delta| switch (delta) {
+                    .model_output => |model_output| agentMessageChunk(session_id, model_output),
+                    .thought => |thought| agentThoughtChunk(session_id, thought),
+                    .tool_call => |tool_call| try agentToolCallUpdate(arena, session_id, tool_call),
+                },
+                .end => null,
             };
         },
         .tool_result => |tool_result| {
@@ -418,7 +450,47 @@ test "streamingChunkToNotification converts streaming chunks correctly" {
     try std.testing.expectEqual(agent_api.ToolCallStatus.completed, notif_tr.?.params.session_update.update.tool_call_update.status.?);
     try std.testing.expectEqualStrings("match found", notif_tr.?.params.session_update.update.tool_call_update.rawOutput.?);
 
-    // 5. Non-delta event returns null
+    // 5. Tool call start emits in_progress notification with null rawInput
+    const chunk_tool_start = agent.types.StreamingChunk{
+        .model_chunk = .{
+            .event = .{
+                .step_event = .{
+                    .index = 1,
+                    .event = .{
+                        .start = .{
+                            .tool_call = .{
+                                .id = "tc-zero",
+                                .name = "list_channels",
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    };
+    const notif_tc_start = try streamingChunkToNotification(arena.allocator(), session_id, chunk_tool_start);
+    try std.testing.expect(notif_tc_start != null);
+    const tc_start_update = notif_tc_start.?.params.session_update.update.tool_call_update;
+    try std.testing.expectEqualStrings("tc-zero", tc_start_update.toolCallId);
+    try std.testing.expectEqualStrings("list_channels", tc_start_update.name.?);
+    try std.testing.expectEqualStrings("list_channels", tc_start_update.title.?);
+    try std.testing.expectEqual(agent_api.ToolCallStatus.in_progress, tc_start_update.status.?);
+    try std.testing.expect(tc_start_update.rawInput == null);
+    try std.testing.expect(tc_start_update.rawOutput == null);
+
+    // 6. Non-tool start, end, and interaction events return null
+    const chunk_thought_start = agent.types.StreamingChunk{
+        .model_chunk = .{
+            .event = .{
+                .step_event = .{
+                    .index = 0,
+                    .event = .{ .start = .thought },
+                },
+            },
+        },
+    };
+    try std.testing.expectEqual(null, try streamingChunkToNotification(arena.allocator(), session_id, chunk_thought_start));
+
     const chunk_other = agent.types.StreamingChunk{
         .model_chunk = .{
             .event = .interaction_created,

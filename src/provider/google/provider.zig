@@ -14,11 +14,11 @@ const Allocator = std.mem.Allocator;
 const StepAccumulator = accumulator.StepAccumulator;
 const TransientDelta = accumulator.TransientDelta;
 
-pub const Gemini = MakeProvider(*std.http.Client);
+pub const Gemini = MakeProvider(std.http.Client);
 
 /// Generates a Gemini provider type parameterized by the underlying HTTP client type.
 ///
-/// `ClientType` is the type of the HTTP client that will be used by the `rpc_client` (e.g. `*std.http.Client` or a mock client).
+/// `ClientType` is the type of the HTTP client that will be used by the `rpc_client` (e.g. `std.http.Client` or a mock client).
 /// Returns a type representing the provider instance.
 fn MakeProvider(comptime ClientType: type) type {
     return struct {
@@ -49,7 +49,7 @@ fn MakeProvider(comptime ClientType: type) type {
         /// to clean up memory.
         ///
         /// Returns a new `Self` instance, or `error.OutOfMemory` if the initialization fails.
-        pub fn init(allocator: Allocator, http_client: ClientType, api_key: []const u8) !Self {
+        pub fn init(allocator: Allocator, http_client: *ClientType, api_key: []const u8) !Self {
             return .{
                 .allocator = allocator,
                 .rpc_client = .{
@@ -385,19 +385,27 @@ fn MakeProvider(comptime ClientType: type) type {
                         });
                     },
                     .tool_call => |*tc| {
-                        const json_parsed_args = std.json.parseFromSliceLeaky(
-                            std.json.Value,
-                            arena,
-                            tc.arguments_json.written(),
-                            .{ .allocate = .alloc_always },
-                        ) catch |err| {
-                            if (err == error.OutOfMemory) return error.OutOfMemory;
-                            return ProviderError.BadResponse;
+                        const parsed_args: []const llm.types.Argument = switch (tc.arguments) {
+                            .streaming => |*buf| blk: {
+                                const raw_args = std.mem.trim(u8, buf.written(), " \t\r\n");
+                                if (raw_args.len == 0) break :blk &.{};
+                                const json_parsed_args = std.json.parseFromSliceLeaky(
+                                    std.json.Value,
+                                    arena,
+                                    raw_args,
+                                    .{ .allocate = .alloc_always },
+                                ) catch |err| {
+                                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                                    return ProviderError.BadResponse;
+                                };
+                                break :blk api.parseArgumentsFromJsonObject(arena, json_parsed_args) catch |err| {
+                                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                                    return ProviderError.BadResponse;
+                                };
+                            },
+                            .parsed => |p| try llm.types.Argument.cloneSliceLeaky(arena, p.items),
                         };
-                        const parsed_args = api.parseArgumentsFromJsonObject(arena, json_parsed_args) catch |err| {
-                            if (err == error.OutOfMemory) return error.OutOfMemory;
-                            return ProviderError.BadResponse;
-                        };
+
                         try final_tool_calls.append(scratch, .{
                             .id = try arena.dupe(u8, tc.id),
                             .name = try arena.dupe(u8, tc.name),
@@ -430,12 +438,12 @@ const testing = @import("testing");
 
 test "Gemini initialization and deinitialization" {
     const allocator = std.testing.allocator;
-    const mock_client: testing.MockHttpClient = .{
+    var mock_client: testing.MockHttpClient = .{
         .allocator = allocator,
         .expectations = &.{},
     };
 
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     p.deinit();
 }
@@ -457,7 +465,7 @@ test "Gemini.listModels success" {
         \\}
     ;
 
-    const mock_client: testing.MockHttpClient = .{
+    var mock_client: testing.MockHttpClient = .{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -472,7 +480,7 @@ test "Gemini.listModels success" {
         },
     };
 
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
 
@@ -489,7 +497,7 @@ test "Gemini.listModels success" {
 test "Gemini.listModels HTTP failure" {
     const allocator = std.testing.allocator;
 
-    const mock_client: testing.MockHttpClient = .{
+    var mock_client: testing.MockHttpClient = .{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -504,7 +512,7 @@ test "Gemini.listModels HTTP failure" {
         },
     };
 
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
 
@@ -545,7 +553,7 @@ test "Gemini.executeStep success" {
     ;
 
     var call_counts = [_]usize{0};
-    const mock_client = testing.MockHttpClient{
+    var mock_client = testing.MockHttpClient{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -563,7 +571,7 @@ test "Gemini.executeStep success" {
         .call_counts = &call_counts,
     };
 
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
 
@@ -632,7 +640,7 @@ test "Gemini.executeStep with previous step" {
     ;
 
     var call_counts = [_]usize{ 0, 0 };
-    const mock_client = testing.MockHttpClient{
+    var mock_client = testing.MockHttpClient{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -660,7 +668,7 @@ test "Gemini.executeStep with previous step" {
         .call_counts = &call_counts,
     };
 
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
 
@@ -717,7 +725,7 @@ test "Gemini.executeStep with tools" {
     ;
 
     var call_counts = [_]usize{0};
-    const mock_client = testing.MockHttpClient{
+    var mock_client = testing.MockHttpClient{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -735,7 +743,7 @@ test "Gemini.executeStep with tools" {
         .call_counts = &call_counts,
     };
 
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
 
@@ -772,7 +780,7 @@ test "Gemini.executeStep with tools" {
 test "Gemini.executeStep HTTP failure" {
     const allocator = std.testing.allocator;
 
-    const mock_client: testing.MockHttpClient = .{
+    var mock_client: testing.MockHttpClient = .{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -787,7 +795,7 @@ test "Gemini.executeStep HTTP failure" {
         },
     };
 
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
 
@@ -852,7 +860,7 @@ test "Gemini.executeStepStreaming success" {
     ;
 
     var call_counts = [_]usize{0};
-    const mock_client = testing.MockHttpClient{
+    var mock_client = testing.MockHttpClient{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -870,7 +878,7 @@ test "Gemini.executeStepStreaming success" {
         .call_counts = &call_counts,
     };
 
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
 
@@ -1017,7 +1025,7 @@ test "Gemini.executeStepStreaming with CRLF line endings" {
     }
 
     var call_counts = [_]usize{0};
-    const mock_client = testing.MockHttpClient{
+    var mock_client = testing.MockHttpClient{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -1035,7 +1043,7 @@ test "Gemini.executeStepStreaming with CRLF line endings" {
         .call_counts = &call_counts,
     };
 
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
 
@@ -1145,7 +1153,7 @@ test "Gemini.executeStep returns function call" {
         \\}
     ;
 
-    const mock_client = testing.MockHttpClient{
+    var mock_client = testing.MockHttpClient{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -1161,7 +1169,7 @@ test "Gemini.executeStep returns function call" {
         },
     };
 
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
 
@@ -1202,7 +1210,7 @@ test "Gemini.executeStepStreaming multiple interaction_created" {
         \\
         \\
     ;
-    const mock_client = testing.MockHttpClient{
+    var mock_client = testing.MockHttpClient{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -1217,7 +1225,7 @@ test "Gemini.executeStepStreaming multiple interaction_created" {
             },
         },
     };
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
     const config = llm.types.SessionConfig{
@@ -1245,7 +1253,7 @@ test "Gemini.executeStepStreaming duplicate step start" {
         \\
         \\
     ;
-    const mock_client = testing.MockHttpClient{
+    var mock_client = testing.MockHttpClient{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -1260,7 +1268,7 @@ test "Gemini.executeStepStreaming duplicate step start" {
             },
         },
     };
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
     const config = llm.types.SessionConfig{
@@ -1286,7 +1294,7 @@ test "Gemini.executeStepStreaming delta for non-existent step index" {
         \\
         \\
     ;
-    const mock_client = testing.MockHttpClient{
+    var mock_client = testing.MockHttpClient{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -1301,7 +1309,7 @@ test "Gemini.executeStepStreaming delta for non-existent step index" {
             },
         },
     };
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
     const config = llm.types.SessionConfig{
@@ -1329,7 +1337,7 @@ test "Gemini.executeStepStreaming mismatched interaction completed ID" {
         \\
         \\
     ;
-    const mock_client = testing.MockHttpClient{
+    var mock_client = testing.MockHttpClient{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -1344,7 +1352,7 @@ test "Gemini.executeStepStreaming mismatched interaction completed ID" {
             },
         },
     };
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
     const config = llm.types.SessionConfig{
@@ -1370,7 +1378,7 @@ test "Gemini.executeStepStreaming fallback interaction ID to unknown" {
         \\
         \\
     ;
-    const mock_client = testing.MockHttpClient{
+    var mock_client = testing.MockHttpClient{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -1385,7 +1393,7 @@ test "Gemini.executeStepStreaming fallback interaction ID to unknown" {
             },
         },
     };
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
     const config = llm.types.SessionConfig{
@@ -1415,7 +1423,7 @@ test "Gemini.executeStepStreaming malformed stream payload" {
     ;
 
     var call_counts = [_]usize{0};
-    const mock_client = testing.MockHttpClient{
+    var mock_client = testing.MockHttpClient{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -1433,7 +1441,7 @@ test "Gemini.executeStepStreaming malformed stream payload" {
         .call_counts = &call_counts,
     };
 
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
 
@@ -1478,7 +1486,7 @@ test "Gemini.executeStep with system prompt" {
     ;
 
     var call_counts = [_]usize{0};
-    const mock_client = testing.MockHttpClient{
+    var mock_client = testing.MockHttpClient{
         .allocator = allocator,
         .expectations = &.{
             .{
@@ -1496,7 +1504,7 @@ test "Gemini.executeStep with system prompt" {
         .call_counts = &call_counts,
     };
 
-    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, mock_client, "TEST_API_KEY");
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
     const p = prov.provider();
     defer p.deinit();
 
@@ -1533,7 +1541,7 @@ test "Gemini OOM cleanup across listModels, executeStep, and executeStepStreamin
         while (true) : (fail_idx += 1) {
             var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_idx });
             const alloc = failing.allocator();
-            const mock_client = testing.MockHttpClient{
+            var mock_client = testing.MockHttpClient{
                 .allocator = alloc,
                 .expectations = &.{.{
                     .expected_scheme = "https",
@@ -1546,7 +1554,7 @@ test "Gemini OOM cleanup across listModels, executeStep, and executeStepStreamin
                     .response_body = models_json,
                 }},
             };
-            var prov = MakeProvider(testing.MockHttpClient).init(alloc, mock_client, "K") catch |err| {
+            var prov = MakeProvider(testing.MockHttpClient).init(alloc, &mock_client, "K") catch |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
                 continue;
             };
@@ -1568,7 +1576,7 @@ test "Gemini OOM cleanup across listModels, executeStep, and executeStepStreamin
         while (true) : (fail_idx += 1) {
             var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_idx });
             const alloc = failing.allocator();
-            const mock_client = testing.MockHttpClient{
+            var mock_client = testing.MockHttpClient{
                 .allocator = alloc,
                 .expectations = &.{.{
                     .expected_scheme = "https",
@@ -1581,7 +1589,7 @@ test "Gemini OOM cleanup across listModels, executeStep, and executeStepStreamin
                     .response_body = step_json,
                 }},
             };
-            var prov = MakeProvider(testing.MockHttpClient).init(alloc, mock_client, "K") catch |err| {
+            var prov = MakeProvider(testing.MockHttpClient).init(alloc, &mock_client, "K") catch |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
                 continue;
             };
@@ -1612,7 +1620,7 @@ test "Gemini OOM cleanup across listModels, executeStep, and executeStepStreamin
         while (true) : (fail_idx += 1) {
             var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_idx });
             const alloc = failing.allocator();
-            const mock_client = testing.MockHttpClient{
+            var mock_client = testing.MockHttpClient{
                 .allocator = alloc,
                 .expectations = &.{.{
                     .expected_scheme = "https",
@@ -1625,7 +1633,7 @@ test "Gemini OOM cleanup across listModels, executeStep, and executeStepStreamin
                     .response_body = stream_body,
                 }},
             };
-            var prov = MakeProvider(testing.MockHttpClient).init(alloc, mock_client, "K") catch |err| {
+            var prov = MakeProvider(testing.MockHttpClient).init(alloc, &mock_client, "K") catch |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
                 continue;
             };
@@ -1668,7 +1676,7 @@ test "Gemini independent scratch vs arena OOM cleanup" {
     {
         var fail_idx: usize = 0;
         while (true) : (fail_idx += 1) {
-            const mock_client = testing.MockHttpClient{
+            var mock_client = testing.MockHttpClient{
                 .allocator = base_alloc,
                 .expectations = &.{.{
                     .expected_scheme = "https",
@@ -1681,7 +1689,7 @@ test "Gemini independent scratch vs arena OOM cleanup" {
                     .response_body = models_json,
                 }},
             };
-            var prov = try MakeProvider(testing.MockHttpClient).init(base_alloc, mock_client, "K");
+            var prov = try MakeProvider(testing.MockHttpClient).init(base_alloc, &mock_client, "K");
             defer prov.deinit();
 
             var backing_arena = std.heap.ArenaAllocator.init(base_alloc);
@@ -1701,7 +1709,7 @@ test "Gemini independent scratch vs arena OOM cleanup" {
     {
         var fail_idx: usize = 0;
         while (true) : (fail_idx += 1) {
-            const mock_client = testing.MockHttpClient{
+            var mock_client = testing.MockHttpClient{
                 .allocator = base_alloc,
                 .expectations = &.{.{
                     .expected_scheme = "https",
@@ -1714,7 +1722,7 @@ test "Gemini independent scratch vs arena OOM cleanup" {
                     .response_body = step_json,
                 }},
             };
-            var prov = try MakeProvider(testing.MockHttpClient).init(base_alloc, mock_client, "K");
+            var prov = try MakeProvider(testing.MockHttpClient).init(base_alloc, &mock_client, "K");
             defer prov.deinit();
 
             var backing_arena = std.heap.ArenaAllocator.init(base_alloc);
@@ -1743,7 +1751,7 @@ test "Gemini independent scratch vs arena OOM cleanup" {
         };
         var fail_idx: usize = 0;
         while (true) : (fail_idx += 1) {
-            const mock_client = testing.MockHttpClient{
+            var mock_client = testing.MockHttpClient{
                 .allocator = base_alloc,
                 .expectations = &.{.{
                     .expected_scheme = "https",
@@ -1756,7 +1764,7 @@ test "Gemini independent scratch vs arena OOM cleanup" {
                     .response_body = stream_body,
                 }},
             };
-            var prov = try MakeProvider(testing.MockHttpClient).init(base_alloc, mock_client, "K");
+            var prov = try MakeProvider(testing.MockHttpClient).init(base_alloc, &mock_client, "K");
             defer prov.deinit();
 
             var backing_arena = std.heap.ArenaAllocator.init(base_alloc);
@@ -1789,7 +1797,7 @@ test "Gemini independent scratch vs arena OOM cleanup" {
         while (true) : (fail_idx += 1) {
             var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_idx });
             const scratch = failing.allocator();
-            const mock_client = testing.MockHttpClient{
+            var mock_client = testing.MockHttpClient{
                 .allocator = scratch,
                 .expectations = &.{.{
                     .expected_scheme = "https",
@@ -1802,7 +1810,7 @@ test "Gemini independent scratch vs arena OOM cleanup" {
                     .response_body = stream_body,
                 }},
             };
-            var prov = MakeProvider(testing.MockHttpClient).init(scratch, mock_client, "K") catch |err| {
+            var prov = MakeProvider(testing.MockHttpClient).init(scratch, &mock_client, "K") catch |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
                 continue;
             };
@@ -1827,4 +1835,229 @@ test "Gemini independent scratch vs arena OOM cleanup" {
             break;
         }
     }
+}
+
+test "Gemini.executeStepStreaming zero-arg function_call without arguments_delta" {
+    const allocator = std.testing.allocator;
+
+    const response_body =
+        \\event: interaction.created
+        \\data: {"event_type":"interaction.created","interaction":{"id":"interaction_zero_arg"}}
+        \\
+        \\event: step.start
+        \\data: {"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_1","name":"write_todo","arguments":{}}}
+        \\
+        \\event: step.delta
+        \\data: {"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"content\":\"- Fetch channels\"}"}}
+        \\
+        \\event: step.stop
+        \\data: {"event_type":"step.stop","index":0}
+        \\
+        \\event: step.start
+        \\data: {"event_type":"step.start","index":1,"step":{"type":"function_call","id":"call_2","name":"mattermost-bridge_get_channels","arguments":{}}}
+        \\
+        \\event: step.stop
+        \\data: {"event_type":"step.stop","index":1}
+        \\
+        \\event: interaction.completed
+        \\data: {"event_type":"interaction.completed","interaction":{"id":"interaction_zero_arg"}}
+        \\
+        \\
+    ;
+
+    var mock_client = testing.MockHttpClient{
+        .allocator = allocator,
+        .expectations = &.{
+            .{
+                .expected_scheme = "https",
+                .expected_host = "generativelanguage.googleapis.com",
+                .expected_path = "/v1beta/interactions",
+                .expected_query = "key=TEST_API_KEY",
+                .expected_method = .POST,
+                .expected_payload = "{\"model\":\"gemini-helium\",\"input\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"text\",\"text\":\"List channels.\"}]}],\"system_instruction\":null,\"previous_interaction_id\":null,\"generation_config\":{\"thinking_summaries\":\"auto\"},\"tools\":[],\"stream\":true}",
+                .response_status = .ok,
+                .response_body = response_body,
+            },
+        },
+    };
+
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
+    const p = prov.provider();
+    defer p.deinit();
+
+    const CallbackState = struct {
+        tool_starts: usize = 0,
+        fn cb(ctx_ptr: ?*anyopaque, chunk: llm.types.StreamingChunk) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+            if (chunk.event == .step_event and chunk.event.step_event.event == .start and chunk.event.step_event.event.start == .tool_call) {
+                self.tool_starts += 1;
+            }
+        }
+    };
+
+    var cb_state: CallbackState = .{};
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const outcome = try p.executeStepStreaming(
+        arena.allocator(),
+        .{ .model = .{ .id = "gemini-helium", .display_name = "Gemini Helium" } },
+        &.{.{ .prompt = "List channels." }},
+        null,
+        CallbackState.cb,
+        &cb_state,
+    );
+    defer outcome.continuation.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), cb_state.tool_starts);
+    try std.testing.expectEqual(@as(usize, 2), outcome.result.tool_calls.len);
+
+    try std.testing.expectEqualStrings("call_1", outcome.result.tool_calls[0].id);
+    try std.testing.expectEqualStrings("write_todo", outcome.result.tool_calls[0].name);
+    try std.testing.expectEqual(@as(usize, 1), outcome.result.tool_calls[0].arguments.len);
+    try std.testing.expectEqualStrings("content", outcome.result.tool_calls[0].arguments[0].name);
+    try std.testing.expectEqualStrings("- Fetch channels", outcome.result.tool_calls[0].arguments[0].value.string);
+
+    try std.testing.expectEqualStrings("call_2", outcome.result.tool_calls[1].id);
+    try std.testing.expectEqualStrings("mattermost-bridge_get_channels", outcome.result.tool_calls[1].name);
+    try std.testing.expectEqual(@as(usize, 0), outcome.result.tool_calls[1].arguments.len);
+}
+
+test "Gemini.executeStepStreaming inline function_call arguments without arguments_delta" {
+    const allocator = std.testing.allocator;
+
+    const response_body =
+        \\event: interaction.created
+        \\data: {"event_type":"interaction.created","interaction":{"id":"interaction_inline"}}
+        \\
+        \\event: step.start
+        \\data: {"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_inline","name":"lookup_user","arguments":{"id":"u_1","name":"Alice","limit":5}}}
+        \\
+        \\event: step.stop
+        \\data: {"event_type":"step.stop","index":0}
+        \\
+        \\event: interaction.completed
+        \\data: {"event_type":"interaction.completed","interaction":{"id":"interaction_inline"}}
+        \\
+        \\
+    ;
+
+    var mock_client = testing.MockHttpClient{
+        .allocator = allocator,
+        .expectations = &.{
+            .{
+                .expected_scheme = "https",
+                .expected_host = "generativelanguage.googleapis.com",
+                .expected_path = "/v1beta/interactions",
+                .expected_query = "key=TEST_API_KEY",
+                .expected_method = .POST,
+                .expected_payload = "{\"model\":\"gemini-helium\",\"input\":[],\"system_instruction\":null,\"previous_interaction_id\":null,\"generation_config\":{\"thinking_summaries\":\"auto\"},\"tools\":[],\"stream\":true}",
+                .response_status = .ok,
+                .response_body = response_body,
+            },
+        },
+    };
+
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
+    const p = prov.provider();
+    defer p.deinit();
+
+    const Noop = struct {
+        fn cb(_: ?*anyopaque, _: llm.types.StreamingChunk) void {}
+    };
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const outcome = try p.executeStepStreaming(
+        arena.allocator(),
+        .{ .model = .{ .id = "gemini-helium", .display_name = "Gemini Helium" } },
+        &.{},
+        null,
+        Noop.cb,
+        null,
+    );
+    defer outcome.continuation.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), outcome.result.tool_calls.len);
+    const tc = outcome.result.tool_calls[0];
+    try std.testing.expectEqualStrings("call_inline", tc.id);
+    try std.testing.expectEqualStrings("lookup_user", tc.name);
+    try std.testing.expectEqual(@as(usize, 3), tc.arguments.len);
+
+    var found_id = false;
+    var found_name = false;
+    var found_limit = false;
+    for (tc.arguments) |arg| {
+        if (std.mem.eql(u8, arg.name, "id")) {
+            try std.testing.expectEqualStrings("u_1", arg.value.string);
+            found_id = true;
+        } else if (std.mem.eql(u8, arg.name, "name")) {
+            try std.testing.expectEqualStrings("Alice", arg.value.string);
+            found_name = true;
+        } else if (std.mem.eql(u8, arg.name, "limit")) {
+            try std.testing.expectEqual(@as(i64, 5), arg.value.integer);
+            found_limit = true;
+        }
+    }
+    try std.testing.expect(found_id and found_name and found_limit);
+}
+
+test "Gemini.executeStepStreaming malformed non-empty arguments_delta returns BadResponse" {
+    const allocator = std.testing.allocator;
+
+    const response_body =
+        \\event: interaction.created
+        \\data: {"event_type":"interaction.created","interaction":{"id":"interaction_bad_args"}}
+        \\
+        \\event: step.start
+        \\data: {"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_bad","name":"get_weather","arguments":{}}}
+        \\
+        \\event: step.delta
+        \\data: {"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"location\":"}}
+        \\
+        \\event: step.stop
+        \\data: {"event_type":"step.stop","index":0}
+        \\
+        \\event: interaction.completed
+        \\data: {"event_type":"interaction.completed","interaction":{"id":"interaction_bad_args"}}
+        \\
+        \\
+    ;
+
+    var mock_client = testing.MockHttpClient{
+        .allocator = allocator,
+        .expectations = &.{
+            .{
+                .expected_scheme = "https",
+                .expected_host = "generativelanguage.googleapis.com",
+                .expected_path = "/v1beta/interactions",
+                .expected_query = "key=TEST_API_KEY",
+                .expected_method = .POST,
+                .expected_payload = "{\"model\":\"gemini-helium\",\"input\":[],\"system_instruction\":null,\"previous_interaction_id\":null,\"generation_config\":{\"thinking_summaries\":\"auto\"},\"tools\":[],\"stream\":true}",
+                .response_status = .ok,
+                .response_body = response_body,
+            },
+        },
+    };
+
+    var prov = try MakeProvider(testing.MockHttpClient).init(allocator, &mock_client, "TEST_API_KEY");
+    const p = prov.provider();
+    defer p.deinit();
+
+    const Noop = struct {
+        fn cb(_: ?*anyopaque, _: llm.types.StreamingChunk) void {}
+    };
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    try std.testing.expectError(error.BadResponse, p.executeStepStreaming(
+        arena.allocator(),
+        .{ .model = .{ .id = "gemini-helium", .display_name = "Gemini Helium" } },
+        &.{},
+        null,
+        Noop.cb,
+        null,
+    ));
 }

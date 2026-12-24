@@ -87,10 +87,58 @@ pub const Argument = struct {
         boolean: bool,
         array: []const Value,
         object: []const Argument,
+
+        /// Deep-clones this `Value` (including nested strings, arrays, and objects) into `arena`.
+        ///
+        /// Leaky: performs no partial-OOM cleanup and has no matching `deinit`; intended for use
+        /// with an `ArenaAllocator`.
+        pub fn cloneLeaky(self: Value, arena: Allocator) Allocator.Error!Value {
+            return switch (self) {
+                .null => .null,
+                .string => |s| .{ .string = try arena.dupe(u8, s) },
+                .integer => |i| .{ .integer = i },
+                .float => |f| .{ .float = f },
+                .boolean => |b| .{ .boolean = b },
+                .array => |items| blk: {
+                    if (items.len == 0) break :blk .{ .array = &.{} };
+                    const out = try arena.alloc(Value, items.len);
+                    for (items, 0..) |item, i| {
+                        out[i] = try item.cloneLeaky(arena);
+                    }
+                    break :blk .{ .array = out };
+                },
+                .object => |fields| .{ .object = try Argument.cloneSliceLeaky(arena, fields) },
+            };
+        }
     };
 
     name: []const u8,
     value: Value,
+
+    /// Deep-clones this `Argument` (including its name and nested values) into `arena`.
+    ///
+    /// Leaky: performs no partial-OOM cleanup and has no matching `deinit`; intended for use
+    /// with an `ArenaAllocator`.
+    pub fn cloneLeaky(self: Argument, arena: Allocator) Allocator.Error!Argument {
+        return .{
+            .name = try arena.dupe(u8, self.name),
+            .value = try self.value.cloneLeaky(arena),
+        };
+    }
+
+    /// Deep-clones a slice of `Argument`s (including nested arrays, objects, and strings)
+    /// into `arena`.
+    ///
+    /// Leaky: performs no partial-OOM cleanup and has no matching `deinit`; intended for use
+    /// with an `ArenaAllocator`.
+    pub fn cloneSliceLeaky(arena: Allocator, arguments: []const Argument) Allocator.Error![]const Argument {
+        if (arguments.len == 0) return &.{};
+        const out = try arena.alloc(Argument, arguments.len);
+        for (arguments, 0..) |arg, i| {
+            out[i] = try arg.cloneLeaky(arena);
+        }
+        return out;
+    }
 };
 
 /// Represents a request by the model to call a specific tool.
@@ -240,3 +288,72 @@ pub const StreamingChunk = struct {
 
 /// Callback function signature for processing streaming response chunks.
 pub const StreamingCallback = *const fn (context: ?*anyopaque, chunk: StreamingChunk) void;
+
+test "Argument.cloneSliceLeaky deep-clones all value types and handles arena OOM" {
+    const allocator = std.testing.allocator;
+
+    // Empty slice returns empty without allocating.
+    {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const empty = try Argument.cloneSliceLeaky(arena.allocator(), &.{});
+        try std.testing.expectEqual(@as(usize, 0), empty.len);
+    }
+
+    const nested_arr = [_]Argument.Value{
+        .null,
+        .{ .string = "item" },
+        .{ .integer = 7 },
+        .{ .array = &.{} },
+    };
+    const nested_obj = [_]Argument{
+        .{ .name = "flag", .value = .{ .boolean = true } },
+        .{ .name = "arr", .value = .{ .array = &nested_arr } },
+    };
+    const source = [_]Argument{
+        .{ .name = "str", .value = .{ .string = "hello" } },
+        .{ .name = "int", .value = .{ .integer = 42 } },
+        .{ .name = "flt", .value = .{ .float = 2.5 } },
+        .{ .name = "bl", .value = .{ .boolean = false } },
+        .{ .name = "nl", .value = .null },
+        .{ .name = "obj", .value = .{ .object = &nested_obj } },
+    };
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const cloned = try Argument.cloneSliceLeaky(arena.allocator(), &source);
+
+    try std.testing.expectEqual(source.len, cloned.len);
+    try std.testing.expect(cloned.ptr != source.ptr);
+    try std.testing.expectEqualStrings("str", cloned[0].name);
+    try std.testing.expect(cloned[0].name.ptr != source[0].name.ptr);
+    try std.testing.expectEqualStrings("hello", cloned[0].value.string);
+    try std.testing.expect(cloned[0].value.string.ptr != source[0].value.string.ptr);
+    try std.testing.expectEqual(@as(i64, 42), cloned[1].value.integer);
+    try std.testing.expectEqual(@as(f64, 2.5), cloned[2].value.float);
+    try std.testing.expectEqual(false, cloned[3].value.boolean);
+    try std.testing.expect(cloned[4].value == .null);
+
+    const sub = cloned[5].value.object;
+    try std.testing.expect(sub.ptr != nested_obj.ptr);
+    try std.testing.expectEqualStrings("flag", sub[0].name);
+    try std.testing.expectEqual(true, sub[0].value.boolean);
+    try std.testing.expectEqualStrings("arr", sub[1].name);
+    const arr = sub[1].value.array;
+    try std.testing.expect(arr.ptr != nested_arr.ptr);
+    try std.testing.expectEqual(@as(usize, 4), arr.len);
+    try std.testing.expect(arr[0] == .null);
+    try std.testing.expectEqualStrings("item", arr[1].string);
+    try std.testing.expect(arr[1].string.ptr != nested_arr[1].string.ptr);
+    try std.testing.expectEqual(@as(i64, 7), arr[2].integer);
+    try std.testing.expectEqual(@as(usize, 0), arr[3].array.len);
+
+    const TestFn = struct {
+        fn run(backing: Allocator, input: []const Argument) !void {
+            var test_arena = std.heap.ArenaAllocator.init(backing);
+            defer test_arena.deinit();
+            _ = try Argument.cloneSliceLeaky(test_arena.allocator(), input);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, TestFn.run, .{&source});
+}

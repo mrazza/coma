@@ -13,19 +13,57 @@ pub const StepAccumulator = union(enum) {
     thought: std.Io.Writer.Allocating,
     /// Holds the aggregated model response output text.
     model_output: std.Io.Writer.Allocating,
-    /// Holds tool call details and buffers the arguments JSON stream.
+    /// Holds tool call details and accumulated arguments.
     tool_call: struct {
         /// The unique ID of the tool call.
         id: []const u8,
         /// The name of the function to invoke.
         name: []const u8,
-        /// Dynamic writer buffer accumulating arguments JSON text.
-        arguments_json: std.Io.Writer.Allocating,
+        /// Tool call arguments (either streamed JSON fragments or pre-parsed inline arguments).
+        arguments: Arguments,
         /// Tracks the count of arguments that have already been streamed out to the callback.
         processed_argument_count: usize,
     },
     /// Represents an uninitialized or empty accumulator slot.
     empty,
+
+    /// Accumulated arguments for a streaming `.tool_call` step.
+    pub const Arguments = union(enum) {
+        /// Raw JSON fragments streamed via `arguments_delta` events.
+        streaming: std.Io.Writer.Allocating,
+        /// Complete parsed arguments received inline on `step.start`.
+        parsed: struct {
+            arena: std.heap.ArenaAllocator,
+            items: []const llm.types.Argument,
+        },
+
+        /// Initializes `Arguments` from any initial arguments received on `step.start`.
+        ///
+        /// If `arguments` is non-empty, deep-clones them into an internal arena backed by `allocator`
+        /// (returning the `.parsed` variant). Otherwise, initializes an empty streaming buffer backed
+        /// by `allocator` (returning the `.streaming` variant).
+        ///
+        /// Caller must release resources by calling `deinit()`.
+        pub fn init(allocator: Allocator, arguments: []const llm.types.Argument) !Arguments {
+            if (arguments.len > 0) {
+                var arena = std.heap.ArenaAllocator.init(allocator);
+                errdefer arena.deinit();
+                const args = try llm.types.Argument.cloneSliceLeaky(arena.allocator(), arguments);
+                return .{ .parsed = .{ .arena = arena, .items = args } };
+            } else {
+                return .{ .streaming = std.Io.Writer.Allocating.init(allocator) };
+            }
+        }
+
+        /// Releases all resources owned by these arguments.
+        pub fn deinit(self: *Arguments) void {
+            switch (self.*) {
+                .streaming => |*buf| buf.deinit(),
+                .parsed => |*p| p.arena.deinit(),
+            }
+            self.* = undefined;
+        }
+    };
 
     /// Initializes the `StepAccumulator` with an initial step context.
     ///
@@ -65,7 +103,7 @@ pub const StepAccumulator = union(enum) {
                     .tool_call = .{
                         .id = id,
                         .name = name,
-                        .arguments_json = std.Io.Writer.Allocating.init(scratch),
+                        .arguments = try .init(scratch, call.arguments),
                         .processed_argument_count = 0,
                     },
                 };
@@ -81,7 +119,7 @@ pub const StepAccumulator = union(enum) {
             .tool_call => |*tc| {
                 scratch.free(tc.id);
                 scratch.free(tc.name);
-                tc.arguments_json.deinit();
+                tc.arguments.deinit();
             },
             .empty => {},
         }
@@ -110,7 +148,10 @@ pub const StepAccumulator = union(enum) {
             },
             .tool_call => |*tc| {
                 if (delta != .arguments_delta) return ProviderError.BadResponse;
-                try tc.arguments_json.writer.writeAll(delta.arguments_delta.arguments);
+                switch (tc.arguments) {
+                    .streaming => |*buf| try buf.writer.writeAll(delta.arguments_delta.arguments),
+                    .parsed => return ProviderError.BadResponse,
+                }
             },
             .empty => {
                 return ProviderError.BadResponse;
@@ -129,10 +170,14 @@ pub const StepAccumulator = union(enum) {
         acc: *StepAccumulator,
         arena: Allocator,
     ) !?[]const llm.types.Argument {
+        const raw_json = switch (acc.tool_call.arguments) {
+            .streaming => |*buf| buf.written(),
+            .parsed => return null,
+        };
         const json_parsed_args = std.json.parseFromSliceLeaky(
             std.json.Value,
             arena,
-            acc.tool_call.arguments_json.written(),
+            raw_json,
             .{},
         ) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -259,11 +304,7 @@ test "StepAccumulator mismatch delta and init tool_call" {
         },
     };
     var acc = try StepAccumulator.init(allocator, init_step);
-    defer {
-        allocator.free(acc.tool_call.id);
-        allocator.free(acc.tool_call.name);
-        acc.tool_call.arguments_json.deinit();
-    }
+    defer acc.deinit(allocator);
     try std.testing.expect(acc == .tool_call);
     try std.testing.expectEqualStrings("fc_id", acc.tool_call.id);
 
@@ -346,11 +387,7 @@ test "StepAccumulator buildDelta tool_call" {
             .arguments = &.{},
         },
     });
-    defer {
-        allocator.free(acc.tool_call.id);
-        allocator.free(acc.tool_call.name);
-        acc.tool_call.arguments_json.deinit();
-    }
+    defer acc.deinit(allocator);
 
     const delta = api.InteractionStepDelta{
         .arguments_delta = .{ .arguments = "{\"location\": \"Boston\"}" },
@@ -380,11 +417,7 @@ test "StepAccumulator handleToolCallDelta invalid JSON structures" {
             .arguments = &.{},
         },
     });
-    defer {
-        allocator.free(acc.tool_call.id);
-        allocator.free(acc.tool_call.name);
-        acc.tool_call.arguments_json.deinit();
-    }
+    defer acc.deinit(allocator);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -397,7 +430,7 @@ test "StepAccumulator handleToolCallDelta invalid JSON structures" {
     try std.testing.expect(try acc.handleToolCallDelta(arena.allocator()) == null);
 
     // Clear and reset state to test another scenario
-    acc.tool_call.arguments_json.clearRetainingCapacity();
+    acc.tool_call.arguments.streaming.clearRetainingCapacity();
     acc.tool_call.processed_argument_count = 0;
 
     // 2. Incomplete JSON returns null without leaking intermediate arena allocations
@@ -418,11 +451,7 @@ test "StepAccumulator handleToolCallDelta nested object, array, and null" {
             .arguments = &.{},
         },
     });
-    defer {
-        allocator.free(acc.tool_call.id);
-        allocator.free(acc.tool_call.name);
-        acc.tool_call.arguments_json.deinit();
-    }
+    defer acc.deinit(allocator);
 
     // Partial delta: incomplete JSON -> null
     try acc.appendStep(.{ .arguments_delta = .{ .arguments = "{\"first\": {\"a\": 1" } });
@@ -437,7 +466,7 @@ test "StepAccumulator handleToolCallDelta nested object, array, and null" {
     try std.testing.expectEqual(@as(i64, 1), td1.delta.tool_call.arguments[0].value.object[0].value.integer);
 
     // Append second and third arguments (array and null) incrementally by rebuilding JSON
-    acc.tool_call.arguments_json.clearRetainingCapacity();
+    acc.tool_call.arguments.streaming.clearRetainingCapacity();
     try acc.appendStep(.{ .arguments_delta = .{ .arguments = "{\"first\": {\"a\": 1}, \"tags\": [\"x\", null], \"opt\": null}" } });
     var td2 = (try acc.buildDelta(allocator, .{ .arguments_delta = .{ .arguments = "" } })).?;
     defer td2.deinit();
@@ -503,4 +532,46 @@ test "TransientDelta deinit all argument value types" {
     };
 
     t_delta.deinit();
+}
+
+test "StepAccumulator init stores inline function_call arguments as parsed, rejects deltas, and cleans up on OOM" {
+    const inner_arr = [_]llm.types.Argument.Value{ .{ .integer = 1 }, .null, .{ .string = "x" } };
+    const inner_obj = [_]llm.types.Argument{.{ .name = "flag", .value = .{ .boolean = true } }};
+    const inline_args = [_]llm.types.Argument{
+        .{ .name = "name", .value = .{ .string = "general" } },
+        .{ .name = "items", .value = .{ .array = &inner_arr } },
+        .{ .name = "cfg", .value = .{ .object = &inner_obj } },
+    };
+
+    const TestFn = struct {
+        fn run(allocator: Allocator, args: []const llm.types.Argument) !void {
+            var acc = try StepAccumulator.init(allocator, .{
+                .function_call = .{
+                    .id = "call_inline",
+                    .name = "inline_fn",
+                    .arguments = args,
+                },
+            });
+            defer acc.deinit(allocator);
+            try std.testing.expect(acc.tool_call.arguments == .parsed);
+            const items = acc.tool_call.arguments.parsed.items;
+            try std.testing.expectEqual(@as(usize, 3), items.len);
+            try std.testing.expectEqualStrings("name", items[0].name);
+            try std.testing.expectEqualStrings("general", items[0].value.string);
+            try std.testing.expectEqual(@as(usize, 3), items[1].value.array.len);
+            try std.testing.expectEqual(@as(i64, 1), items[1].value.array[0].integer);
+            try std.testing.expect(items[1].value.array[1] == .null);
+            try std.testing.expectEqualStrings("x", items[1].value.array[2].string);
+            try std.testing.expectEqualStrings("flag", items[2].value.object[0].name);
+            try std.testing.expectEqual(true, items[2].value.object[0].value.boolean);
+
+            // Appending arguments_delta to pre-parsed inline arguments is a protocol error.
+            try std.testing.expectError(
+                error.BadResponse,
+                acc.appendStep(.{ .arguments_delta = .{ .arguments = "{}" } }),
+            );
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, TestFn.run, .{&inline_args});
 }

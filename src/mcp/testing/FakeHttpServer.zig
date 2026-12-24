@@ -11,16 +11,39 @@ const IncomingRequest = @FieldType(json_rpc.IncomingMessage, "request");
 
 const FakeHttpServer = @This();
 
+/// Behavior preset controlling how `FakeHttpServer` responds to MCP requests and manages connections.
 pub const Mode = enum {
+    /// Responds to `initialize`, `tools/list`, and `tools/call` with HTTP `200 OK`
+    /// `application/json` bodies (and `200 OK` on `DELETE`).
     json_ok,
+    /// Responds to `initialize`, `tools/list`, and `tools/call` with HTTP `200 OK`
+    /// `text/event-stream` SSE bodies (including an empty priming event on `initialize`).
     sse_ok,
+    /// Like `sse_ok`, except `tools/call` streams a keepalive comment, a `notifications/progress`
+    /// notification, and a server-initiated `ping` (`id: "srv-ping"`), then waits for the client's
+    /// `ping` response before sending the final tool result.
     sse_with_ping,
+    /// Like `json_ok` for POST requests, but responds to `DELETE` requests with HTTP `405 Method Not Allowed`.
     delete_405,
+    /// Like `json_ok` for `initialize` and `tools/list`, but responds to `tools/call` with
+    /// HTTP `400 Bad Request`, a JSON-RPC `-32602` error body, and a `"bogus-error-session"` header.
     status_400_jsonrpc_err,
+    /// Succeeds on `initialize` (like `json_ok`), then responds to `tools/list` with HTTP `404 Not Found`.
     status_404_after_init,
+    /// Responds to `initialize` with HTTP `500 Internal Server Error` and a `text/plain` body.
     status_500_plain,
+    /// Responds to `initialize` with HTTP `202 Accepted` and an empty body (invalid for a JSON-RPC request).
     status_202_on_request,
+    /// Succeeds on `initialize` and `tools/list`, then blocks on `tools/call` until `stop()` or cancellation.
     hang_on_call,
+    /// Responds with HTTP/1.1 keep-alive to one request per TCP connection and then
+    /// immediately closes the socket server-side (simulating idle keep-alive timeouts).
+    close_after_first_response,
+    /// Holds two concurrent `tools/call` requests at a barrier so they occupy distinct
+    /// pooled sockets, responds keep-alive to both, and closes both sockets server-side.
+    barrier_two_calls_then_close,
+    /// Accepts a TCP connection and closes it without sending HTTP response headers.
+    close_fresh_connection_immediately,
 };
 
 allocator: Allocator,
@@ -29,6 +52,9 @@ net_server: Io.net.Server,
 mode: Mode,
 mutex: Io.Mutex = .init,
 stopping: bool = false,
+accepted_connections: usize = 0,
+call_barrier_arrived: usize = 0,
+call_barrier_event: Io.Event = .unset,
 delete_received: bool = false,
 saw_auth_header: bool = false,
 saw_custom_header: bool = false,
@@ -64,6 +90,7 @@ pub fn stop(self: *FakeHttpServer) void {
     self.stopping = true;
     self.mutex.unlock(self.io);
     self.ping_reply_event.set(self.io);
+    self.call_barrier_event.set(self.io);
     self.net_server.deinit(self.io);
     self.conn_group.cancel(self.io);
     self.allocator.destroy(self);
@@ -75,6 +102,9 @@ fn acceptLoop(self: *FakeHttpServer) Io.Cancelable!void {
             if (err == error.Canceled) return error.Canceled;
             return;
         };
+        self.mutex.lockUncancelable(self.io);
+        self.accepted_connections += 1;
+        self.mutex.unlock(self.io);
         self.conn_group.concurrent(self.io, handleConnection, .{ self, stream }) catch {
             stream.close(self.io);
         };
@@ -154,6 +184,8 @@ fn handleConnection(self: *FakeHttpServer, stream: Io.net.Stream) Io.Cancelable!
         defer body_out.deinit();
         _ = body_reader.streamRemaining(&body_out.writer) catch return;
 
+        if (self.mode == .close_fresh_connection_immediately) return;
+
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body_out.written(), .{}) catch {
@@ -177,7 +209,8 @@ fn handleConnection(self: *FakeHttpServer, stream: Io.net.Stream) Io.Cancelable!
                     }
                     self.mutex.unlock(self.io);
                 }
-                request.respond("", .{ .status = .accepted }) catch return;
+                request.respond("", .{ .status = .accepted, .keep_alive = true }) catch return;
+                if (self.mode == .close_after_first_response) return;
             },
             .response => |resp| {
                 if (resp.id == .string and std.mem.eql(u8, resp.id.string, "srv-ping")) {
@@ -186,11 +219,12 @@ fn handleConnection(self: *FakeHttpServer, stream: Io.net.Stream) Io.Cancelable!
                     self.mutex.unlock(self.io);
                     self.ping_reply_event.set(self.io);
                 }
-                request.respond("", .{ .status = .accepted }) catch return;
+                request.respond("", .{ .status = .accepted, .keep_alive = true }) catch return;
+                if (self.mode == .close_after_first_response) return;
             },
             .request => |req_msg| {
                 const keep_going = try self.handleRpcRequest(arena.allocator(), &request, req_msg, hdrs.session_id);
-                if (!keep_going) return;
+                if (!keep_going or self.mode == .close_after_first_response) return;
             },
         }
     }
@@ -262,6 +296,18 @@ fn handleRpcRequest(
             return true;
         }
 
+        if (self.mode == .barrier_two_calls_then_close) {
+            self.mutex.lockUncancelable(self.io);
+            self.call_barrier_arrived += 1;
+            const arrived = self.call_barrier_arrived;
+            self.mutex.unlock(self.io);
+            if (arrived == 2) {
+                self.call_barrier_event.set(self.io);
+            } else if (arrived < 2) {
+                self.call_barrier_event.wait(self.io) catch return error.Canceled;
+            }
+        }
+
         const msg_arg = extractMsgArg(req_msg);
         if (self.mode == .sse_with_ping) {
             return try self.respondToolCallWithPing(arena, request, id_int, msg_arg);
@@ -273,6 +319,7 @@ fn handleRpcRequest(
             .{ id_int, msg_arg },
         ) catch return false;
         self.respondMcp(arena, request, std.mem.trimEnd(u8, resp_json, "\n"), null, false) catch return false;
+        if (self.mode == .barrier_two_calls_then_close) return false;
         return true;
     }
 
@@ -356,7 +403,7 @@ fn respondWithHeaders(
         hdrs[len] = .{ .name = "mcp-session-id", .value = sid };
         len += 1;
     }
-    try request.respond(body, .{ .status = status, .extra_headers = hdrs[0..len] });
+    try request.respond(body, .{ .status = status, .keep_alive = true, .extra_headers = hdrs[0..len] });
 }
 
 fn extractMsgArg(req_msg: IncomingRequest) []const u8 {
