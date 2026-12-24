@@ -364,8 +364,8 @@ test "JsonHttpClient recovers from stale keep-alive sockets across getRequest, p
         }
 
         fn stop(self: *@This(), alloc: Allocator) void {
-            self.net_server.deinit(self.io);
             self.group.cancel(self.io);
+            self.net_server.deinit(self.io);
             alloc.destroy(self);
         }
 
