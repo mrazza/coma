@@ -19,17 +19,7 @@ jobs:
   test:
     name: Run Zig Tests
     if: github.event_name != 'release' || github.event.release.tag_name != 'nightly'
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
-
-      - name: Run tests
-        run: zig build test --summary all --test-timeout 30s
+    uses: ./.github/workflows/test.yml
 
   build:
     name: Build (${{ matrix.asset_name }})

@@ -227,8 +227,9 @@ pub fn close(self: *StdioTransport, io: Io) void {
         return;
     }
 
-    if (self.child.id) |pid| {
+    if (self.child.id != null) {
         if (builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+            const pid = self.child.id.?;
             // 1. Wait briefly for clean EOF exit after closing stdin (~200ms).
             for (0..40) |_| {
                 if (reapChildNoHangPosix(pid)) {
@@ -412,16 +413,18 @@ test "StdioTransport forced kill on hung subprocess leaves no leaked child or me
         .args = &.{ "sleep", "30000" },
         .stderr = .ignore,
     });
-    const pid = transport.child.id.?;
-
     // Calling close/deinit must terminate and reap the hung subprocess promptly.
-    transport.deinit(io);
-
     if (builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+        const pid = transport.child.id.?;
+        transport.deinit(io);
+
         // Verify pid is no longer a reapable/live child (waitpid returns ECHILD).
         var status: if (builtin.link_libc) c_int else i32 = undefined;
         const rc = std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
         try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(rc));
+    } else {
+        try std.testing.expect(transport.child.id != null);
+        transport.deinit(io);
     }
 }
 

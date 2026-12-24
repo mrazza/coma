@@ -1855,6 +1855,13 @@ test "Session.init enforces reserved tool names and cleans up MCP servers on fai
     try std.testing.expectEqualStrings("srv_shell", session.tools[1].descriptor.name);
 
     // 3. Partial spawn failure cleans up already-spawned MCP transports with zero leaks
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.parent_dir.realPathFileAlloc(io, &tmp.sub_path, allocator);
+    defer allocator.free(tmp_path);
+    const nonexistent_binary = try std.fs.path.join(allocator, &.{ tmp_path, "nonexistent_mcp_binary" });
+    defer allocator.free(nonexistent_binary);
+
     try std.testing.expectError(error.FileNotFound, Session.init(allocator, io, mock_provider.provider(), .{
         .model = .{ .id = "m", .display_name = "M" },
         .mcp_servers = &.{
@@ -1866,7 +1873,7 @@ test "Session.init enforces reserved tool names and cleans up MCP servers on fai
             } },
             .{ .stdio = .{
                 .name = "bad",
-                .command = "/nonexistent/mcp/binary",
+                .command = nonexistent_binary,
                 .stderr = .ignore,
             } },
         },

@@ -4,6 +4,7 @@
 //! or streaming I/O interfaces, dispatching initialization, session creation, and turn execution.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const common = @import("common");
 const agent = @import("agent");
 const llm = @import("llm");
@@ -564,9 +565,12 @@ test "Server session/new preserves default_session_config system_environment.env
     const cwd_path = try tmp_cwd.parent_dir.realPathFileAlloc(std.testing.io, &tmp_cwd.sub_path, allocator);
     defer allocator.free(cwd_path);
 
+    const tmp_env_var = if (builtin.os.tag == .windows) "TEMP" else "TMPDIR";
+    const custom_tmp = if (builtin.os.tag == .windows) "C:\\custom\\acp\\tmp" else "/custom/acp/tmp";
+
     var map = std.process.Environ.Map.init(allocator);
     defer map.deinit();
-    try map.put("TMPDIR", "/custom/acp/tmp");
+    try map.put(tmp_env_var, custom_tmp);
 
     const input = try std.fmt.allocPrint(
         allocator,
@@ -594,8 +598,8 @@ test "Server session/new preserves default_session_config system_environment.env
     const session_entry = try server.sessions.getSession("session_0");
     const env = session_entry.session.session_state.getSystemEnvironment();
     try std.testing.expectEqualStrings(cwd_path, env.cwd.?);
-    try std.testing.expectEqualStrings("/custom/acp/tmp", env.environ_map.?.get("TMPDIR").?);
-    try std.testing.expectEqualStrings("/custom/acp/tmp", env.temp_dir.?);
+    try std.testing.expectEqualStrings(custom_tmp, env.environ_map.?.get(tmp_env_var).?);
+    try std.testing.expectEqualStrings(custom_tmp, env.temp_dir.?);
 }
 
 test "Server session/new error handling - relative or non-existent cwd and additionalDirectories" {
@@ -780,7 +784,6 @@ test "Server session/new error handling - relative or non-existent cwd and addit
 }
 
 test "Server session/new canonicalizes cwd and additionalDirectories" {
-    const builtin = @import("builtin");
     const testing = @import("testing");
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -1339,10 +1342,12 @@ test "Server session/new fails fast with -32603 and zero leaks on bad stdio comm
 
     // 1. Bad stdio command
     {
+        const nonexistent_cmd = try std.fs.path.join(allocator, &.{ valid_cwd, "nonexistent_mcp_command" });
+        defer allocator.free(nonexistent_cmd);
         const input = try std.fmt.allocPrint(
             allocator,
-            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"bad\",\"command\":\"/nonexistent/mcp/command/xyz\"}}]}}}}\n",
-            .{std.json.fmt(valid_cwd, .{})},
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":{f},\"mcpServers\":[{{\"name\":\"bad\",\"command\":{f}}}]}}}}\n",
+            .{ std.json.fmt(valid_cwd, .{}), std.json.fmt(nonexistent_cmd, .{}) },
         );
         defer allocator.free(input);
 
