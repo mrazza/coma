@@ -131,7 +131,7 @@ pub fn run(self: *Server, acp_config: Config) !void {
                     try self.sendError(&json_rpc_writer, req.id, .invalid_params, "Invalid initialize parameters");
                     continue;
                 };
-                try self.handleInitialize(&json_rpc_writer, req.id, params);
+                try self.handleInitialize(&json_rpc_writer, req.id, params, acp_config.agent_info);
             },
             .session_new => {
                 const params = (try parseRequestParams(client_api.NewSessionRequest, arena, req.params)) orelse {
@@ -183,7 +183,13 @@ fn sendError(self: *const Server, writer: *JsonRpcWriter, id: shared_api.Request
 }
 
 /// Handles `initialize` request negotiation and writes JSON-RPC `initialize` response.
-fn handleInitialize(self: *const Server, writer: *JsonRpcWriter, id: shared_api.RequestId, params: client_api.InitializeRequest) !void {
+fn handleInitialize(
+    self: *const Server,
+    writer: *JsonRpcWriter,
+    id: shared_api.RequestId,
+    params: client_api.InitializeRequest,
+    agent_info: ?shared_api.Implementation,
+) !void {
     _ = params;
     try writer.writeResult(self.io, id, agent_api.AgentResponseResult{
         .initialize = .{
@@ -198,7 +204,7 @@ fn handleInitialize(self: *const Server, writer: *JsonRpcWriter, id: shared_api.
                 .sessionCapabilities = null,
                 .auth = null,
             },
-            .agentInfo = null,
+            .agentInfo = agent_info,
             .authMethods = {},
         },
     }, .{});
@@ -2155,5 +2161,79 @@ test "Server session/new reports -32603 on invalid HTTP MCP url or header with z
         try std.testing.expectEqual(@as(i64, -32603), err_obj.get("code").?.integer);
         try std.testing.expect(std.mem.indexOf(u8, err_obj.get("message").?.string, c.expected_err) != null);
         try std.testing.expectEqual(@as(usize, 0), server.sessions.sessions.count());
+    }
+}
+
+test "Server initialize returns default and custom agentInfo" {
+    const build_options = @import("build_options");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const input =
+        \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}
+    ;
+
+    // Default agent_info
+    {
+        var reader_buf = std.Io.Reader.fixed(input);
+        var buffer = std.Io.Writer.Allocating.init(allocator);
+        defer buffer.deinit();
+
+        var server = Server.init(allocator, io, &reader_buf, &buffer.writer);
+        defer server.deinit();
+
+        try server.run(.{ .provider = undefined, .default_session_config = undefined });
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trim(u8, buffer.written(), "\r\n"), .{});
+        defer parsed.deinit();
+
+        const info = parsed.value.object.get("result").?.object.get("agentInfo").?.object;
+        try std.testing.expectEqualStrings("coma", info.get("name").?.string);
+        try std.testing.expectEqualStrings("COMA", info.get("title").?.string);
+        try std.testing.expectEqualStrings(build_options.version, info.get("version").?.string);
+    }
+
+    // Custom agent_info override
+    {
+        var reader_buf = std.Io.Reader.fixed(input);
+        var buffer = std.Io.Writer.Allocating.init(allocator);
+        defer buffer.deinit();
+
+        var server = Server.init(allocator, io, &reader_buf, &buffer.writer);
+        defer server.deinit();
+
+        try server.run(.{
+            .provider = undefined,
+            .default_session_config = undefined,
+            .agent_info = .{ .name = "custom-agent", .title = "Custom Agent", .version = "2.3.4" },
+        });
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trim(u8, buffer.written(), "\r\n"), .{});
+        defer parsed.deinit();
+
+        const info = parsed.value.object.get("result").?.object.get("agentInfo").?.object;
+        try std.testing.expectEqualStrings("custom-agent", info.get("name").?.string);
+        try std.testing.expectEqualStrings("Custom Agent", info.get("title").?.string);
+        try std.testing.expectEqualStrings("2.3.4", info.get("version").?.string);
+    }
+
+    // Explicitly omitted (null) agent_info
+    {
+        var reader_buf = std.Io.Reader.fixed(input);
+        var buffer = std.Io.Writer.Allocating.init(allocator);
+        defer buffer.deinit();
+
+        var server = Server.init(allocator, io, &reader_buf, &buffer.writer);
+        defer server.deinit();
+
+        try server.run(.{
+            .provider = undefined,
+            .default_session_config = undefined,
+            .agent_info = null,
+        });
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trim(u8, buffer.written(), "\r\n"), .{});
+        defer parsed.deinit();
+
+        try std.testing.expect(parsed.value.object.get("result").?.object.get("agentInfo").? == .null);
     }
 }
