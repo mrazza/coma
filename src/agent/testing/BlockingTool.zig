@@ -20,22 +20,19 @@ const vtable: Tool.VTable = .{
 };
 
 pub const State = struct {
-    started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    should_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    started_event: Io.Event = .unset,
+    stop_event: Io.Event = .unset,
 
     pub fn isStarted(self: *const State) bool {
-        return self.started.load(.monotonic);
+        return self.started_event.isSet();
     }
 
-    pub fn waitUntilStarted(self: *const State) void {
-        var attempts: usize = 0;
-        while (!self.isStarted() and attempts < 1_000_000) : (attempts += 1) {
-            std.atomic.spinLoopHint();
-        }
+    pub fn waitUntilStarted(self: *State, io: Io) void {
+        self.started_event.waitUncancelable(io);
     }
 
-    pub fn stop(self: *State) void {
-        self.should_stop.store(true, .monotonic);
+    pub fn stop(self: *State, io: Io) void {
+        self.stop_event.set(io);
     }
 };
 
@@ -57,10 +54,8 @@ pub fn init(state: *State, io: Io) BlockingTool {
 /// Execution function using @fieldParentPtr.
 pub fn execute(tool_ptr: *const Tool, alloc: std.mem.Allocator) Tool.CallError![]const u8 {
     const self: *const BlockingTool = @fieldParentPtr("tool", tool_ptr);
-    self.state.started.store(true, .monotonic);
-    while (!self.state.should_stop.load(.monotonic)) {
-        try self.io.checkCancel();
-    }
+    self.state.started_event.set(self.io);
+    try self.state.stop_event.wait(self.io);
     return try alloc.dupe(u8, "blocking tool done");
 }
 
@@ -71,10 +66,10 @@ pub fn isStarted(self: *const BlockingTool) bool {
 
 /// Blocks until the tool execution function is entered.
 pub fn waitUntilStarted(self: *const BlockingTool) void {
-    self.state.waitUntilStarted();
+    self.state.waitUntilStarted(self.io);
 }
 
 /// Signals the tool execution to stop blocking and exit.
 pub fn stop(self: *const BlockingTool) void {
-    self.state.stop();
+    self.state.stop(self.io);
 }

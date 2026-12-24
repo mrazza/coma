@@ -534,12 +534,21 @@ test "StdioTransport send returns TransportClosed after subprocess exits" {
     var recv_arena = std.heap.ArenaAllocator.init(allocator);
     defer recv_arena.deinit();
 
-    // Wait for stdout EOF to guarantee the subprocess has exited and closed its stdin read end.
+    // Wait for stdout EOF to observe subprocess exit. On Windows, the kernel may close
+    // the exiting child's stdout handle slightly before its stdin handle, so retry briefly
+    // until writes hit BrokenPipe -> error.TransportClosed.
     try std.testing.expectError(error.TransportClosed, transport.receive(recv_arena.allocator()));
 
     const PingParams = struct { msg: []const u8 };
-    try std.testing.expectError(
-        error.TransportClosed,
-        transport.asTransport().sendNotification(io, @as([]const u8, "ping"), PingParams{ .msg = "hi" }),
-    );
+    var saw_closed = false;
+    for (0..200) |_| {
+        if (transport.asTransport().sendNotification(io, @as([]const u8, "ping"), PingParams{ .msg = "hi" })) |_| {
+            try io.sleep(.fromMilliseconds(5), .awake);
+        } else |err| {
+            try std.testing.expectEqual(error.TransportClosed, err);
+            saw_closed = true;
+            break;
+        }
+    }
+    try std.testing.expect(saw_closed);
 }

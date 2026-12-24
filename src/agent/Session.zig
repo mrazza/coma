@@ -1072,20 +1072,17 @@ test "Session.executeTurn - error.TurnAlreadyRunning when turn is in progress" {
     mock_provider.execute_step_results = &outcomes;
 
     const Helper = struct {
-        finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        finished: std.Io.Event = .unset,
 
-        fn runTurn(self: *@This(), alloc: Allocator, s: *Session) std.Io.Cancelable!void {
-            defer self.finished.store(true, .monotonic);
+        fn runTurn(self: *@This(), alloc: Allocator, task_io: std.Io, s: *Session) std.Io.Cancelable!void {
+            defer self.finished.set(task_io);
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             _ = s.executeTurn(arena.allocator(), .{ .prompt = "Turn 1" }) catch return;
         }
 
-        fn waitUntilFinished(self: *@This()) void {
-            var attempts: usize = 0;
-            while (!self.finished.load(.monotonic) and attempts < 1_000_000) : (attempts += 1) {
-                std.atomic.spinLoopHint();
-            }
+        fn waitUntilFinished(self: *@This(), wait_io: std.Io) void {
+            self.finished.waitUncancelable(wait_io);
         }
     };
 
@@ -1093,7 +1090,7 @@ test "Session.executeTurn - error.TurnAlreadyRunning when turn is in progress" {
     var group: std.Io.Group = .init;
     defer group.cancel(io);
 
-    group.async(io, Helper.runTurn, .{ &helper, allocator, &session });
+    group.async(io, Helper.runTurn, .{ &helper, allocator, io, &session });
 
     blocking_tool.waitUntilStarted();
 
@@ -1104,7 +1101,7 @@ test "Session.executeTurn - error.TurnAlreadyRunning when turn is in progress" {
     try std.testing.expectError(error.TurnAlreadyRunning, session.executeTurn(turn2_arena.allocator(), turn2));
 
     blocking_tool.stop();
-    helper.waitUntilFinished();
+    helper.waitUntilFinished(io);
     group.cancel(io);
 }
 
@@ -1143,20 +1140,17 @@ test "Session.executeTurnStreaming - error.TurnAlreadyRunning when turn is in pr
     mock_provider.execute_step_results = &outcomes;
 
     const Helper = struct {
-        finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        finished: std.Io.Event = .unset,
 
-        fn runTurn(self: *@This(), alloc: Allocator, s: *Session) std.Io.Cancelable!void {
-            defer self.finished.store(true, .monotonic);
+        fn runTurn(self: *@This(), alloc: Allocator, task_io: std.Io, s: *Session) std.Io.Cancelable!void {
+            defer self.finished.set(task_io);
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             _ = s.executeTurn(arena.allocator(), .{ .prompt = "Turn 1" }) catch return;
         }
 
-        fn waitUntilFinished(self: *@This()) void {
-            var attempts: usize = 0;
-            while (!self.finished.load(.monotonic) and attempts < 1_000_000) : (attempts += 1) {
-                std.atomic.spinLoopHint();
-            }
+        fn waitUntilFinished(self: *@This(), wait_io: std.Io) void {
+            self.finished.waitUncancelable(wait_io);
         }
     };
 
@@ -1164,7 +1158,7 @@ test "Session.executeTurnStreaming - error.TurnAlreadyRunning when turn is in pr
     var group: std.Io.Group = .init;
     defer group.cancel(io);
 
-    group.async(io, Helper.runTurn, .{ &helper, allocator, &session });
+    group.async(io, Helper.runTurn, .{ &helper, allocator, io, &session });
 
     blocking_tool.waitUntilStarted();
 
@@ -1179,7 +1173,7 @@ test "Session.executeTurnStreaming - error.TurnAlreadyRunning when turn is in pr
     try std.testing.expectError(error.TurnAlreadyRunning, session.executeTurnStreaming(turn2_arena.allocator(), turn2, nop_cb, null));
 
     blocking_tool.stop();
-    helper.waitUntilFinished();
+    helper.waitUntilFinished(io);
     group.cancel(io);
 }
 
